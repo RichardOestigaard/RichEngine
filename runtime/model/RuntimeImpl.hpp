@@ -497,14 +497,21 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   // measured ~1.3 ms (Ornith-1.5-35B-A3B, M5 Pro). There width must track
   // what acceptance earns: cold lanes measured 25% slower at the pinned
   // cap than at acceptance-priced width, while hot copy lanes saturated
-  // and held full width either way. Note the family tuning half of the AND
-  // currently vetoes every shipping model — no descriptor enables it — so
-  // the env knob alone never engaged the controller before this wiring.
+  // and held full width either way. LiLiCorr instead stays pinned unless
+  // the knob explicitly enables adaptation: its draft graph is fixed-width
+  // and VerifyBudget already prices its routed rows by confidence, while
+  // Bolt measured almost no cycle savings from smaller live width (45.5 ms
+  // at one proposal versus 48.7 ms at seven) but much lower emission
+  // (1.75 versus 3.0 retained rows a cycle). Note the family tuning half
+  // of the AND currently vetoes every shipping model — no descriptor
+  // enables it — so the env knob alone never engaged the controller before
+  // this wiring.
+  const bool adaptiveEnv = envFlag("RICHENGINE_ADAPTIVE_PROPOSALS");
   const bool adaptiveProposals_ =
       (modelPolicy().adaptiveProposals && geometry.tuning.adaptiveProposals) ||
       (geometry.target.ffnKind == FfnKind::SparseMoe &&
-       !(envFlag("RICHENGINE_ADAPTIVE_PROPOSALS") &&
-         !tuning().adaptiveProposals));
+       (adaptiveEnv ? tuning().adaptiveProposals
+                    : geometry.draft.kind != DraftKind::LiLiCorr));
   // Per-step debug gates, read once: getenv scans environ linearly and these
   // ran inside the decode/finalize paths on every command.
   const bool treeDebug_ = tuning().treeDebug;
