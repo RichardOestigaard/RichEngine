@@ -186,8 +186,13 @@ ModelDescriptor nemotronDescriptor(std::string name) {
 // per-layer GGUF metadata (88 blocks, moe_latent_size) then verifies.
 ModelDescriptor boltDescriptor(std::string name) {
   const TargetLayout target = boltTargetLayout();
-  return nemotronDescriptorFor(std::move(name), target,
-                               boltLiLiCorrDraftLayout(target));
+  ModelDescriptor descriptor = nemotronDescriptorFor(
+      std::move(name), target, boltLiLiCorrDraftLayout(target));
+  descriptor.tuning.ngramGpuMix = true;
+  descriptor.tuning.ngramGpuMixMinWidth = 2;
+  descriptor.tuning.ngramMixCorpusOnly = true;
+  descriptor.tuning.ngramDraftAgreement = true;
+  return descriptor;
 }
 
 // The registry's erased-signature entry for the nemotron target.
