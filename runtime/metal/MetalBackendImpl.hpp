@@ -38,6 +38,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <cstdlib>
 #include <limits>
@@ -314,7 +315,26 @@ struct MetalAllocation {
     void attach(id<MTLBuffer> allocated) {
         buffer = allocated;
         bytes = allocated.allocatedSize;
-        if (auto kept = residency.lock()) kept->add(buffer);
+        static const bool allocTrace = [] {
+            const char *env = std::getenv("RICHENGINE_METAL_ALLOC_TRACE");
+            return env && env[0] == '1';
+        }();
+        if (allocTrace && bytes <= 65536) {
+            fprintf(stderr, "metal-alloc bytes=%llu label=%s\n",
+                    (unsigned long long)bytes,
+                    label ? [label UTF8String] : "(none)");
+        }
+        // Experiment: expert-arena chunks may opt out of residency wiring so
+        // the wired GPU footprint tracks the dense working set alone.
+        static const bool expertChunksUnwired = [] {
+            const char *env = std::getenv("RICHENGINE_EXPERT_CHUNKS_UNWIRED");
+            return env && env[0] == '1';
+        }();
+        const bool skipResidency =
+            expertChunksUnwired && label &&
+            [label hasPrefix:@"expert-chunk-"];
+        if (!skipResidency)
+            if (auto kept = residency.lock()) kept->add(buffer);
         raisePeak(accounting->peakAllocatedBytes,
                   accounting->allocatedBytes.fetch_add(
                       bytes, std::memory_order_relaxed) + bytes);
@@ -758,6 +778,38 @@ struct CommandTicket::State {
             timing.longestBufferSeconds = std::ranges::max(buffers);
         }
 
+        // RICHENGINE_METAL_GPU_TIMELINE=1: one line per command-buffer piece.
+        // Metal's GPU timestamps and AwakeClock are both mach-uptime based, so
+        // these lines join PackedExpertStore's SSD and Qwen4Exp's host-stage
+        // microsecond timelines without a calibration constant.
+        static const bool gpuTimeline = envFlag("RICHENGINE_METAL_GPU_TIMELINE");
+        if (gpuTimeline) {
+            const auto micros = [](double seconds) -> uint64_t {
+                return seconds > 0.0 && std::isfinite(seconds)
+                           ? static_cast<uint64_t>(std::llround(seconds * 1e6))
+                           : 0;
+            };
+            const uint64_t hostUs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    wallEnd.time_since_epoch()).count());
+            std::vector<id<MTLCommandBuffer>> pieces = leadingCommands;
+            pieces.push_back(command);
+            for (size_t part = 0; part < pieces.size(); ++part) {
+                id<MTLCommandBuffer> piece = pieces[part];
+                const uint64_t start = micros(piece.GPUStartTime);
+                const uint64_t end = micros(piece.GPUEndTime);
+                const char *label = piece.label ? piece.label.UTF8String : "";
+                fprintf(stderr,
+                        "metal-gpu-buffer seq=%llu part=%zu/%zu start-us=%llu "
+                        "end-us=%llu dur-us=%llu host-complete-us=%llu label=%s\n",
+                        static_cast<unsigned long long>(sequence), part,
+                        pieces.size(), static_cast<unsigned long long>(start),
+                        static_cast<unsigned long long>(end),
+                        static_cast<unsigned long long>(end > start ? end - start : 0),
+                        static_cast<unsigned long long>(hostUs), label);
+            }
+        }
+
         std::string error;
         // The first buffer that failed names the error: the buffers after a
         // failed one still run, as its signal is delivered (EventStep).
@@ -863,6 +915,11 @@ struct CommandTicket::State {
             error = std::move(failure);
             completed = true;
             notify = completion;
+            // A terminal result has no retry left to encode. Drop the replay
+            // plan here: its copied bindings otherwise keep the command's
+            // allocations alive until the driver callback returns, even after
+            // the consumer released the ticket.
+            replay.reset();
         }
         if (notify) {
             try {
@@ -1463,6 +1520,12 @@ struct MetalBackend::Impl {
     // join the ticket's replay plan, which a dropped command buffer is
     // resubmitted from (CommandReplay). Null under dispatch profiling,
     // which makes the command's tickets unreplayable.
+    // Whether span replay leaves every event boundary visible: boundaries
+    // strictly inside a replayed span would be skipped with its dispatches.
+    static bool spanReplayCompatibleWithEvents(
+        std::span<const PreparedDispatch> dispatches,
+        std::span<const EventStep> events);
+
     CommandTicket commit(std::span<const PreparedDispatch> dispatches,
                          std::span<const EventStep> events,
                          std::vector<std::shared_ptr<MetalAllocation>> retained,

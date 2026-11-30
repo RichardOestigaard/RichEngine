@@ -10,6 +10,53 @@
 #include "metal/abi/GpuDispatch.h"
 #include "Residency.hpp"
 #include "TestConfig.hpp"
+
+// GPU busy-time instrumentation (RICHENGINE_GPU_TIME_STATS=1): accumulates
+// command-buffer GPU execution spans and prints the busy/wall ratio, the
+// decomposition evidence for GPU-bound vs wait-bound decode.
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <map>
+namespace {
+std::atomic<uint64_t> gGpuBusyUs{0};
+std::atomic<uint64_t> gGpuBufferCount{0};
+std::atomic<uint64_t> gGpuWindowStartUs{0};
+bool gpuTimeStatsEnabled() {
+  static const bool enabled = [] {
+    const char *value = getenv("RICHENGINE_GPU_TIME_STATS");
+    return value && std::string_view(value) == "1";
+  }();
+  return enabled;
+}
+uint64_t gpuStatsNowUs() {
+  return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+void gpuStatsRecord(id<MTLCommandBuffer> completed) {
+  if (!gpuTimeStatsEnabled()) return;
+  const double start = completed.GPUStartTime;
+  const double end = completed.GPUEndTime;
+  if (!(end > start) || start <= 0.0) return;
+  gGpuBusyUs.fetch_add(uint64_t((end - start) * 1.0e6), std::memory_order_relaxed);
+  const uint64_t count = gGpuBufferCount.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uint64_t now = gpuStatsNowUs();
+  uint64_t windowStart = gGpuWindowStartUs.load(std::memory_order_relaxed);
+  if (!windowStart) {
+    gGpuWindowStartUs.compare_exchange_strong(windowStart, now, std::memory_order_relaxed);
+    return;
+  }
+  if (count % 512 == 0 && now > windowStart) {
+    const uint64_t busy = gGpuBusyUs.exchange(0, std::memory_order_relaxed);
+    const uint64_t wall = now - windowStart;
+    gGpuWindowStartUs.store(now, std::memory_order_relaxed);
+    fprintf(stderr, "gpu-time-stats buffers=%llu busy-ms=%.1f wall-ms=%.1f busy-ratio=%.2f us/buffer=%.0f\n",
+            static_cast<unsigned long long>(count), busy / 1000.0, wall / 1000.0,
+            wall ? double(busy) / double(wall) : 0.0, count ? double(busy) / 512.0 : 0.0);
+  }
+}
+}  // namespace
+
 #ifdef RICHENGINE_BACKEND_INSTRUMENTATION
 #include "BackendInstrumentation.hpp"
 #endif
@@ -87,7 +134,7 @@ void dumpOpTimings() {
   double total = 0.0;
   for (const auto &[name, seconds] : rows) total += seconds;
   fprintf(stderr, "op timings (cumulative %.1fms):\n", total * 1000.0);
-  for (size_t i = 0; i < rows.size() && i < 96; ++i)
+  for (size_t i = 0; i < rows.size(); ++i)
     fprintf(stderr, "  %8.3fms  %s\n", rows[i].second * 1000.0,
             rows[i].first.c_str());
 }
@@ -96,7 +143,8 @@ void dumpOpTimings() {
 // function-constant table): built once like the tuning snapshot and
 // supplied to every function — indices a kernel does not declare are
 // ignored, so kernels without the constants compile unchanged.
-MTLFunctionConstantValues *functionConstantValues() {
+MTLFunctionConstantValues *functionConstantValues(
+    std::span<const uint32_t> formatConstants = {}) {
     // Model-scoped policy values are baked at call time — a second Runtime
     // on a different maker must not inherit a stale constant.
     MTLFunctionConstantValues *result = [MTLFunctionConstantValues new];
@@ -104,6 +152,13 @@ MTLFunctionConstantValues *functionConstantValues() {
     [result setConstantValue:&splits
                         type:MTLDataTypeUInt
                      atIndex:RICHENGINE_DRAFT_SPLITS_FUNCTION_CONSTANT];
+    for (size_t index = 0; index < formatConstants.size(); ++index) {
+        const uint32_t value = formatConstants[index];
+        [result setConstantValue:&value
+                            type:MTLDataTypeUInt
+                         atIndex:RICHENGINE_GGUF_FORMAT_FUNCTION_CONSTANT_BASE +
+                                 index];
+    }
     return result;
 }
 
@@ -165,6 +220,7 @@ uint32_t cooperativeTensorThreads(std::string_view entry) noexcept {
     }
     if (entry.starts_with("moe_expert_gguf_") &&
         !entry.starts_with("moe_expert_gguf_sg_")) {
+        if (entry.find("m8k2") != std::string_view::npos) return 128;
         return 64;
     }
     if ((entry.starts_with("verify_attention_") ||
@@ -245,6 +301,14 @@ uint32_t readOnlyBufferMask(std::string_view entry) noexcept {
     if (entry.starts_with("gguf_prefill_")) {
         return 0b001111u;
     }
+    if (entry.starts_with("moe_expert_gguf_streamed")) {
+        // Streamed bindings are input, tile metadata, arena tables, three
+        // shared planes, output at index 8 and the epilogue auxiliary at 9.
+        // The generic GGUF mask below predates that layout: it marked the
+        // output read-only and the auxiliary writable, which hid the real
+        // gate/up/down dependencies from the Metal 4 barrier planner.
+        return 0b1011111111u;
+    }
     if (entry.starts_with("moe_expert_gguf_")) {
         if (entry.find("_gu_i") != std::string_view::npos) {
             return 0x67fffu;
@@ -271,6 +335,27 @@ uint32_t readOnlyBufferMask(std::string_view entry) noexcept {
     }
     if (entry.starts_with("norm_rms")) {
         return 0b011u;
+    }
+    if (entry.starts_with("moe_gather_rows") ||
+        entry.starts_with("moe_gather_packed")) {
+        // input, grouped_routes, tiles and tile_count are reads; the
+        // grouped output at index 4 is the first write (the packed plane
+        // pair at 5-6 stays writable). moe_gather_table16 keeps the zero
+        // mask — its layout writes the table at index 3.
+        return 0b01111u;
+    }
+    if (entry.starts_with("verify_mamba2_")) {
+        // Reads: packed 0, conv_weights 1, per-lane current 2-5, a_weights
+        // 11, dt_bias 12, skip_weights 14, norm_weight 15, the table/sums
+        // slots 17-18 and conv_bias 21. Writes: per-lane next 6-9, mixed
+        // 10, step_sizes 13, hidden 16 and the tape 20 (MAMBA2_DECODE_BUFFERS
+        // at RICHENGINE_MAXIMUM_BATCH_WIDTH 4).
+        return 0x26D83Fu;
+    }
+    if (entry.starts_with("moe_combine")) {
+        // expert_output, route_rows, routing_weights and residual are
+        // reads; only the output at index 4 is written.
+        return 0b01111u;
     }
     if ((entry.starts_with("verify_attention_") ||
          entry.starts_with("prefill_attention_")) &&
@@ -357,6 +442,9 @@ struct PipelineOptionSpec {
         uint32_t arity = 0;
     };
     std::vector<Hook> hooks;
+    // GGUF format ids for the kernels' uint function constants at
+    // RICHENGINE_GGUF_FORMAT_FUNCTION_CONSTANT_BASE up (`fc=10+10`).
+    std::vector<uint32_t> constants;
     bool persistent = false;
     bool reliefNone = false;
     // 0 unset, else an MTLForwardProgressUsage value.
@@ -413,6 +501,22 @@ struct PipelineOptionSpec {
             } else if (option == "fp=simd") {
                 spec.forwardProgress =
                     MTLForwardProgressUsageSIMDGroupParallel;
+            } else if (option.starts_with("fc=")) {
+                std::string_view values = option.substr(3);
+                if (values.empty() || spec.constants.size() >= 4)
+                    throw MetalBackendError(
+                        "bad function-constant list in " + std::string(name));
+                while (!values.empty()) {
+                    std::string_view token = take(values, '+');
+                    if (token.empty())
+                        throw MetalBackendError(
+                            "empty function constant in " + std::string(name));
+                    spec.constants.push_back(static_cast<uint32_t>(
+                        std::stoul(std::string(token))));
+                }
+                if (spec.constants.size() > 4)
+                    throw MetalBackendError(
+                        "too many function constants in " + std::string(name));
             } else {
                 throw MetalBackendError(
                     "unknown pipeline option " + std::string(option) +
@@ -438,7 +542,7 @@ struct PipelineOptionSpec {
         id<MTLFunction> function =
             [library newFunctionWithName:
                          checkedNSString(spec.entry, "pipeline name")
-                            constantValues:functionConstantValues()
+                            constantValues:functionConstantValues(spec.constants)
                                      error:nil];
         if (!function)
             throw MetalBackendError(
@@ -523,7 +627,7 @@ struct PipelineOptionSpec {
             MTL4SpecializedFunctionDescriptor *specialized =
                 [MTL4SpecializedFunctionDescriptor new];
             specialized.functionDescriptor = entry;
-            specialized.constantValues = functionConstantValues();
+            specialized.constantValues = functionConstantValues(spec.constants);
             MTL4ComputePipelineDescriptor *descriptor =
                 [MTL4ComputePipelineDescriptor new];
             descriptor.computeFunctionDescriptor = specialized;
@@ -606,21 +710,26 @@ struct PipelineOptionSpec {
 // not carry. Runs on a createPipelineBatch worker.
     id<MTLComputePipelineState>
     MetalBackend::Impl::createIndirectPipeline(std::string_view name) {
-        NSString *key = checkedNSString(name, "pipeline name");
+        const PipelineOptionSpec spec = parsePipelineSpec(name);
+        if (!spec.hooks.empty() || spec.persistent || spec.reliefNone ||
+            spec.forwardProgress)
+            throw MetalBackendError(
+                "unsupported indirect pipeline options in " + std::string(name));
+        NSString *key = checkedNSString(spec.entry, "pipeline name");
         id<MTLFunction> function =
             [library newFunctionWithName:key
-                          constantValues:functionConstantValues()
+                          constantValues:functionConstantValues(spec.constants)
                                    error:nil];
         if (!function) {
             throw MetalBackendError(
-                "missing Metal function: " + std::string(name));
+                "missing Metal function: " + std::string(spec.entry));
         }
         MTLComputePipelineDescriptor *descriptor =
             [MTLComputePipelineDescriptor new];
         descriptor.computeFunction = function;
         descriptor.supportIndirectCommandBuffers = YES;
-        const uint32_t coopThreads = cooperativeTensorThreads(name);
-        if (coopThreads || usesSimdMultipleThreads(name)) {
+        const uint32_t coopThreads = cooperativeTensorThreads(spec.entry);
+        if (coopThreads || usesSimdMultipleThreads(spec.entry)) {
             descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
         }
         if (coopThreads) {
@@ -1321,7 +1430,40 @@ void MetalBackend::Impl::encodeBank(const BakedSpan &span, uint32_t bank,
     std::shared_ptr<const MetalBackend::Impl::GpuSpan>
     MetalBackend::Impl::resolveGpuSpan(size_t begin,
                    std::span<const ComputeDispatch> run) {
-        if (gpuSpans.size() > 256) gpuSpans.clear();
+        // Evict least-recently-used spans rather than clearing everything:
+        // a full clear rebakes the hot working set on every overflow, and
+        // each rebake allocates fresh gpu-span args/descs/params buffers.
+        // Those allocations are small and numerous enough that the churn
+        // fragments GPU memory into thousands of single-page regions,
+        // progressively slowing all command execution.
+        if (gpuSpans.size() > 1024) {
+            struct Evictable {
+                uint64_t touched;
+                std::string key;
+                size_t slot;
+            };
+            std::vector<Evictable> all;
+            for (const auto &[key, vec] : gpuSpans)
+                for (size_t slot = 0; slot < vec.size(); ++slot)
+                    all.push_back({vec[slot]->touched, key, slot});
+            std::sort(all.begin(), all.end(),
+                      [](const Evictable &a, const Evictable &b) {
+                          return a.touched < b.touched;
+                      });
+            std::map<std::string, std::vector<size_t>> evictions;
+            for (size_t i = 0, count = all.size() / 2; i < count; ++i)
+                evictions[all[i].key].push_back(all[i].slot);
+            for (auto &[key, slotsToEvict] : evictions) {
+                auto entry = gpuSpans.find(key);
+                if (entry == gpuSpans.end()) continue;
+                std::sort(slotsToEvict.rbegin(), slotsToEvict.rend());
+                for (const size_t slot : slotsToEvict)
+                    if (slot < entry->second.size())
+                        entry->second.erase(entry->second.begin() +
+                                            ptrdiff_t(slot));
+                if (entry->second.empty()) gpuSpans.erase(entry);
+            }
+        }
         std::string key = std::to_string(begin) + '#' +
                           std::to_string(run.size()) + '#' +
                           run.front().pipelineName;
@@ -1376,9 +1518,36 @@ void MetalBackend::Impl::encodeBank(const BakedSpan &span, uint32_t bank,
     std::shared_ptr<const MetalBackend::Impl::BakedSpan>
     MetalBackend::Impl::resolveBakedSpan(size_t begin,
                      std::span<const ComputeDispatch> run) {
-        if (bakedSpans.size() > 256) {
-            // Pathological graph churn: bound the cache rather than grow it.
-            bakedSpans.clear();
+        if (bakedSpans.size() > 1024) {
+            // Evict the least-recently-used half instead of clearing: a full
+            // clear rebakes the hot working set on every overflow, churning
+            // the small span allocations the design assumes are long-lived.
+            struct Evictable {
+                uint64_t touched;
+                std::string key;
+                size_t slot;
+            };
+            std::vector<Evictable> all;
+            for (const auto &[key, vec] : bakedSpans)
+                for (size_t slot = 0; slot < vec.size(); ++slot)
+                    all.push_back({vec[slot]->touched, key, slot});
+            std::sort(all.begin(), all.end(),
+                      [](const Evictable &a, const Evictable &b) {
+                          return a.touched < b.touched;
+                      });
+            std::map<std::string, std::vector<size_t>> evictions;
+            for (size_t i = 0, count = all.size() / 2; i < count; ++i)
+                evictions[all[i].key].push_back(all[i].slot);
+            for (auto &[key, slotsToEvict] : evictions) {
+                auto entry = bakedSpans.find(key);
+                if (entry == bakedSpans.end()) continue;
+                std::sort(slotsToEvict.rbegin(), slotsToEvict.rend());
+                for (const size_t slot : slotsToEvict)
+                    if (slot < entry->second.size())
+                        entry->second.erase(entry->second.begin() +
+                                            ptrdiff_t(slot));
+                if (entry->second.empty()) bakedSpans.erase(entry);
+            }
         }
         std::string key = std::to_string(begin) + '#' +
                           std::to_string(run.size()) + '#' +
@@ -1746,7 +1915,8 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
         cached->prepared = command.ownedDispatches;
 #if RICHENGINE_MTL4_AVAILABLE
         cached->barrierPlan =
-            computeBarrierPlan(cached->prepared, true, !tuning().opTimings);
+            computeBarrierPlan(cached->prepared, !tuning().opTimings,
+                               !tuning().opTimings);
 #endif
         for (PreparedDispatch &item : cached->prepared) item.source = nullptr;
         cached->spanRefs = command.spanRefs;
@@ -1770,10 +1940,35 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
         if (dispatches.empty() || preparedCacheDisabled()) {
             return prepare(dispatches);
         }
-        if (preparedCache.size() > 64) {
-            // Pathological command churn: bound the cache rather than grow
-            // it.
-            preparedCache.clear();
+        if (preparedCache.size() > 256) {
+            // Evict the least-recently-used half instead of clearing, as
+            // the span caches do: clear-all rebakes the hot working set.
+            struct Evictable {
+                uint64_t touched;
+                uint64_t key;
+                size_t slot;
+            };
+            std::vector<Evictable> all;
+            for (const auto &[key, vec] : preparedCache)
+                for (size_t slot = 0; slot < vec.size(); ++slot)
+                    all.push_back({vec[slot]->touched, key, slot});
+            std::sort(all.begin(), all.end(),
+                      [](const Evictable &a, const Evictable &b) {
+                          return a.touched < b.touched;
+                      });
+            std::map<uint64_t, std::vector<size_t>> evictions;
+            for (size_t i = 0, count = all.size() / 2; i < count; ++i)
+                evictions[all[i].key].push_back(all[i].slot);
+            for (auto &[key, slotsToEvict] : evictions) {
+                auto entry = preparedCache.find(key);
+                if (entry == preparedCache.end()) continue;
+                std::sort(slotsToEvict.rbegin(), slotsToEvict.rend());
+                for (const size_t slot : slotsToEvict)
+                    if (slot < entry->second.size())
+                        entry->second.erase(entry->second.begin() +
+                                            ptrdiff_t(slot));
+                if (entry->second.empty()) preparedCache.erase(entry);
+            }
         }
         // FNV-1a over the same fields the old string key carried, built
         // without an allocation: the key only selects a bucket, and
@@ -1942,6 +2137,13 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             // outstanding uncommitted buffers well below a command's
             // dispatch count.
             const bool opTimings = request.opTimings;
+            // Measurement experiment: encodeSignalEvent already executes after
+            // the preceding work at its own point in the command buffer, so a
+            // signal need not fracture a long decode graph into dozens of tiny
+            // serial queue submissions. Keep the legacy split as the default
+            // until the streamed-expert measurements prove the inline form.
+            const bool inlineEventSignals =
+                envFlag("RICHENGINE_METAL_INLINE_EVENT_SIGNALS") && !opTimings;
             // The request's pieces under their first-encode names: the same
             // dispatches, steps, bank and replay decisions for a first
             // commit as for a resubmission.
@@ -1956,6 +2158,51 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             // Encodes the event steps that follow the first `encoded`
             // dispatches.
             auto step = events.begin();
+            // Measurement-only buffer identity for RICHENGINE_METAL_GPU_TIMELINE.
+            // Labels survive in the command objects whose completed timestamps
+            // CommandTicket::State::finishCommand prints. They carry enough of
+            // the dispatch range and event boundary to reconstruct the layer
+            // skeleton without changing encoding.
+            const bool gpuTimeline = envFlag("RICHENGINE_METAL_GPU_TIMELINE");
+            const bool splitWaitsForTimeline =
+                gpuTimeline && envFlag("RICHENGINE_METAL_GPU_TIMELINE_SPLIT_WAITS");
+            size_t segmentFirst = 0;
+            uint32_t segmentWaits = 0;
+            std::string segmentAfter = "start";
+            const auto finishSegment = [&](size_t encoded,
+                                           std::string_view endReason) {
+                if (gpuTimeline) {
+                    std::string first = "empty";
+                    std::string last = "empty";
+                    if (segmentFirst < encoded && encoded <= dispatches.size()) {
+                        first = dispatches[segmentFirst].source->pipelineName;
+                        last = dispatches[encoded - 1].source->pipelineName;
+                    }
+                    std::string label =
+                        "seq=" + std::to_string(ticketState->sequence) +
+                        ";after=" + segmentAfter +
+                        ";range=" + std::to_string(segmentFirst) + "-" +
+                        std::to_string(encoded) +
+                        ";waits=" + std::to_string(segmentWaits) +
+                        ";end=" + std::string(endReason) +
+                        ";first=" + first + ";last=" + last;
+                    command.label = checkedNSString(label, "command label");
+                    segmentFirst = encoded;
+                    segmentWaits = 0;
+                    segmentAfter = endReason == "before-wait"
+                                       ? "wait"
+                                       : std::string(endReason);
+                }
+                if (opTimings) {
+                    [command commit];
+                } else {
+                    leading.push_back(command);
+                }
+                command = [request.queue commandBuffer];
+                if (!command) {
+                    failBeforeCommit("unable to create Metal command buffer");
+                }
+            };
             const auto encodeSteps = [&](size_t encoded) {
                 for (; step != events.end() && step->before == encoded; ++step) {
                     if (encoder) {
@@ -1965,7 +2212,16 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                     id<MTLSharedEvent> event =
                         (__bridge id<MTLSharedEvent>)step->event.nativeHandle();
                     if (step->kind == EventStep::Kind::Wait) {
+                        // Optional analysis-only fragmentation: a wait starts
+                        // a fresh buffer, so the preceding buffer's end and
+                        // this buffer's start expose the event stall instead
+                        // of hiding it inside one buffer span. Production
+                        // encoding is unchanged unless both timeline flags are
+                        // explicitly set.
+                        if (splitWaitsForTimeline && segmentFirst != encoded)
+                            finishSegment(encoded, "before-wait");
                         [command encodeWaitForEvent:event value:step->value];
+                        ++segmentWaits;
                         continue;
                     }
                     [command encodeSignalEvent:event value:step->value];
@@ -1980,14 +2236,8 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                         if (ended.status == MTLCommandBufferStatusError)
                             signaled.signal(value);
                     }];
-                    if (opTimings) {
-                        [command commit];
-                    } else {
-                        leading.push_back(command);
-                    }
-                    command = [request.queue commandBuffer];
-                    if (!command) {
-                        failBeforeCommit("unable to create Metal command buffer");
+                    if (!inlineEventSignals) {
+                        finishSegment(encoded, "signal");
                     }
                 }
             };
@@ -2196,6 +2446,22 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             }
             encodeSteps(dispatches.size());
             if (encoder) [encoder endEncoding];
+            if (gpuTimeline) {
+                std::string first = "empty";
+                std::string last = "empty";
+                if (segmentFirst < dispatches.size()) {
+                    first = dispatches[segmentFirst].source->pipelineName;
+                    last = dispatches.back().source->pipelineName;
+                }
+                std::string label =
+                    "seq=" + std::to_string(ticketState->sequence) +
+                    ";after=" + segmentAfter +
+                    ";range=" + std::to_string(segmentFirst) + "-" +
+                    std::to_string(dispatches.size()) +
+                    ";waits=" + std::to_string(segmentWaits) +
+                    ";end=final;first=" + first + ";last=" + last;
+                command.label = checkedNSString(label, "command label");
+            }
             ticketState->leadingCommands = leading;
 
             // Driver callbacks only complete the ticket. Device-wide memory
@@ -2203,9 +2469,20 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             // handler holds the ticket's state strongly: once a waiter gives
             // up on the command, it keeps the retained allocations until the
             // GPU ends.
+            static const bool completionTrace = envFlag("RICHENGINE_METAL_COMPLETION_TRACE");
+            const uint64_t traceSequence = ticketState->sequence;
             [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                if (completionTrace)
+                    fprintf(stderr, "metal-complete seq=%llu status=%s\n",
+                            static_cast<unsigned long long>(traceSequence),
+                            commandStatusName(completed.status));
+                gpuStatsRecord(completed);
                 strongTicket->finishCommand(completed);
             }];
+            if (completionTrace)
+                fprintf(stderr, "metal-commit seq=%llu leading=%zu\n",
+                        static_cast<unsigned long long>(traceSequence),
+                        leading.size());
             request.residency->use();
             const auto recovered =
                 [weakTicket = std::weak_ptr(strongTicket)](
@@ -2226,6 +2503,33 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
         }
     }
 
+    // Whether baked/GPU span replay can coexist with a command's event
+    // steps. Replaying a span skips the loop iterations of every dispatch it
+    // covers; an event boundary strictly inside the run would therefore
+    // never execute. Boundaries exactly at the run's first or following
+    // index are safe: the loop encodes them immediately before or after the
+    // replayed unit.
+    bool MetalBackend::Impl::spanReplayCompatibleWithEvents(
+        std::span<const PreparedDispatch> dispatches,
+        std::span<const EventStep> events) {
+        if (events.empty()) return true;
+        for (size_t index = 0; index < dispatches.size(); ++index) {
+            size_t length = 0;
+            if (dispatches[index].span)
+                length = std::max(length,
+                                  dispatches[index].span->dispatches.size());
+            if (dispatches[index].gpuSpan)
+                length = std::max(length,
+                                  dispatches[index].gpuSpan->dispatches.size());
+            if (!length) continue;
+            const size_t end = std::min(dispatches.size(), index + length);
+            for (const EventStep &step : events)
+                if (step.before > index && step.before < end) return false;
+            index += end - index - 1;
+        }
+        return true;
+    }
+
     // Encodes and commits prepared dispatches and the event steps between
     // them; the ticket retains `retained` until it is consumed.
     CommandTicket MetalBackend::Impl::commit(std::span<const PreparedDispatch> dispatches,
@@ -2237,11 +2541,13 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
         // flight (the submit-ahead ring). Baked spans replay then: the bank
         // they use is built on first use, so the arena this submission
         // patches is never one an in-flight replay is reading. A command
-        // with event steps encodes directly: a replayed span would hide the
-        // dispatches its steps order against the other agent (EventStep).
+        // with event steps replays its spans only when no event boundary
+        // falls inside a span run; an interior boundary would be skipped
+        // with the run's own dispatch iterations.
         const bool overlapping = asyncState->hasActiveSubmission();
         const bool replaySpans =
-            events.empty() && (!tuning().spanBankOff || !overlapping);
+            spanReplayCompatibleWithEvents(dispatches, events) &&
+            (!tuning().spanBankOff || !overlapping);
         auto ticketState = std::make_shared<CommandTicket::State>();
         ticketState->backend = asyncState;
         ticketState->completion = std::move(completion);
@@ -2501,12 +2807,13 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
         // use, so the arena this submission patches is never one an in-flight
         // replay is reading (RICHENGINE_SPAN_BANK_OFF restores the GPU-idle
         // requirement). A command with event steps encodes directly, as
-        // commit() does: a replayed span skips the encodeSteps calls of the
-        // indices it covers, and its steps would never order against the
-        // other agent (EventStep).
+        // commit() does, subject to the same boundary compatibility rule:
+        // a boundary inside a replayed span would be skipped with the run's
+        // own dispatch iterations.
         const bool overlapping = asyncState->hasActiveSubmission();
         const bool replaySpans =
-            events.empty() && (!tuning().spanBankOff || !overlapping);
+            spanReplayCompatibleWithEvents(dispatches, events) &&
+            (!tuning().spanBankOff || !overlapping);
         auto ticketState = std::make_shared<CommandTicket::State>();
         ticketState->backend = asyncState;
         ticketState->completion = std::move(completion);
@@ -2530,6 +2837,9 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
         // a timestamp still orders against the work before it, so the
         // serialized attribution is the same.
         const bool opTimings = tuning().opTimings;
+        // CPU-baked spans also stay direct under opTimings: replaying one
+        // would attribute its whole mixer body to the first pipeline.
+        const bool replayCpuSpans = replaySpans && !opTimings;
         auto &staging = staging4[bank];
         // Stage every BytesBinding payload: an argument table binds
         // addresses only. Each payload keeps the 256-byte alignment a
@@ -2538,7 +2848,7 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
         uint64_t stagingBytes = 0;
             for (size_t index = 0; index < dispatches.size(); ++index) {
                 const PreparedDispatch &item = dispatches[index];
-                if (item.span && replaySpans &&
+                if (item.span && replayCpuSpans &&
                     index + item.span->dispatches.size() <= dispatches.size()) {
                     index += item.span->dispatches.size() - 1;
                     continue;
@@ -2679,11 +2989,11 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             // the GPU only reads, so they take no part in the frontier.
             std::vector<uint8_t> fallbackBarrier;
             const std::vector<uint8_t> &needsBarrier =
-                (cachedBarrierPlan && replaySpans &&
+                (cachedBarrierPlan && replayCpuSpans &&
                  cachedBarrierPlan->size() == dispatches.size())
                     ? *cachedBarrierPlan
                     : (fallbackBarrier = computeBarrierPlan(
-                           dispatches, replaySpans,
+                           dispatches, replayCpuSpans,
                            replayGpuSpans && !opTimings));
             const auto orderAfterPrevious = [&](size_t index) {
                 if (!needsBarrier[index]) return;
@@ -2782,7 +3092,7 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                 }
                 // A baked span replays its whole run from the indirect
                 // command buffer; the run's own dispatches are skipped.
-                if (item.span && replaySpans &&
+                if (item.span && replayCpuSpans &&
                     index + item.span->dispatches.size() <=
                         dispatches.size()) {
                     // The run's dispatches are contiguous in the submitting
