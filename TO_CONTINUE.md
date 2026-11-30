@@ -1,8 +1,10 @@
 # Flash-Next 10G campaign — continue here (2026-11-29, late-night session 2)
 
-## Goal (active /goal)
-50 tok/s decode on the 10G expert-cap tier, byte-exact greedy anchors
+## Goal (active /goal — UPDATED 2026-04-18)
+**75 tok/s decode on the 15G expert-cap tier**, byte-exact greedy anchors
 (hash prefix 508cd5c671c9). Work autonomously.
+Reference: upstream sustains 66-71 tok/s at 15G on this machine — the goal
+exceeds upstream's best by ~6-13%. (Supersedes the earlier 50 tok/s at 10G.)
 
 ## VALIDATION UPDATE 00:10 — READ FIRST
 
@@ -1761,3 +1763,48 @@ USER DIRECTIVE: rewrite Qwen4 inefficiencies. In progress.
   residual 73-region/request drip source.
 - NEXT: sustained curl-load degradation test (20min), then byte-exact
   anchor, canonical bench 10g/15g, then PREDICT_IMMEDIATE=1 experiment.
+
+## PLAN — path to 75 tok/s at 15G (2026-04-18)
+
+Cycle-time budget arithmetic: 75 tok/s at ~2.7 tok/cycle (upstream-level
+acceptance) = 36ms/cycle. Upstream runs 41ms/cycle — the goal requires
+BEATING upstream's cycle time, so every millisecond of overhead matters.
+
+Phase 1 — validate the fragmentation fix (blocks everything):
+1. Sustained-load degradation test (~20min unattended curl load at 12g/15g):
+   does final-gpu stay flat at ~60-80ms or still inflate? If it inflates,
+   the residual 73-regions/request drip is suspect #1 (hunt: per-conversation
+   KV allocations).
+2. Byte-exact anchor validation (hash 508cd5c671c9) on the fixed binary.
+3. Canonical bench 15g tier: expect large recovery vs the old 3.6-3.9
+   collapse. This is the new baseline for all further work.
+
+Phase 2 — close the speculation gap (the 37-42% stage-wait):
+4. PREDICT_IMMEDIATE=1 zero-code experiment: predictions currently defer to
+   exact-demand staging completion, collapsing their window to ~1ms.
+5. Speculation funnel rewrite: starts cap at ~1.16/batch regardless of
+   width because staging-pool slots retire once per step. Options: bigger
+   pool, per-step slot recycling, or direct-arena readahead (deviceReadahead
+   path exists but inactive — upstream's architecture: readahead straight
+   into residency slots, no staging copy, no double memory).
+6. Target: stage-wait → near zero. At 15G hit ~0.94 the exposure is small
+   but the waits serialize; upstream proves zero-exposure is possible.
+
+Phase 3 — beat upstream's 41ms floor (needed for 75):
+7. GPU work reduction: dense streaming ~13.8ms/step + expert compute ~12.5ms
+   are bandwidth-floor-bound at 10G, but at 15G more experts stay resident —
+   re-measure the op-timings breakdown on the fixed binary.
+8. Wider/more accurate verification: upstream gets 2.7-3.0 tok/cycle, we
+   get ~1.65-2.2 — acceptance is a direct multiplier. If verify width is
+   genuinely free at 15G (experts resident), pushing acceptance toward 3+
+   cuts cycles/token proportionally. Investigate why our acceptance lags.
+9. predraft overlap, non-layer overhead (~8ms/step spec overhead) — hunt
+   serialization in the draft/verify orchestration.
+
+Kill criteria / honesty checks:
+- If sustained test still degrades: fix memory first, nothing else matters.
+- If 15G bench doesn't recover post-fix: the fragmentation theory was
+  incomplete — re-examine before investing in Phase 2.
+- Noise floor 10-15%: interleave arms, replicate, never trust single runs.
+
+Machine state: clean, no servers. Fix committed as 8168e461.
