@@ -1751,3 +1751,13 @@ USER DIRECTIVE: rewrite Qwen4 inefficiencies. In progress.
 ### Machine state at handoff
 - 12g server may be running (pid varies) — kill before re-measuring.
 - Build in flight for the fix.
+
+## FIX VERIFIED + COMMITTED (8168e461)
+- Region churn: 2715/request → 73/request (-97%). Residual ~73/request is
+  per-conversation drip (KV?) — 37x slower accumulation, still worth a look.
+- final-gpu at fresh boot: 58-80ms.
+- NOT yet validated: byte-exact anchor, canonical bench, sustained-load
+  degradation curve (does final-gpu stay flat over 20+ min now?), the
+  residual 73-region/request drip source.
+- NEXT: sustained curl-load degradation test (20min), then byte-exact
+  anchor, canonical bench 10g/15g, then PREDICT_IMMEDIATE=1 experiment.
