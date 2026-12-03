@@ -765,7 +765,7 @@ PACKED_ONLY_ARCHS = {"diffusiongemma": "diffusion_gemma_text"}
 
 # Architectures packable and GGUF-loadable both (a GGUF image plan covers
 # the tensor set; upstream.select's packable refusal exempts them).
-PACKED_AND_GGUF_ARCHS = {"maxwell-moe"}
+PACKED_AND_GGUF_ARCHS = {"maxwell-moe", "qwen4exp"}
 
 
 def model_config(metadata, vision=None):
@@ -1064,7 +1064,7 @@ def _nemotron_omni_vision_config(vision):
     merged = result["hidden_size"] * result["spatial_merge_size"] ** 2
     result.update(
         projector_type="nemotron_omni",
-        temporal_patch_size=1,
+        temporal_patch_size=2,
         in_channels=3,
         num_position_embeddings=128 * 128,
         num_registers=10,
@@ -1114,6 +1114,7 @@ TENSOR_TYPES = {
     30: "BF16",
     39: "MXFP4",
     40: "NVFP4",
+    42: "Q2_0",
     44: "TRL1",
     45: "TRL2",
     46: "TRL3",
@@ -1125,6 +1126,7 @@ TENSOR_TYPES = {
 }
 QUANTIZED_TYPES = {
     "Q2_K",
+    "Q2_0",
     "Q3_K",
     "Q4_K",
     "Q5_K",
@@ -1532,7 +1534,14 @@ def _qwen4exp_tensors(metadata, layers):
             if f"blk.{layer}.ffn_gate_up_exps.weight" in metadata.tensors
             else MOE_TENSORS
         )
-        parts = QWEN4_LAYER_TENSORS | mixer | ffn
+        parts = dict(QWEN4_LAYER_TENSORS | mixer | ffn)
+        # RCO writes the qwen4exp routers BF16 rather than F32. They are
+        # float rows in either case, widened exactly where the runtime reads
+        # fp32.
+        if "ffn_gate_inp.weight" in parts:
+            parts["ffn_gate_inp.weight"] = QWEN4_FLOAT_PROJECTION_TYPES
+        if "ffn_gate_inp_shexp.weight" in parts:
+            parts["ffn_gate_inp_shexp.weight"] = QWEN4_FLOAT_PROJECTION_TYPES
         if layer == QWEN4_PLE_LAYER:
             parts |= QWEN4_PLE_TENSORS
         for name, types in parts.items():

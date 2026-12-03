@@ -11,6 +11,7 @@
 // dedicated nmtp_moe_* kernels (kernels/decode/nmtp.metal).
 
 #include "model/DFlashDraft.hpp"
+#include "model/DraftRuntime.hpp"
 #include "model/TargetModel.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/Linear.hpp"
@@ -21,7 +22,7 @@
 
 namespace richengine::model {
 
-class NemotronMtpCheckpointLoader;
+class DraftCheckpointLoader;
 
 // The draft's packed mtp.bin (a packaged draft/mtp.bin) or the checkpoint
 // loader that writes it from root/draft's safetensors.
@@ -33,7 +34,7 @@ struct PackedNemotronMtpFiles final {
 };
 
 using NemotronMtpDraftFiles =
-    std::variant<std::reference_wrapper<NemotronMtpCheckpointLoader>,
+    std::variant<std::reference_wrapper<DraftCheckpointLoader>,
                  PackedNemotronMtpFiles>;
 
 inline constexpr std::string_view kNemotronMtpDraftMagic = "MDFM0008";
@@ -80,7 +81,7 @@ loadNemotronMtpDraftWeights(metal::MetalBackend &backend,
                             const DFlashDraftLayout &layout,
                             const TargetModelWeights &target);
 
-class NemotronMtpDraft final {
+class NemotronMtpDraft final : public DraftRuntime {
 public:
   NemotronMtpDraft(NemotronMtpDraftWeights weights,
                    metal::MetalBackend &backend,
@@ -100,7 +101,8 @@ public:
   void addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
                  const ops::Projection &vocabularyProjection,
                  std::span<const uint32_t> cacheLengths,
-                 std::span<const uint32_t> passLimits = {}) const;
+                 const metal::MetalBuffer &devicePack,
+                 std::span<const uint32_t> passLimits) const override;
   // The pass-major top-16 shard pass, then the plain chain select over
   // its lane-major partials (the MTP draft emits a chain; treeMask is
   // unused).
@@ -108,20 +110,23 @@ public:
                     const ops::DraftSelectorBuffers &buffers,
                     std::span<const uint32_t> anchors,
                     std::span<const ops::SamplingPolicy> policies,
-                    uint32_t treeMask) const;
+                    uint32_t treeMask) const override;
   // The retained rows' K/V commit: row r commits slot
   // startPosition[lane] + r the pair (captured row r, output token r)
   // through the eh projection and the block's input norm, and refreshes
   // the lane's pass-0 anchor from its last retained capture row.
   void addContextCommit(metal::CommandGraph &graph,
                         DFlashContextBuffers buffers,
-                        std::span<const uint32_t> startPositions) const;
+                        std::span<const uint32_t> startPositions) const override;
   // Prompt context in kMtpPrefillChunk-row chunks: each captured row's
   // pair (the row's hidden, the rolled prompt token) into its ring slot;
   // a tail span's last row also lands on the state lane's anchor.
   void addContextPrefill(metal::CommandGraph &graph,
                          DFlashPrefillBuffers buffers, uint32_t capturedRows,
-                         std::span<const DFlashPrefillSpan> spans) const;
+                         std::span<const DFlashPrefillSpan> spans) const override;
+  [[nodiscard]] DraftKind draftKind() const noexcept override {
+    return DraftKind::NemotronMtp;
+  }
 
 private:
   metal::MetalBackend &backend_;

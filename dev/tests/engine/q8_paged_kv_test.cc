@@ -14,6 +14,61 @@ using namespace richengine::kv;
 
 namespace {
 
+constexpr Layout lfm3PackedWindowLayout() {
+  Layout layout{11, 4, 128, Format::Int8};
+  layout.altKvHeads = 4;
+  layout.altHeadDimension = 128;
+  // LFM3 attention ordinals alternate global/sliding at odd ordinals:
+  // five sliding layers and six full-history layers.
+  layout.windowTokens = 256;
+  layout.windowedLayers = 0x2aa;
+  return layout;
+}
+
+void testPackedWindowGeometry() {
+  constexpr Layout layout = lfm3PackedWindowLayout();
+  static_assert(layout.valid());
+  static_assert(layout.windowed(1) && !layout.windowed(0));
+  static_assert(layout.windowedLayerCount() == 5);
+  static_assert(layout.pageSlots() == 6);
+  static_assert(layout.windowUnitPages() == 1);
+  static_assert(layout.blockPages() == 2);
+  static_assert(layout.windowPages() == 8);
+
+  // Full layers compact into the base unit; sliding layers pack into the
+  // window unit. For LFM3 every windowed layer fits the one unit page.
+  static_assert(layout.region(0) == 0 && layout.blockPage(0) == 0 && layout.slot(0) == 0);
+  static_assert(layout.region(1) == 6 && layout.blockPage(1) == 1 && layout.slot(1) == 0);
+  static_assert(layout.region(2) == 1 && layout.blockPage(2) == 0 && layout.slot(2) == 1);
+  static_assert(layout.region(9) == 10 && layout.blockPage(9) == 1 && layout.slot(9) == 4);
+  static_assert(layout.region(10) == 5 && layout.blockPage(10) == 0 && layout.slot(10) == 5);
+
+  // One uniform layer slot is 33,792 bytes: 32 tokens x 4 heads x 128
+  // elements of Int8 K/V plus one float scale per token and head. A packed
+  // physical page holds the six full-history slots. Linear storage prices
+  // all eleven attention layers into every block page.
+  static_assert(layout.bytesPerLayerPageAt(0) == 33'792);
+  static_assert(layout.packedWindowBytesPerPage() == 202'752);
+  static_assert(layout.kvBytesPerModelPage() == 371'712);
+  static_assert(layout.packedWindowGeometryValid());
+
+  // Heterogeneous slots and sparse index planes stay outside the first
+  // storage prototype's contract.
+  constexpr Layout heterogeneous = [] {
+    Layout copy = lfm3PackedWindowLayout();
+    copy.altKvHeads = 2;
+    copy.altLayerMask = 1;
+    return copy;
+  }();
+  static_assert(!heterogeneous.packedWindowGeometryValid());
+  constexpr Layout indexed = [] {
+    Layout copy = lfm3PackedWindowLayout();
+    copy.indexDimension = 128;
+    return copy;
+  }();
+  static_assert(!indexed.packedWindowGeometryValid());
+}
+
 void testByteAccounting() {
   constexpr Layout bf16{16, 4, 256, Format::BFloat16};
   static_assert(bf16.valid());
@@ -68,7 +123,7 @@ void testIndexPlaneAccounting() {
   // qwen4exp's KV geometry: 12 attention layers of 2x256 Int8 K/V and a
   // 128-wide index, with token-major values for the sparse gathers.
   constexpr Layout qsa{12, 2, 256, Format::Int8, 0.0F, 0, 0, 0,
-                        0, Core::Unspecified, Core::Unspecified, 128, true};
+                        0, Core::Unspecified, Core::Unspecified, 128, false, true};
   static_assert(qsa.valid());
   static_assert(qsa.kvBytesPerModelPage() == 399'360);
   // Eight blocks a page, 128 bf16 values each: 2 KiB a layer page.
@@ -94,7 +149,7 @@ void testIndexPlaneAccounting() {
   // The same index over BF16 K/V: the plane's share of a page grows, and
   // the alignment stride drops to the index's own 32-page unit.
   constexpr Layout qsaBf16{12, 2, 256, Format::BFloat16, 0.0F, 0, 0, 0,
-                           0, Core::Unspecified, Core::Unspecified, 128, true};
+                           0, Core::Unspecified, Core::Unspecified, 128, false, true};
   static_assert(qsaBf16.kvBytesPerModelPage() == 786'432);
   static_assert(qsaBf16.bytesPerModelPage() == 811'008);
   static_assert(qsaBf16.extentAlignmentPages() == 32);
@@ -202,6 +257,7 @@ void testZeroAndInvalidInputs() {
 } // namespace
 
 int main() {
+  testPackedWindowGeometry();
   testByteAccounting();
   testIndexPlaneAccounting();
   testLayouts();

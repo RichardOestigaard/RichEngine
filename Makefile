@@ -84,6 +84,9 @@ LIB8 := $(BUILD)/richengine8.metallib
 METAL8_BUILD := $(BUILD)/metal8
 VERIFY8_DEFINES := -DRICHENGINE_DRAFT_QUERY_ROWS=8u \
 	-DRICHENGINE_DRAFT_PROPOSAL_TOKENS=7u -DRICHENGINE_TARGET_VERIFY_ROWS=8u
+# The opt-in wide decode ABI. It stays a sibling build: the production
+# binary and its default width-four lane geometry are unchanged.
+WIDTH8_DEFINES := -DRICHENGINE_MAXIMUM_BATCH_WIDTH=8u
 VERIFY8_NAMESPACE := -Drichengine=richengine_8
 VERIFY8_AIRS := $(addprefix $(METAL8_BUILD)/, \
 	$(addsuffix .air,$(PRODUCTION_KERNEL_NAMES)))
@@ -100,9 +103,29 @@ all: $(TARGET) $(TUNE_TOOL) $(COREAI_SHIM)
 .PHONY: verify8
 verify8:
 	$(MAKE) --no-print-directory BUILD=build8 build8/engine-tests/backend-benchmark build8/engine-tests/decode-profile \
-		PROD_METALFLAGS="$(PROD_METALFLAGS) $(VERIFY8_DEFINES)" \
-		ENGINE_CXXFLAGS="$(ENGINE_CXXFLAGS) $(VERIFY8_DEFINES)" \
-		ENGINE_OBJCXXFLAGS="$(ENGINE_OBJCXXFLAGS) $(VERIFY8_DEFINES)"
+		EXTRA_DEFINES="$(EXTRA_DEFINES) $(VERIFY8_DEFINES)"
+
+# Focused native tests of the same single-geometry verify8 archive. Unlike
+# the shipped binary's namespaced engine8 objects, these tests link the
+# verify8 build's primary library, so their assertions exercise its row
+# geometry directly. EXTRA_DEFINES can still widen the physical lane ABI.
+VERIFY8_TEST_TARGETS ?= \
+	build8/engine-tests/model-execution-plans \
+	build8/engine-tests/execution-plans \
+	build8/engine-tests/composite-state-storage \
+	build8/engine-tests/gdn-decode \
+	build8/engine-tests/mamba2-decode
+verify8-tests:
+	$(MAKE) --no-print-directory BUILD=build8 $(VERIFY8_TEST_TARGETS) \
+		EXTRA_DEFINES="$(EXTRA_DEFINES) $(VERIFY8_DEFINES)"
+
+# The opt-in width-eight serving binary, with both verify-row metallibs as
+# siblings under build-w8. Packaging copies this tree's public artifacts into
+# engine/w8; `all` remains the width-four production build.
+.PHONY: width8
+width8:
+	$(MAKE) --no-print-directory BUILD=build-w8 build-w8/richengine \
+		EXTRA_DEFINES="$(EXTRA_DEFINES) $(WIDTH8_DEFINES)"
 
 install: model-selection platform-check
 	@/usr/bin/lockf -k "$(INSTALL_LOCK)" $(MAKE) --no-print-directory \
@@ -310,6 +333,8 @@ ENGINE_METAL_RUNTIME_OBJECT := $(ENGINE_BUILD)/metal/MetalBackend.o
 # Only tests and benchmarks link it, ahead of the engine library, whose own
 # MetalBackend object the linker then never pulls.
 ENGINE_INSTRUMENTED_METAL_OBJECT := $(ENGINE_BUILD)/metal/MetalBackendInstrumented.o
+# The same instrumentation seam for the namespaced block-8 engine archive.
+ENGINE8_INSTRUMENTED_METAL_OBJECT := $(ENGINE8_BUILD)/metal/MetalBackendInstrumented.o
 # Program with the fault seam ane/ProgramInstrumentation.hpp declares, linked
 # the same way.
 ENGINE_INSTRUMENTED_ANE_OBJECT := $(ENGINE_BUILD)/ane/ProgramInstrumented.o
@@ -348,11 +373,16 @@ ENGINE_CPP_SOURCES := \
 	runtime/ops/Sampling.cpp \
 	runtime/metal/DeviceCapabilities.cpp \
 	runtime/engine/memory/MemoryPlan.cpp \
-	runtime/engine/AneFfnStartup.cpp \
+	runtime/assembly/AneFfnStartup.cpp \
 	runtime/engine/Scheduler.cpp \
 	runtime/engine/cache/Cache.cpp \
+	runtime/engine/cache/CacheAdoption.cpp \
+	runtime/engine/cache/CacheProbe.cpp \
+	runtime/engine/cache/CacheProbe.cpp \
 	runtime/engine/memory/WriteBehind.cpp \
 	runtime/engine/Engine.cpp \
+	runtime/engine/EngineFinish.cpp \
+	runtime/engine/EngineReclaim.cpp \
 	runtime/engine/memory/MemoryGovernor.cpp \
 	runtime/engine/memory/MemoryControl.cpp \
 	runtime/engine/cache/KvPool.cpp \
@@ -361,15 +391,20 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/cache/CacheDirectory.cpp \
 	runtime/engine/cache/StateCache.cpp \
 	runtime/model/DraftContextPlan.cpp \
-	runtime/engine/wire/Protocol.cpp \
-	runtime/engine/wire/NativeRuntime.cpp \
-	runtime/engine/wire/FdTransport.cpp \
+	runtime/model/ane/DSparkContract.cpp \
+	runtime/model/ane/DSparkMemory.cpp \
+	runtime/model/ane/DSparkPolicy.cpp \
+	runtime/model/ane/DSparkShadows.cpp \
+	runtime/wire/Protocol.cpp \
+	runtime/wire/NativeRuntime.cpp \
+	runtime/wire/FdTransport.cpp \
 	runtime/engine/memory/MemoryAudit.cpp \
-	runtime/engine/wire/Status.cpp \
+	runtime/wire/Status.cpp \
 	runtime/model/WeightStore.cpp \
 	runtime/model/GgufFile.cpp \
 	runtime/model/GgufTrellis.cpp \
 	runtime/model/GgufImage.cpp \
+	runtime/model/GgufExpertStream.cpp \
 	runtime/model/GgufTarget.cpp \
 	runtime/model/AffineTarget.cpp \
 	runtime/model/AffinePreparation.cpp \
@@ -387,6 +422,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/DiffusionSampler.cpp \
 	runtime/model/Lfm2.cpp \
 	runtime/model/Lfm2Moe.cpp \
+	runtime/model/MiniCpm5Moe.cpp \
 	runtime/model/Lfm2Moe24B.cpp \
 	runtime/model/Lfm3.cpp \
 	runtime/model/MaxwellMoe.cpp \
@@ -397,6 +433,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/Qwen3_6Moe.cpp \
 	runtime/model/Qwen3_8.cpp \
 	runtime/model/Qwen4Exp.cpp \
+	runtime/model/Qwen4MtpRunner.cpp \
 	runtime/model/Ornith9B.cpp \
 	runtime/model/LfmVision.cpp \
 	runtime/model/LfmVisionLoader.cpp \
@@ -416,6 +453,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/TargetLoader.cpp \
 	runtime/model/LookupProposals.cpp \
 	runtime/model/DFlashDraft.cpp \
+	runtime/model/DraftFactory.cpp \
 	runtime/model/DFlashTwoDraft.cpp \
 	runtime/model/LiLiCorrGgufDraft.cpp \
 	runtime/model/DFlashTwo8width.cpp \
@@ -429,6 +467,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/SparseRowStore.cpp \
 	runtime/model/SsdReaders.cpp \
 	runtime/model/PackedExpertStore.cpp \
+	runtime/model/ExpertStagingPool.cpp \
+	runtime/model/ExpertLookaheadControl.cpp \
 	runtime/model/ExpertArena.cpp \
 	runtime/model/ExpertSlotRecycler.cpp \
 	runtime/model/VerifyBudget.cpp \
@@ -436,6 +476,8 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/StateCodec.cpp
 ENGINE_MM_SOURCES := \
 	runtime/model/AnePredictor.mm \
+	runtime/model/ane/DSparkBackbone.mm \
+	runtime/model/ane/DSparkCoreAi.mm \
 	runtime/ane/Handoff.mm \
 	runtime/ane/Program.mm \
 	runtime/model/SafetensorsCheckpoint.mm \
@@ -444,6 +486,7 @@ ENGINE_MM_SOURCES := \
 	runtime/model/families/Qwen4.mm \
 	runtime/model/families/Ornith.mm \
 	runtime/model/families/MiniCpm.mm \
+	runtime/model/families/MiniCpm5Moe.mm \
 	runtime/model/families/MiniCpmV.mm \
 	runtime/model/families/Lfm2.mm \
 	runtime/model/families/Lfm2Moe24B.mm \
@@ -488,7 +531,7 @@ DISPATCH_OBJECT := $(ENGINE_BUILD)/dispatch.o
 # which sits beside the binary and only loads where CoreAI exists.
 COREAI_SHIM := $(BUILD)/librichengine_coreai.dylib
 VERIFY8_CONFIG_TARGETS := $(ENGINE8_OBJECTS) $(ENGINE8_MAIN_OBJECT) \
-	$(ENGINE8_LIBRARY) $(VERIFY8_AIRS) $(LIB8)
+	$(ENGINE8_INSTRUMENTED_METAL_OBJECT) $(ENGINE8_LIBRARY) $(VERIFY8_AIRS) $(LIB8)
 PRODUCTION_CONFIG_TARGETS := $(ENGINE_OBJECTS) $(ENGINE_MAIN_OBJECT) \
 	$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_INSTRUMENTED_ANE_OBJECT) \
 	$(TUNE_OBJECTS) $(TUNE_MAIN_OBJECT) \
@@ -530,6 +573,12 @@ $(ENGINE_METAL_RUNTIME_OBJECT): runtime/metal/MetalBackend.mm
 $(ENGINE_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm
 	@mkdir -p $(dir $@)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(ENGINE_DEPFLAGS) \
+		-DRICHENGINE_BACKEND_INSTRUMENTATION=1 -c $< -o $@
+
+$(ENGINE8_INSTRUMENTED_METAL_OBJECT): runtime/metal/MetalBackend.mm
+	@mkdir -p $(dir $@)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_OBJCXXFLAGS) $(VERIFY8_DEFINES) \
+		$(VERIFY8_NAMESPACE) $(ENGINE_DEPFLAGS) \
 		-DRICHENGINE_BACKEND_INSTRUMENTATION=1 -c $< -o $@
 
 $(ENGINE_INSTRUMENTED_ANE_OBJECT): runtime/ane/Program.mm
@@ -592,8 +641,9 @@ $(TARGET): $(DISPATCH_OBJECT) $(ENGINE_MAIN_OBJECT) $(ENGINE8_MAIN_OBJECT) \
 		$(ENGINE_LIBRARY) $(ENGINE8_LIBRARY) \
 		$(ENGINE_FAMILY_OBJECTS) $(ENGINE8_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
 
-$(COREAI_SHIM): runtime/ops/CoreAiShim.swift | $(BUILD)
-	swiftc -O -emit-library $< -o $@ -module-name RichengineCoreAi \
+$(COREAI_SHIM): runtime/ops/CoreAiShim.swift runtime/ops/CoreAiDSparkShim.swift | $(BUILD)
+	swiftc -O -emit-library runtime/ops/CoreAiShim.swift \
+		runtime/ops/CoreAiDSparkShim.swift -o $@ -module-name RichengineCoreAi \
 		-framework CoreAI -framework Metal
 
 clean:

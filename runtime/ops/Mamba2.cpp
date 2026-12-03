@@ -80,7 +80,7 @@ void Mamba2::addPrefill(metal::CommandGraph &graph,
   const std::string gate = mamba2Kernel(
       mamba2Base(sums ? kPrefillMamba2GateSums : kPrefillMamba2Gate, shape.core),
       buffers.mixerNorm, shape.innerSize);
-  std::vector<metal::MetalBuffer> gateBindings{
+  metal::BufferList gateBindings{
       buffers.recurrentRows, buffers.packed, buffers.mixerNorm.buffer,
       buffers.hidden};
   if (sums)
@@ -102,7 +102,7 @@ PreparedInput Mamba2::addDecode(metal::CommandGraph &graph,
       (!liveRows.empty() && liveRows.size() != lanes))
     throw std::invalid_argument("invalid Mamba2 decode geometry");
   (void)kernelShape(shape);
-  std::vector<metal::MetalBuffer> bindings{buffers.packed,
+  metal::BufferList bindings{buffers.packed,
                                            buffers.convolutionWeights};
   const bool prepare = input != LinearInput::Plain;
   if (prepare)
@@ -127,7 +127,7 @@ PreparedInput Mamba2::addDecode(metal::CommandGraph &graph,
   }
   // The conv bias binds at 21 past the params slot (17 plain, 19 with a
   // linear-input table) and the tape at 20; fillers keep it in place.
-  while (bindings.size() < 20)
+  while (bindings.size() < 12 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)
     bindings.push_back(buffers.hidden);
   bindings.push_back(buffers.convolutionBias);
   Mamba2DecodeBatchParams params{folded ? MAMBA2_TAPE_FOLD : 0u,
@@ -172,7 +172,7 @@ PreparedInput Mamba2::addDecode(metal::CommandGraph &graph,
     const metal::MetalBuffer tapeBinding =
         folded ? buffers.tape : buffers.hidden;
 
-    std::vector<metal::MetalBuffer> prepareBindings{buffers.packed,
+    metal::BufferList prepareBindings{buffers.packed,
                                                     buffers.convolutionWeights};
     appendLaneBindings(prepareBindings, buffers.currentStates,
                        buffers.nextStates);
@@ -182,10 +182,11 @@ PreparedInput Mamba2::addDecode(metal::CommandGraph &graph,
                             buffers.skipWeights, tapeBinding,
                             buffers.convolutionBias});
     graph.addParamsAt(mamba2Base(kVerifyMamba2Prepare, shape.core),
-                      std::move(prepareBindings), params, 16,
+                      std::move(prepareBindings), params,
+                      8 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
                       {shape.groups, lanes, 1});
 
-    std::vector<metal::MetalBuffer> scanBindings;
+    metal::BufferList scanBindings;
     scanBindings.reserve(15);
     appendLaneBindings(scanBindings, buffers.currentStates,
                        buffers.nextStates);
@@ -194,11 +195,12 @@ PreparedInput Mamba2::addDecode(metal::CommandGraph &graph,
                          buffers.decayValues, buffers.skipWeights,
                          buffers.hidden, tapeBinding});
     graph.addParamsAt(mamba2Base(kVerifyMamba2Scan, shape.core),
-                      std::move(scanBindings), params, 14,
+                      std::move(scanBindings), params,
+                      6 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
                       {shape.groupWidth() / scanRowsPerThreadgroup, lanes,
                        shape.groups});
 
-    std::vector<metal::MetalBuffer> gateBindings{
+    metal::BufferList gateBindings{
         buffers.packed, buffers.mixerNorm.buffer, buffers.hidden};
     if (prepare)
       gateBindings.insert(gateBindings.end(),
@@ -222,7 +224,9 @@ PreparedInput Mamba2::addDecode(metal::CommandGraph &graph,
   // Every variant takes the params-through-binding-list form: the conv
   // bias's slot at 21 sits past params either way.
   graph.addParamsAt(kernel_name, std::move(bindings), params,
-                    prepare ? 19u : 17u, {shape.groups, lanes, 1});
+                    prepare ? 11u + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH
+                            : 9u + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
+                    {shape.groups, lanes, 1});
   if (!prepare)
     return {};
   return {buffers.hidden, input};
@@ -239,7 +243,7 @@ PreparedInput Mamba2::addDecodeTree(metal::CommandGraph &graph,
       !treeNodes || !treeCounts)
     throw std::invalid_argument("invalid Mamba2 tree decode geometry");
   (void)kernelShape(shape);
-  std::vector<metal::MetalBuffer> bindings{buffers.packed,
+  metal::BufferList bindings{buffers.packed,
                                            buffers.convolutionWeights};
   const bool prepare = input != LinearInput::Plain;
   if (prepare)
@@ -274,11 +278,13 @@ PreparedInput Mamba2::addDecodeTree(metal::CommandGraph &graph,
   for (uint32_t lane = 0; lane < RICHENGINE_MAXIMUM_BATCH_WIDTH; ++lane)
     params.live_rows[lane] = RICHENGINE_TARGET_VERIFY_ROWS;
   const std::string name =
-      std::string(kVerifyTreeMamba2Fused) + tableSuffix(input);
+      mamba2Base(kVerifyTreeMamba2Fused, shape.core) + tableSuffix(input);
   const std::string kernel_name =
       mamba2Kernel(name, buffers.mixerNorm, shape.innerSize);
   graph.addParamsAt(kernel_name, std::move(bindings), params,
-                    prepare ? 21u : 19u, {shape.groups, lanes, 1});
+                    prepare ? 13u + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH
+                            : 11u + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
+                    {shape.groups, lanes, 1});
   if (!prepare)
     return {};
   return {buffers.hidden, input};
@@ -291,7 +297,7 @@ void Mamba2::addCommit(metal::CommandGraph &graph, Mamba2CommitBuffers buffers,
       !state.valid() || !verifyStride)
     throw std::invalid_argument("invalid Mamba2 commit geometry");
   (void)kernelShape(shape);
-  std::vector<metal::MetalBuffer> bindings{
+  metal::BufferList bindings{
       buffers.packed, buffers.mixed, buffers.stepSizes, buffers.aWeights};
   bindings.reserve(13);
   appendLaneBindings(bindings, buffers.currentStates, buffers.nextStates);
@@ -317,7 +323,7 @@ void Mamba2::addCommitTree(metal::CommandGraph &graph,
       !state.valid() || !retainedPath)
     throw std::invalid_argument("invalid Mamba2 tree commit geometry");
   (void)kernelShape(shape);
-  std::vector<metal::MetalBuffer> bindings{
+  metal::BufferList bindings{
       buffers.packed, buffers.mixed, buffers.stepSizes, buffers.aWeights};
   bindings.reserve(14);
   appendLaneBindings(bindings, buffers.currentStates, buffers.nextStates);
@@ -327,8 +333,8 @@ void Mamba2::addCommitTree(metal::CommandGraph &graph,
                                        state.convolutionStateBytes,
                                        RICHENGINE_TARGET_VERIFY_ROWS};
   graph.beginBakedSpan();
-  graph.add(kVerifyMamba2CommitTree.data(), std::move(bindings), params,
-            {shape.groups, layers, lanes});
+  graph.add(mamba2Base(kVerifyMamba2CommitTree, shape.core),
+            std::move(bindings), params, {shape.groups, layers, lanes});
   graph.endBakedSpan();
 }
 

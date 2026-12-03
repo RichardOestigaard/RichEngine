@@ -1,9 +1,9 @@
 #include "AwakeClock.hpp"
 #include "Env.hpp"
 #include "StderrLine.hpp"
-#include "engine/wire/FdTransport.hpp"
+#include "wire/FdTransport.hpp"
 #include "engine/Bootstrap.hpp"
-#include "engine/wire/Status.hpp"
+#include "wire/Status.hpp"
 #include "model/Model.hpp"
 #include "model/ModelDescriptor.hpp"
 
@@ -547,6 +547,9 @@ int runNative(const NativeArguments &arguments) {
 
   transport.setControlHandler([&pressureMonitor, published] {
     return published->controlPass(pressureMonitor.pressure());
+  });
+  transport.setControlObserver([&pressureMonitor, published] {
+    published->observeMemoryPressure(pressureMonitor.pressure());
   });
   const auto exit = transport.run(bootstrap->nativeLoop());
   switch (exit) {

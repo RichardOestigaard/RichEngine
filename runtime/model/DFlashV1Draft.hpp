@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DFlashDraft.hpp"
+#include "DraftRuntime.hpp"
 #include "Model.hpp"
 #include "WeightImages.hpp"
 #include "WeightStore.hpp"
@@ -67,11 +68,11 @@ struct PackedDFlashV1DraftFiles final {
   [[nodiscard]] WeightFile model() const;
 };
 
-class DFlashV1DraftCheckpointLoader;
+class DraftCheckpointLoader;
 
 using DFlashV1DraftFiles =
     std::variant<PackedDFlashV1DraftFiles,
-                 std::reference_wrapper<DFlashV1DraftCheckpointLoader>>;
+                 std::reference_wrapper<DraftCheckpointLoader>>;
 
 [[nodiscard]] DFlashV1DraftWeights
 loadDFlashV1DraftWeights(metal::MetalBackend &backend,
@@ -82,14 +83,14 @@ loadDFlashV1DraftWeights(metal::MetalBackend &backend,
 // (ops::DraftSelector::addPlain) from packed buffers and the same persistent
 // context ring DFlashDraft uses. The four entry points mirror
 // DFlashDraft's so the runtime dispatches either model identically.
-class DFlashV1Draft final {
+class DFlashV1Draft final : public DraftRuntime {
 public:
   DFlashV1Draft(const DFlashV1DraftWeights &weights, metal::MetalBackend &backend,
              const ops::ExecutionPlans &operators);
 
   void addContextPrefill(metal::CommandGraph &graph,
                          DFlashPrefillBuffers buffers, uint32_t rows,
-                         std::span<const DFlashPrefillSpan> spans) const;
+                         std::span<const DFlashPrefillSpan> spans) const override;
   // `devicePack` binds the committed step's DecodeStepPackLane block: the
   // attention splits take each lane's cache length from it, so the
   // GPU-chained predraft encodes before the host knows them. cacheLengths
@@ -97,17 +98,25 @@ public:
   void addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
                  const ops::Projection &vocabularyProjection,
                  std::span<const uint32_t> cacheLengths,
-                 const metal::MetalBuffer &devicePack = {}) const;
+                 const metal::MetalBuffer &devicePack,
+                 std::span<const uint32_t> passLimits) const override;
   // The plain draft has no candidate DAG, so treeMask is ignored: its
   // selector always emits the seven-token chain.
   void addSelection(metal::CommandGraph &graph,
                     const ops::DraftSelectorBuffers &buffers,
                     std::span<const uint32_t> anchors,
                     std::span<const ops::SamplingPolicy> policies,
-                    uint32_t treeMask) const;
+                    uint32_t treeMask) const override;
   void addContextCommit(metal::CommandGraph &graph,
                         DFlashContextBuffers buffers,
-                        std::span<const uint32_t> startPositions) const;
+                        std::span<const uint32_t> startPositions) const override;
+  [[nodiscard]] DraftKind draftKind() const noexcept override {
+    return DraftKind::DFlashV1;
+  }
+  [[nodiscard]] bool chainable() const noexcept override { return true; }
+  [[nodiscard]] const DFlashV1Draft *asDFlashV1() const noexcept override {
+    return this;
+  }
 
   const DFlashV1DraftWeights &weights() const { return weights_; }
 

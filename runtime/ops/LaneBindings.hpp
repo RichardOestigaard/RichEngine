@@ -1,18 +1,18 @@
 #pragma once
 
 #include "metal/abi/ExecutionGeometry.h"
-#include "metal/MetalBackend.hpp"
+#include "metal/CommandGraph.hpp"
 
 #include <array>
 #include <span>
 #include <stdexcept>
-#include <vector>
 
 namespace richengine::ops {
 
 // Batched kernels bind one buffer per lane for each per-lane state tensor and
 // index them by lane, so every slot must be bound even when fewer lanes run.
-inline void appendLaneBindings(std::vector<metal::MetalBuffer> &bindings,
+template <class Bindings>
+inline void appendLaneBindings(Bindings &bindings,
                                std::span<const metal::MetalBuffer> first,
                                std::span<const metal::MetalBuffer> second) {
   constexpr size_t lanes = RICHENGINE_MAXIMUM_BATCH_WIDTH;
@@ -22,9 +22,6 @@ inline void appendLaneBindings(std::vector<metal::MetalBuffer> &bindings,
   bindings.insert(bindings.end(), second.begin(), second.end());
 }
 
-// Appends one padded per-lane binding vector in kernel order.
-inline void appendLaneBindings(std::vector<metal::MetalBuffer> &bindings,
-                               std::span<const metal::MetalBuffer> lanes);
 // A per-lane buffer of each lane of `lanes` (at least one), and lane 0's in
 // every slot past them, as a padded lane binds.
 inline std::array<metal::MetalBuffer, RICHENGINE_MAXIMUM_BATCH_WIDTH>
@@ -37,10 +34,20 @@ laneBindings(std::span<const metal::MetalBuffer> lanes) {
   return result;
 }
 
-inline void appendLaneBindings(std::vector<metal::MetalBuffer> &bindings,
+template <class Bindings>
+inline void appendLaneBindings(Bindings &bindings,
                                std::span<const metal::MetalBuffer> lanes) {
   const auto padded = laneBindings(lanes);
   bindings.insert(bindings.end(), padded.begin(), padded.end());
+}
+
+// One buffer bound in every lane slot: the per-lane dispatches whose grid
+// never selects a lane past zero still owe every slot a binding.
+template <class Bindings>
+inline void appendLaneRepeat(Bindings &bindings,
+                             const metal::MetalBuffer &buffer) {
+  for (size_t lane = 0; lane < RICHENGINE_MAXIMUM_BATCH_WIDTH; ++lane)
+    bindings.push_back(buffer);
 }
 
 } // namespace richengine::ops

@@ -68,10 +68,12 @@ public:
   [[nodiscard]] bool released() const noexcept override { return released_; }
   void release() override;
   [[nodiscard]] bool restore() override;
-  // Runs once after restore() has rewritten the last image — for load-time
+  // Runs after restore() has rewritten the last image — for load-time
   // transforms of image bytes a restore overwrites (the wbf16 repack, which
-  // narrows float-segment planes in place).
-  void setPostRestore(std::function<void()> hook) { postRestore_ = std::move(hook); }
+  // narrows float-segment planes in place). Multiple independent transforms
+  // may be registered; they run in registration order.
+  void addPostRestore(std::function<void()> hook) { postRestore_.push_back(std::move(hook)); }
+  void setPostRestore(std::function<void()> hook) { addPostRestore(std::move(hook)); }
   // Admits each image's re-allocation through the engine's budget and host
   // margins (MemoryGovernor::PreserveHostReserve); unset, restore allocates
   // directly as before.
@@ -95,7 +97,7 @@ private:
     metal::MetalBuffer buffer;
     ImageWriter write;
   };
-  std::function<void()> postRestore_;
+  std::vector<std::function<void()>> postRestore_;
   metal::AllocationAdmission restoreAdmission_;
   metal::MetalBackend *backend_;
   std::string contentIdentity_;

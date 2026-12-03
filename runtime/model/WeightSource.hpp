@@ -21,7 +21,7 @@ void readWeightBytes(int descriptor, uint64_t offset, std::span<uint8_t> bytes);
 // change the open file.
 class WeightSource final {
 public:
-  explicit WeightSource(const std::filesystem::path &path);
+  explicit WeightSource(const std::filesystem::path &path, bool useNoCache = true);
   ~WeightSource();
   WeightSource(const WeightSource &) = delete;
   WeightSource &operator=(const WeightSource &) = delete;

@@ -6,7 +6,7 @@
 #include "TestKvTier.hpp"
 #include "TestStatus.hpp"
 #include "engine/cache/Cache.hpp"
-#include "engine/wire/FdTransport.hpp"
+#include "wire/FdTransport.hpp"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -333,6 +333,13 @@ void testControlWaitsForTheCommandInFlight() {
   harness.executor.onSubmit = [&submitted] { submitted.set_value(); };
   std::atomic<int> passes{0};
   std::atomic<bool> passedInFlight{false};
+  std::atomic<int> observations{0};
+  std::atomic<bool> observedInFlight{false};
+  harness.transport.setControlObserver([&harness, &observations, &observedInFlight] {
+    if (harness.loop.commandInFlight())
+      observedInFlight = true;
+    ++observations;
+  });
   harness.transport.setControlHandler([&harness, &passes, &passedInFlight] {
     if (harness.loop.commandInFlight())
       passedInFlight = true;
@@ -350,12 +357,15 @@ void testControlWaitsForTheCommandInFlight() {
   harness.transport.controlNotifier()();
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   const int passesInFlight = passes;
+  const int observationsInFlight = observations;
   *harness.executor.ticketReady = true;
   harness.executor.heldCompletion();
   require(finish(loop) == engine::NativeProcessExit::CleanEof,
           "the control pass after the command did not end the loop cleanly");
   require(passesInFlight == 0,
           "a control pass ran while the command was in flight");
+  require(observationsInFlight > 0 && observedInFlight,
+          "the in-flight control observer did not sample pressure");
   require(passes == 1 && !passedInFlight,
           "the deferred control pass did not run once after the command");
 }

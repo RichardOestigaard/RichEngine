@@ -212,7 +212,8 @@ VERIFY_ATTENTION_STORE_TM(verify_attention_bf16_store_k4q8d128_tm, 4, bfloat, 12
 // stores. Packed-INT4 pages copy bytes; quantized tensors move their
 // per-token scale alongside.
 template <uint KVHeads, typename CacheElement,
-          uint HeadDim = RICHENGINE_KV_HEAD_DIMENSION>
+          uint HeadDim = RICHENGINE_KV_HEAD_DIMENSION,
+          bool ValuesTokenMajor = false>
 inline void richengine_compact_verify_tree_phase(
     RICHENGINE_LANE_PARAMS(device const RichKvPage *, page_table),
     constant RichChunkedPrefillParams *params,
@@ -273,12 +274,19 @@ inline void richengine_compact_verify_tree_phase(
       }
     } else {
       const auto key = source.keys[source_offset * key_width + thread_index];
-      const auto value = source.values[thread_index * RichKvPageTokens +
-                                     source_offset];
+      const auto value =
+          ValuesTokenMajor
+              ? source.values[source_offset * key_width + thread_index]
+              : source.values[thread_index * RichKvPageTokens + source_offset];
       threadgroup_barrier(mem_flags::mem_device);
       destination.keys[destination_offset * key_width + thread_index] = key;
-      destination.values[thread_index * RichKvPageTokens +
-                         destination_offset] = value;
+      if constexpr (ValuesTokenMajor) {
+        destination.values[destination_offset * key_width + thread_index] =
+            value;
+      } else {
+        destination.values[thread_index * RichKvPageTokens +
+                           destination_offset] = value;
+      }
     }
     if (quantized && thread_index == 0) {
       destination.key_scales[destination_offset] = key_scale;
@@ -324,4 +332,23 @@ VERIFY_TREE_COMPACT(verify_tree_attention_bf16_compact_k8d128, 8, bfloat, 128)
 VERIFY_TREE_COMPACT(verify_tree_attention_q8_compact_k4d128, 4, int8_t, 128)
 VERIFY_TREE_COMPACT(verify_tree_attention_int4_compact_k4d128, 4, RichKvPacked4, 128)
 VERIFY_TREE_COMPACT(verify_tree_attention_bf16_compact_k4d128, 4, bfloat, 128)
+
+#define VERIFY_TREE_COMPACT_TM(Name, Heads, CacheElement, HeadDim)          \
+  kernel void Name(                                                        \
+      RICHENGINE_LANE_BUFFER_ARGS(device const RichKvPage *, page_table, 0), \
+      device const uint *retained_path                                      \
+          [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                        \
+      device const uint *retained_count                                     \
+          [[buffer(1 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                    \
+      constant RichChunkedPrefillParams *params                             \
+          [[buffer(2 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                  \
+      uint group [[threadgroup_position_in_grid]],                         \
+      uint thread_index [[thread_index_in_threadgroup]]) {                 \
+    richengine_compact_verify_tree_phase<Heads, CacheElement, HeadDim, true>( \
+        RICHENGINE_LANE_VALUES(page_table), params,                         \
+        retained_path, retained_count, group, thread_index);                \
+  }
+VERIFY_TREE_COMPACT_TM(verify_tree_attention_q8_compact_kv2_g8_tm, 2, int8_t, 256)
+VERIFY_TREE_COMPACT_TM(verify_tree_attention_bf16_compact_kv2_g8_tm, 2, bfloat, 256)
+#undef VERIFY_TREE_COMPACT_TM
 #undef VERIFY_TREE_COMPACT

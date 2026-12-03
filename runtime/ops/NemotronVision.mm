@@ -31,6 +31,7 @@ constexpr uint64_t kFloatBytes = 4;
 constexpr NemotronVisionLayout kTower{.depth = 32,
                                       .hiddenSize = 1280,
                                       .patchDimension = 768,
+                                      .videoPatchDimension = 1536,
                                       .intermediateSize = 5120,
                                       .mergedHiddenSize = 5120,
                                       .projectorHiddenSize = 20480,
@@ -44,6 +45,7 @@ constexpr NemotronVisionLayout kTower{.depth = 32,
 static_assert(kTower.hiddenSize % kGemmColumnTile == 0 &&
                   kTower.intermediateSize % kGemmColumnTile == 0 &&
                   kTower.patchDimension % kGemmColumnTile == 0 &&
+                  kTower.videoPatchDimension % kGemmColumnTile == 0 &&
                   kTower.mergedHiddenSize % kMergerColumnTile == 0 &&
                   kTower.projectorHiddenSize % kMergerColumnTile == 0 &&
                   kTower.headDimension % 16 == 0,
@@ -62,7 +64,7 @@ scratchLayout(const NemotronVisionLayout &layout, uint32_t maximumPatches) {
   const uint64_t hidden = layout.hiddenSize;
   const uint64_t headRows = uint64_t{layout.heads} * padded;
   return {
-      rows * layout.patchDimension * kBf16Bytes,       // Patches
+      rows * layout.videoPatchDimension * kBf16Bytes,  // Patches
       rows * hidden * kFloatBytes,                     // Hidden
       rows * hidden * kBf16Bytes,                      // Normalized
       rows * hidden * kBf16Bytes,                      // Query
@@ -149,8 +151,14 @@ void NemotronVision::encode(CommandGraph &graph, ImageGrid grid,
                             const MetalBuffer &pixels,
                             const MetalBuffer &embeddings) const {
   const NemotronVisionLayout &layout = model_.layout;
-  if (!grid.valid() || grid.patches() > maximumPatches_ || grid.frames != 1)
+  if (!grid.valid() || grid.patches() > maximumPatches_)
     throw std::invalid_argument("image grid exceeds the Nemotron vision encoder");
+  // One still frame convolves the three-channel projection; a frame pair
+  // convolves the six-channel video projection over both frames (the mmproj's
+  // v.patch_embd.weight.1, two RGB frames packed frame-major).
+  if (!grid.frames || grid.frames > 2)
+    throw std::invalid_argument(
+        "the Nemotron encoder takes one still frame or one frame pair");
   const auto patches = static_cast<uint32_t>(grid.patches());
   const uint32_t tokens = patches + layout.registers;
   if (!pixels || pixels.sizeBytes() < grid.pixelBytes())
@@ -164,6 +172,8 @@ void NemotronVision::encode(CommandGraph &graph, ImageGrid grid,
   const uint32_t padded = roundUp(tokens, kKeyTile);
   const uint32_t merged = grid.mergedTokens();
   const VisionGridParams gridParams{grid.height, grid.width};
+  const VisionPatchifyParams patchifyParams{grid.height, grid.width,
+                                            grid.frames};
   const NemotronVisionPrepareParams prepareParams{grid.height, grid.width,
                                                   tokens, layout.registers};
   const VisionQkvParams qkvParams{tokens, padded, 0};
@@ -179,14 +189,17 @@ void NemotronVision::encode(CommandGraph &graph, ImageGrid grid,
                      uint64_t{rowsGemm} * layout.hiddenSize * kFloatBytes - registerBytes);
 
   graph.add(std::string(kNemotronVisionPatchify),
-            {pixels, scratch(Scratch::Patches)}, gridParams, {patches, 1, 1});
+            {pixels, scratch(Scratch::Patches)}, patchifyParams,
+            {patches, 1, 1});
   graph.add(std::string(kNemotronVisionPrepare),
             {model_.positionTable, model_.classEmbedding, hidden}, prepareParams,
             {rowsGemm, 1, 1});
+  const bool pair = grid.frames == 2;
   addGemm(graph, kVisionGemmM64n128Residual.data(), scratch(Scratch::Patches),
-          model_.patchEmbedding, model_.zeroBias, hiddenPatch, hiddenPatch,
-          layout.hiddenSize, layout.patchDimension, patches, kGemmRowTile,
-          kGemmColumnTile);
+          pair ? model_.videoPatchEmbedding : model_.patchEmbedding,
+          model_.zeroBias, hiddenPatch, hiddenPatch, layout.hiddenSize,
+          pair ? layout.videoPatchDimension : layout.patchDimension, patches,
+          kGemmRowTile, kGemmColumnTile);
 
   for (const NemotronVisionBlock &block : model_.blocks) {
     addNorm(graph, hidden, block.norm1, normalized, tokens);

@@ -18,6 +18,7 @@
 // reads, which dominate the step, are unaffected.
 
 #include "model/RuntimeImpl.hpp"
+#include "model/impl/DiffusionState.hpp"
 #include "Tuning.hpp"
 
 #include "ops/Canvas.hpp"
@@ -41,7 +42,7 @@ constexpr std::array<uint32_t, 3> kCanvasStopTokens = {1, 106, 50};
 // entropy rings a chunked command drains through, the commit/spec inputs
 // (kept apart from `positions` so an in-flight commit is never rewritten),
 // and the self-conditioning chain's intermediates.
-struct Runtime::Impl::DiffusionLaneArena final {
+struct DiffusionLaneArena final {
   MetalBuffer tokens[2];
   MetalBuffer argmaxRing[CanvasStepDriver::kMaxStepsPerCommand];
   MetalBuffer argmaxCur;
@@ -70,7 +71,7 @@ struct Runtime::Impl::DiffusionLaneArena final {
 // `lanes`; `headHidden`/`logits` are the concatenated row space the batched
 // trunk and LM head write — one buffer, lane l's slice at row offset l's
 // cumulative rows. Everything else rides the ordinary prefill arena.
-struct Runtime::Impl::DiffusionCanvasArena final {
+struct DiffusionCanvasArena final {
   DiffusionCanvasArena(MetalBackend &backend,
                        const RuntimeGeometry &geometry, uint32_t rows)
       : backend_(backend), geometry_(geometry), rows_(rows) {
@@ -160,13 +161,13 @@ struct Runtime::Impl::DiffusionCanvasArena final {
   MetalBuffer logits;
 };
 
-Runtime::Impl::DiffusionCanvasArena &Runtime::Impl::canvasArena() {
-  if (!diffusion_.canvasArena_) {
+DiffusionCanvasArena &Runtime::Impl::canvasArena() {
+  if (!diffusion_->canvasArena_) {
     const DiffusionSchedule &schedule = package.descriptor.target.diffusion;
-    diffusion_.canvasArena_ = std::make_shared<DiffusionCanvasArena>(
+    diffusion_->canvasArena_ = std::make_shared<DiffusionCanvasArena>(
         backend, geometry, schedule.canvasLength);
   }
-  return *diffusion_.canvasArena_;
+  return *diffusion_->canvasArena_;
 }
 
 const DiffusionGemmaWeights &Runtime::Impl::diffusionWeights() const {
@@ -218,7 +219,7 @@ void Runtime::Impl::encodeCanvasLaneFront(
   const float softcap = geometry.target.logitSoftcap;
   const MetalBuffer sc =
       step == schedule.maxDenoisingSteps ? a.scZero : lane.scDown;
-  if (step != schedule.maxDenoisingSteps && diffusion_.canvasProbe_ != "nosc") {
+  if (step != schedule.maxDenoisingSteps && diffusion_->canvasProbe_ != "nosc") {
     const float embedScale = geometry.target.embeddingScale
                                  ? geometry.target.embeddingScale
                                  : std::sqrt(static_cast<float>(hidden));
@@ -254,7 +255,7 @@ void Runtime::Impl::encodeCanvasLaneFront(
                       lane.scDown, buffers.projectionSums, rows,
                       buffers.linearScratch, {}, true);
   }
-  if (diffusion_.canvasProbe_ != "nosc")
+  if (diffusion_->canvasProbe_ != "nosc")
     ops::Canvas::addSelfCondition(graph, hiddenSlice, sc, hiddenSlice, hidden,
                                   rows);
 
@@ -386,9 +387,9 @@ Runtime::Impl::decodeDiffusion(const BatchPlan &plan,
   validatePlan(plan, items, WorkKind::Decode);
   const DiffusionGemmaWeights &weights = diffusionWeights();
   DiffusionSchedule schedule = weights.layout.diffusion;
-  if (diffusion_.canvasMaxSteps_)
+  if (diffusion_->canvasMaxSteps_)
     schedule.maxDenoisingSteps =
-        std::min(schedule.maxDenoisingSteps, diffusion_.canvasMaxSteps_);
+        std::min(schedule.maxDenoisingSteps, diffusion_->canvasMaxSteps_);
   DiffusionCanvasArena &a = canvasArena();
   a.ensureLanes(static_cast<uint32_t>(items.size()));
 
@@ -477,8 +478,8 @@ Runtime::Impl::decodeDiffusion(const BatchPlan &plan,
   double gpuSeconds = 0.0;
   double wallSeconds = 0.0;
   const CanvasStepDriver::Config driverConfig{
-      diffusion_.canvasStepsPerCmd_, diffusion_.canvasPrefixExit_, diffusion_.canvasCommitTail_,
-      diffusion_.canvasExitStable_, diffusion_.canvasDriftExit_};
+      diffusion_->canvasStepsPerCmd_, diffusion_->canvasPrefixExit_, diffusion_->canvasCommitTail_,
+      diffusion_->canvasExitStable_, diffusion_->canvasDriftExit_};
   uint32_t rowOffset = 0;
   for (const ModelBatchItem &item : items) {
     Request &entry = request(item.requestId);
@@ -491,7 +492,7 @@ Runtime::Impl::decodeDiffusion(const BatchPlan &plan,
     CanvasLane &lane =
         lanes.emplace_back(entry, item, schedule, a.rows_, driverConfig,
                            kCanvasStopTokens, rowOffset);
-    lane.pageTable = synchronizedPageTable(entry, item);
+    lane.pageTable = synchronizedPageTable(entry, item).base;
     lane.entries = static_cast<uint32_t>(item.pageTable.size());
     lane.canvasSeed = static_cast<uint32_t>(
         entry.sampling.seed ^ (uint64_t{entry.canvasIndex} * 2654435761u));
@@ -564,7 +565,7 @@ Runtime::Impl::decodeDiffusion(const BatchPlan &plan,
         // every lane.
         const MetalBuffer headSums = buffers.projectionSums;
         MetalBuffer finalHidden = buffers.hidden[0];
-        if (diffusion_.canvasProbe_ != "notrunk") {
+        if (diffusion_->canvasProbe_ != "notrunk") {
           const TargetModelPrefillChunk part{
               .buffers = std::move(buffers), .sequences = sequences,
               .rows = spanRows};
@@ -575,7 +576,7 @@ Runtime::Impl::decodeDiffusion(const BatchPlan &plan,
         ops::Normalization::addRmsWithQ4Sums(
             graph, finalHidden, weights.finalNorm, a.headHidden, headSums,
             hidden, spanRows);
-        if (diffusion_.canvasProbe_ != "notail")
+        if (diffusion_->canvasProbe_ != "notail")
         {
           TargetModelPrefillBuffers head =
               detail::prefillBuffers(*prefillArena, 0);
@@ -585,7 +586,7 @@ Runtime::Impl::decodeDiffusion(const BatchPlan &plan,
         }
         // Per-lane tails: row stats and the entropy accept on the lane's
         // own logits slice and ring buffers.
-        for (size_t i = 0; i < lanes.size() && diffusion_.canvasProbe_ != "notail";
+        for (size_t i = 0; i < lanes.size() && diffusion_->canvasProbe_ != "notail";
              ++i) {
           CanvasLane &lane = lanes[i];
           if (lane.canvasDone || slot >= lane.chunk.count)
@@ -653,7 +654,7 @@ Runtime::Impl::decodeDiffusion(const BatchPlan &plan,
           break;
         }
       }
-      if (diffusion_.canvasSpecPrefill_ && !lane.specPrefill && !lane.canvasDone &&
+      if (diffusion_->canvasSpecPrefill_ && !lane.specPrefill && !lane.canvasDone &&
           lane.driver.speculationArmed()) {
         lane.specSnapshot =
             lane.sampler.commit(lane.committed, kCanvasStopTokens).tokens;

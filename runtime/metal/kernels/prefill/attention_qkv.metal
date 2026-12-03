@@ -92,6 +92,31 @@ prefill_attention_qkv_k2q16d128(device const bfloat *qkv [[buffer(0)]],
       simd_group);
 }
 
+
+// MiniCPM5-MoE's gated KV2 group-16 core of 128: each query head packs
+// [query|gate], the full head rotates, and no per-head norms run.
+kernel void
+prefill_attention_qkv_gate_k2q16d128(device const bfloat *qkv [[buffer(0)]],
+                            device const bfloat *q_norm [[buffer(1)]],
+                            device const bfloat *k_norm [[buffer(2)]],
+                            device const float *rope_cos [[buffer(3)]],
+                            device const float *rope_sin [[buffer(4)]],
+                            device bfloat *queries [[buffer(5)]],
+                            device bfloat *chunk_keys [[buffer(6)]],
+                            device bfloat *chunk_values [[buffer(7)]],
+                            constant FullPrefillParams &params [[buffer(8)]],
+                            uint task [[threadgroup_position_in_grid]],
+                            uint thread_index [[thread_index_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float reductions[8];
+  threadgroup bfloat normalized[256];
+  full_qkv_storage_phase<32, 2, 128, 64, true, false>(
+      qkv, q_norm, k_norm, rope_cos, rope_sin, queries, chunk_keys,
+      chunk_values, params, reductions, normalized, task, thread_index, lane,
+      simd_group);
+}
+
 #define PREFILL_ATTENTION_QKV_HD64(Name, W) \
   kernel void Name( \
       device const bfloat *qkv [[buffer(0)]], \
@@ -219,6 +244,17 @@ kernel void prefill_attention_gate_kv2_g12(
     uint index [[thread_position_in_grid]],
     uint grid_size [[threads_per_grid]]) {
   full_attention_gate_prefill_phase<24, 2>(
+      packed_qkv, attention, hidden, params, index, grid_size);
+}
+
+kernel void prefill_attention_gate_k2q16d128(
+    device const bfloat *packed_qkv [[buffer(0)]],
+    device const bfloat *attention [[buffer(1)]],
+    device bfloat *hidden [[buffer(2)]],
+    constant FullPrefillParams &params [[buffer(3)]],
+    uint index [[thread_position_in_grid]],
+    uint grid_size [[threads_per_grid]]) {
+  full_attention_gate_prefill_phase<32, 2, 128, true>(
       packed_qkv, attention, hidden, params, index, grid_size);
 }
 

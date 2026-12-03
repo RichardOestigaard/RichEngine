@@ -121,7 +121,7 @@ public:
   CompositeStateImpl &operator=(const CompositeStateImpl &) = delete;
 
   [[nodiscard]] uint64_t bytes() const noexcept override {
-    return layout_.cachedBytes();
+    return bytes_;
   }
   [[nodiscard]] uint64_t residentBytes() const noexcept override {
     return disk_ ? 0 : bytes();
@@ -142,7 +142,7 @@ private:
                      std::shared_ptr<SlotFile> file,
                      std::shared_ptr<StateStaging> staging);
   CompositeStateImpl(CompositeStateLayout layout, LogicalLengths lengths,
-                     std::shared_ptr<SlotFile> file,
+                     uint64_t bytes, std::shared_ptr<SlotFile> file,
                      std::shared_ptr<SlotFile::Slot> disk);
   // Copies the spans of one state into staging and starts the write that
   // carries them to disk; the ticket's state() is the disk copy. Null when
@@ -152,13 +152,14 @@ private:
   write(const std::shared_ptr<SlotFile> &file,
         const std::shared_ptr<StateStaging> &staging,
         const std::vector<std::span<std::byte>> &spans,
-        CompositeStateLayout layout, LogicalLengths lengths,
+        CompositeStateLayout layout, LogicalLengths lengths, uint64_t bytes,
         std::function<void()> completion);
 
   std::shared_ptr<StateBufferPool> pool_;
   CachedStateBuffers buffers_;
   CompositeStateLayout layout_;
   LogicalLengths lengths_;
+  uint64_t bytes_ = 0;
   std::shared_ptr<SlotFile> file_;
   std::shared_ptr<StateStaging> staging_;
   std::shared_ptr<SlotFile::Slot> disk_;

@@ -5,7 +5,7 @@
 // before the first tuning() snapshot builds.
 
 #include "TestChecks.hpp"
-#include "model/ModelPolicy.hpp"
+#include "ModelPolicy.hpp"
 
 #include <cstdlib>
 #include <iostream>

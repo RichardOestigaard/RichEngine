@@ -59,9 +59,10 @@ The engine's existing split already implements the repo's core techniques:
 - Spatial is the throughput dim: sp64->sp2048 doubled M3 Pro to 16.77
   TFLOPS (95% sustained over 5 s, no throttle). Large chunks mandatory;
   small prompts underutilize — calibration already gates this.
-- M5 ANE is the same H16 family as M4 — channel-count tuning transfers.
-  macOS 26.x broke `compileModelAtURL`; in-memory compile (our route) is
-  the fix.
+- M5 ANE is the H17 generation (`h17s` in CoreAI compilation targets),
+  not M4's H16 family. Channel-count measurements still transfer only when
+  revalidated on the local architecture. macOS 26.x broke
+  `compileModelAtURL`; in-memory compile (our route) is the fix.
 - Eval fixed cost decomposes (deep dives 3+5): ~0.11 ms/eval chained is
   *already optimal*. Unchained evals cost more (131.6 vs 102.0 us on the
   copy program) because each waits on a ~104 us completion roundtrip that
@@ -77,11 +78,24 @@ The engine's existing split already implements the repo's core techniques:
   `doEvaluateDirectWithModel:` (semaphore wait, no timeout): probe new
   argument shapes only in a sacrificial process.
 
+## External corroboration
+
+External ANE draft-offload work is directionally encouraging but is not
+local proof. Haku's DSpark-on-ANE experiment reports a faster draft block,
+byte-identical greedy output and larger gains under machine saturation;
+Anemone reports correct encoder-style backbone offload with substantial
+energy savings. Both use different runtimes, artifact contracts and memory
+layouts. Treat them as feasibility evidence only — RichEngine still needs
+transport measurements and end-to-end acceptance benchmarks.
+
 ## Likely losers
 
-- ANE decode on >=2B models: decode is bandwidth-bound, weights stream from
-  DRAM either way; Metal decode tiles (139-303 tok/s) win. Exception: d1-3B
-  where the point is freeing the GPU, not speed.
+- ANE decode on >=2B models, for latency: decode is bandwidth-bound,
+  weights stream from DRAM either way; Metal decode tiles (139-303 tok/s)
+  win. Exception: d1-3B where the point is freeing the GPU, not speed.
+  This is a latency verdict, not an energy verdict. Small dense models with
+  tree or block verification may still win on joules/token; treat that as
+  separate battery-mode research requiring power measurement.
 - Per-expert MoE evals (measured 2026-10-26, M5 Pro): ~0.20 ms fixed cost
   per evaluation, ~0.4 us/row marginal, and a 512-channel expert only gets
   ~6 TFLOPS effective of the W8A8 peak — the GPU grouped pass is ~1.6x

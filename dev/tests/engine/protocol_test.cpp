@@ -1,5 +1,5 @@
 #include "ProtocolPeer.hpp"
-#include "engine/wire/Protocol.hpp"
+#include "wire/Protocol.hpp"
 
 #include <algorithm>
 #include <array>
@@ -70,7 +70,8 @@ constexpr size_t generationPrompt = scoreCount + 4;
 constexpr size_t flags = generationPrompt + 4;
 constexpr size_t sharedPrefix = flags + 4;
 constexpr size_t branchBoundary = sharedPrefix + 4;
-static_assert(branchBoundary + 4 == kRequestFixedBytes);
+constexpr size_t sparseCount = branchBoundary + 4;
+static_assert(sparseCount + 4 == kRequestFixedBytes);
 } // namespace request_offset
 
 uint32_t loadU32(const std::vector<uint8_t> &bytes, size_t offset) {
@@ -304,10 +305,51 @@ void testRequestRoundTrip() {
   CHECK(test, roundTrip(progress) == progress);
 }
 
+void expectRequestIssue(std::string_view test, const RequestFrame &invalid,
+                        IssueCode code,
+                        const ProtocolLimits &limits = kLimits);
+
+void testSparsePositions() {
+  constexpr std::string_view test = "sparse positions";
+  RequestFrame sparse = exampleRequest();
+  sparse.sparsePositions = {0, 3, 4, 8, 9};
+  CHECK(test, roundTrip(sparse) == sparse);
+  const std::vector<uint8_t> wire = peer::serialize(sparse);
+  CHECK(test, loadU32(wire, kFrameHeaderBytes + request_offset::sparseCount) ==
+                  sparse.sparsePositions.size());
+
+  RequestFrame shortPositions = sparse;
+  shortPositions.sparsePositions.pop_back();
+  expectRequestIssue(test, shortPositions, IssueCode::InvalidCount);
+
+  RequestFrame repeated = sparse;
+  repeated.sparsePositions[2] = repeated.sparsePositions[1];
+  expectRequestIssue(test, repeated, IssueCode::InvalidCount);
+
+  RequestFrame decreasing = sparse;
+  decreasing.sparsePositions = {0, 4, 3, 8, 9};
+  expectRequestIssue(test, decreasing, IssueCode::InvalidCount);
+
+  RequestFrame scored = sparse;
+  scored.logicalMaxOutputTokens = 0;
+  scored.scoreTokens = {11, 12};
+  expectRequestIssue(test, scored, IssueCode::InvalidCount);
+
+  RequestFrame image = exampleImageRequest();
+  image.sparsePositions = {0, 4, 8};
+  expectRequestIssue(test, image, IssueCode::InvalidCount);
+
+  RequestFrame audio = sparse;
+  audio.audioSpans = {{0, 1, 8, 0x1111222233334444ULL,
+                       0x5555666677778888ULL}};
+  audio.audioMel.resize(audio.audioSpans[0].melBytes());
+  expectRequestIssue(test, audio, IssueCode::InvalidCount);
+}
+
 // A request's error carries its id, so the stream survives it.
 void expectRequestIssue(std::string_view test, const RequestFrame &invalid,
                         IssueCode code,
-                        const ProtocolLimits &limits = kLimits) {
+                        const ProtocolLimits &limits) {
   auto decoded = decodeClient(peer::serialize(invalid), limits);
   CHECK(test, !decoded);
   if (decoded.issue) {
@@ -1045,6 +1087,7 @@ int main(int argc, char **argv) {
   try {
     testGoldenVectors(argv[1]);
     testRequestRoundTrip();
+    testSparsePositions();
     testScoreRequestAndDoneLogits();
     testClientAndEventStreams();
     testOneByteIncrementalParsing();

@@ -1721,13 +1721,14 @@ kernel void decode_accept_tree(
     retained_path[i] = path[i];
 }
 
-// Splices ANE-produced alternates into the comb's sibling-leaf rows (8..14),
-// one per proposal slot, when the predictor job finished before this dispatch
-// executes. The flag carries the job serial the encode snapshot named
-// `expected`; the job writes the token block, then the serial with release
-// order, so an acquired match also publishes the tokens. A NONE token keeps
-// the draft's own second-best leaf, and rows past the tree's node count are
-// not nodes at all.
+// Splices ANE-produced alternates into the comb's sibling-leaf rows (the
+// node block's back half), one per representable proposal slot, when the
+// predictor job finished before this dispatch executes. Proposal slots past
+// that half have no tree row. The flag carries the job serial the encode
+// snapshot named `expected`; the job writes the token block, then the serial
+// with release order, so an acquired match also publishes the tokens. A NONE
+// token keeps the draft's own second-best leaf, and rows past the tree's
+// node count are not nodes at all.
 kernel void tree_leaf_patch(
     device uint *tree_tokens [[buffer(0)]],
     device const uint *medusa_tokens [[buffer(1)]],
@@ -1739,11 +1740,12 @@ kernel void tree_leaf_patch(
                            mem_flags::mem_device) != params.expected)
     return;
   constexpr uint Leaves = RICHENGINE_DRAFT_PROPOSAL_TOKENS;
+  constexpr uint ChainRows = RICHENGINE_TREE_VERIFY_NODES / 2;
   const uint lane = index / Leaves;
   const uint slot = index % Leaves;
-  if (lane >= params.lanes)
+  if (lane >= params.lanes || slot >= ChainRows)
     return;
-  const uint row = RICHENGINE_TREE_VERIFY_NODES / 2 + slot;
+  const uint row = ChainRows + slot;
   if (row >= tree_counts[lane])
     return;
   const uint token = medusa_tokens[index];

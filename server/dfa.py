@@ -1581,7 +1581,14 @@ def _answer(nfa, spec):
         if spec.response_regex is None
         else _regex(nfa, spec.response_regex)
     )
-    return _cat(nfa, [_ws(nfa), value, _ws(nfa)])
+    parts = []
+    if spec.thinking:
+        # The think rule's WS: whitespace setting the answer apart from the
+        # reasoning. The grammar's answer rule starts with the value itself,
+        # so without thinking the value starts the reply.
+        parts.append(_ws(nfa))
+    parts += [value, _ws(nfa)]
+    return _cat(nfa, parts)
 
 
 def _tools_body(nfa, spec, policy, dialect, markers):
@@ -1634,7 +1641,11 @@ def _tools_body(nfa, spec, policy, dialect, markers):
             )
         else:
             tail = ws()
-        body = _cat(nfa, [ws(), call(), tail])
+        # A call comes first in the grammar; the whitespace setting it apart
+        # is the think rule's WS, so without thinking the call starts the
+        # reply.
+        head = [ws()] if spec.thinking else []
+        body = _cat(nfa, head + [call(), tail])
         if not policy.required:
             body = _alt(nfa, [body, _answer(nfa, spec)])
         return body
@@ -1650,8 +1661,13 @@ def _spec_frag(nfa, spec, markers):
             parts += [
                 _embed_dfa(nfa, _not_contains([spec.think_end.encode()])),
                 _lit(nfa, spec.think_end.encode(), marker=True),
+                # The think rule's WS: whitespace setting the answer apart
+                # from the reasoning. llguidance's %json admits no leading
+                # whitespace before the root value itself, so without
+                # thinking the value starts the reply.
+                _ws(nfa),
             ]
-        parts += [_ws(nfa), _json_value(nfa, spec.response_schema, 0)]
+        parts.append(_json_value(nfa, spec.response_schema, 0))
         return _cat(nfa, parts)
     if spec.kind == "regex":
         parts = []

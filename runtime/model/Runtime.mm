@@ -2,10 +2,11 @@
 #include "AwakeClock.hpp"
 #include "Env.hpp"
 #include "model/AnePredictor.hpp"
-#include "model/ModelPolicy.hpp"
+#include "ModelPolicy.hpp"
 #include "model/CompositeStateStorage.hpp"
 #include "model/TargetModel.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "model/SpeculativeRows.hpp"
 
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
@@ -44,6 +45,7 @@
 #include <vector>
 
 #include "model/RuntimeImpl.hpp"
+#include "model/impl/DiffusionState.hpp"
 
 namespace richengine::model {
 
@@ -56,6 +58,116 @@ Runtime::Runtime(RuntimeContext context)
           std::make_unique<Impl>(context))) {}
 
 Runtime::~Runtime() = default;
+
+Runtime::Impl::Impl(RuntimeContext value)
+      : backend(value.backend),
+        package(value.package),
+        geometry(RuntimeGeometry::from(value.package, value.kvPages.layout().format,
+                                       value.kvPages.layout())),
+        operators(value.operators),
+        kvPages(value.kvPages),
+        states(value.stateStorage),
+        sampling(geometry.target.vocabularySize,
+                 geometry.target.paddedVocabularySize),
+        // RICHENGINE_DIFFUSION_AR=1 drops a diffusion package onto the
+        // ordinary autoregressive decode path: the trunk is the same
+        // Gemma4Moe weights, and the model keeps its AR capability. The
+        // canvas machinery (arena, warmup, admission) stays parked.
+        diffusion(std::holds_alternative<DiffusionGemmaWeights>(
+                      value.package.target) &&
+                  !tuning().diffusionAr),
+        diffusion_(std::make_unique<DiffusionState>()),
+        targetModel(std::visit(
+                        [&](const TargetModelWeights &weights) {
+                          return TargetModel(weights, geometry.target,
+                                            value.backend, operators);
+                        },
+                        value.package.target)),
+        draftModel(makeDraftRuntime(value.package.draft, geometry.draft,
+                                    value.backend, operators)),
+        aneFfn(value.aneFfn) {
+    speechWeights =
+        package.speech ? &package.speech->tensors : nullptr;
+    if (states.layout() != package.stateLayout() ||
+        kvPages.layout() != geometry.target.kvLayout) {
+      throw std::invalid_argument(
+          "model runtime resources do not match the loaded package");
+    }
+    // A family that fitted its draft's acceptance curve seeds the verify
+    // budget's start and shrink target with it (ModelTuning::verifyPrior);
+    // unset families keep the upstream models' kPrior.
+    if (geometry.tuning.verifyPrior) {
+      VerifyBudget::Acceptance seeded{};
+      seeded.slope = geometry.tuning.verifyPrior->slope;
+      seeded.intercepts = geometry.tuning.verifyPrior->intercepts;
+      verifyBudget_.seedAcceptance(seeded);
+    }
+    prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
+    decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
+    penaltyTable = decodeArena->packed(DecodeTensor::PenaltyState, kLaneCount);
+    // The folded-commit tape is GDN- and Mamba-2-only: LFM2's conv layers
+    // share the state layout but keep the standalone commit. Archs with
+    // auxiliary state (qwen4exp's PLE history and QSA pending keys) keep the
+    // standalone commit for now: the folded scan's tape replay corrupts the
+    // decode state of exactly those models — coherent output requires the
+    // commit path. RICHENGINE_GDN_FOLD_AUX (presence) re-enables the tape
+    // for them while the fold bug is open.
+    if ((geometry.target.gdnLayers || geometry.target.mambaLayers) &&
+        (!geometry.target.stateLayout.auxiliaryBytes ||
+         std::getenv("RICHENGINE_GDN_FOLD_AUX")) &&
+        !std::getenv("RICHENGINE_NO_GDN_FOLD")) {
+      const uint64_t layerBytes = gdnTapeLayerBytes();
+      gdnTape_ = backend.allocateBuffer(
+          uint64_t{kLaneCount} * 2 * geometry.target.stateLayout.layers *
+              layerBytes,
+          BufferStorage::Shared, "gdn-decode-tape");
+    }
+    preparePolicyPipelines();
+    if (const char *path = tuning().aneMedusa) {
+      std::string error;
+      aneMedusa_ = AnePredictor::load(path, error);
+      if (!aneMedusa_)
+        throw std::invalid_argument("RICHENGINE_ANE_MEDUSA: " + error);
+      aneLeafTokens_ = backend.allocateBuffer(
+          kLaneCount * RICHENGINE_DRAFT_PROPOSAL_TOKENS * sizeof(uint32_t),
+          BufferStorage::Shared, "ane-leaf-tokens");
+      aneFlag_ = backend.allocateBuffer(sizeof(uint32_t),
+                                        BufferStorage::Shared, "ane-flag");
+      *static_cast<uint32_t *>(aneFlag_.contents()) = 0xffffffffu;
+    }
+    if (const char *path = tuning().anePredraft) {
+      std::string error;
+      anePredraft_ = AnePredictor::load(path, error);
+      if (!anePredraft_)
+        throw std::invalid_argument("RICHENGINE_ANE_PREDRAFT: " + error);
+    }
+    if (const char *path = tuning().aneDspark) {
+      if (geometry.draft.kind != DraftKind::DSpark)
+        throw std::invalid_argument("RICHENGINE_ANE_DSPARK requires a DSpark draft");
+      const ane::DSparkGeometry backboneGeometry{
+          .lanes = 1,
+          .queryRows = geometry.draft.queryRows(),
+          .hiddenSize = geometry.draft.hiddenSize,
+          .layers = geometry.draft.layers,
+          .kvHeads = geometry.draft.kvHeads,
+          .queryHeads = geometry.draft.attentionSize /
+                        geometry.draft.attentionHeadDimension,
+          .headDimension = geometry.draft.attentionHeadDimension,
+          .slidingWindow = geometry.draft.draftWindow(),
+          .ringModulus = geometry.draft.draftWindow(),
+          .proposalLimit = geometry.draft.proposalLimit(),
+          .ropeInterleaved = geometry.draft.ropeInterleaved != 0,
+      };
+      aneDsparkTracker_ = std::make_shared<StateAllocationTracker>();
+      aneDsparkHandoff_ = std::make_unique<richengine::ane::Handoff>(
+          backend, std::chrono::seconds(4));
+      aneDspark_ = std::make_unique<ane::DSparkBackbone>(
+          backend, aneDsparkTracker_, backboneGeometry, path,
+          aneDsparkHandoff_->event());
+    }
+  }
+
+Runtime::Impl::~Impl() = default;
 
 void Runtime::checkHealth() { impl_->backend.checkHealth(); }
 
@@ -156,6 +268,8 @@ StateAdmission Runtime::beginAt(const ModelRequest &request, uint32_t stateLane)
   entry.flags = request.flags;
   entry.scoreTokens.assign(request.scoreTokens.begin(),
                            request.scoreTokens.end());
+  entry.sparsePositions.assign(request.sparsePositions.begin(),
+                               request.sparsePositions.end());
   std::vector<Impl::ImageState> images;
   std::vector<Impl::AudioState> audios;
   const StateAdmission admission =
@@ -329,7 +443,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
   std::array<Impl::Request *, kLaneCount> entries{};
   // Each request's draws before the chunk, which a rerun of it restores.
   std::array<uint64_t, kLaneCount> draws{};
-  CommandGraph graph;
+  CommandGraph graph = impl_->newGraph(Impl::GraphSite::Prefill);
   if (impl_->aneFfn) {
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       draws[lane] = impl_->request(items[lane].requestId).rngCounter;
@@ -349,6 +463,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     impl_->releasePrefillInputBank(inputBank);
     throw;
   }
+  impl_->recordGraph(Impl::GraphSite::Prefill, graph);
   const bool encodesImages = std::any_of(
       entries.begin(), entries.begin() + items.size(), [](const auto *entry) {
         return std::any_of(entry->images.begin(), entry->images.end(),
@@ -393,7 +508,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
     if (impl->aneFfn && !impl->aneFfn->finish(timing)) {
       for (uint32_t lane = 0; lane < items.size(); ++lane)
         entries[lane]->rngCounter = draws[lane];
-      CommandGraph again;
+      CommandGraph again = impl->newGraph(Impl::GraphSite::Prefill);
       static_cast<void>(impl->encodePackedPrefillGraph(again, items, entries,
                                                       inputBank));
       const CommandTiming rerun =
@@ -745,6 +860,7 @@ Runtime::prefillAsync(const BatchPlan &plan,
       impl->counters.draftContextRowsAvoided +=
           item.tokenCount - Impl::captureRows(captures[lane]);
       impl->states.updateLengths(entry.stateLane, lengths);
+      impl->logStateHash(entry, item, lane, item.tokenCount, "prefill");
       entry.promptComplete = nextLength == entry.promptTokens;
       ModelStepResult result{entry.id, item.tokenCount, {}, false,
                              DecodeStage::Regular, 0, 0};
@@ -826,6 +942,10 @@ Runtime::decodeAsync(const BatchPlan &plan,
                      std::span<const ModelBatchItem> items,
                      std::function<void()> completion) {
   validatePlan(plan, items, WorkKind::Decode);
+  static const bool decodeCycleTiming = envFlag("RICHENGINE_DECODE_CYCLE_TIMING");
+  const auto decodeEntry = decodeCycleTiming
+                               ? richengine::AwakeClock::now()
+                               : richengine::AwakeClock::time_point{};
   // A pending speculative draft holds one of the two in-flight command
   // slots — by default it drains before any encode touches the arena.
   // Default on; RICHENGINE_PREDRAFT_OVERLAP_OFF disables. Keeps it in flight through this cycle's
@@ -836,8 +956,16 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // or proposal-hint-only (uniforms, bypass fills — a verify row's emitted
   // token is always the target's, whatever the proposals were). The
   // ticket drains in the step's finish, before the next launch.
-  static const bool overlapPredraft =
-      !envFlag("RICHENGINE_PREDRAFT_OVERLAP_OFF");
+  static const bool overlapPredraftEnv =
+      !envFlag("RICHENGINE_PREDRAFT_OVERLAP_OFF") &&
+      (!envFlag("RICHENGINE_ANE_DSPARK") ||
+       envFlag("RICHENGINE_ANE_DSPARK_OVERLAP"));
+  // Streamed-expert targets may still split the verify command on a shape
+  // the asynchronous path cannot take. Metal 4 commits are not
+  // queue-serialized, so the first partial submission must carry the
+  // predraft event wait itself; the graph prepends it below, and the first
+  // streamed flush forwards it.
+  const bool overlapPredraft = overlapPredraftEnv;
   if (!overlapPredraft)
     impl_->settleGpuPredraft();
   const auto encodeStart = richengine::AwakeClock::now();
@@ -930,9 +1058,10 @@ Runtime::decodeAsync(const BatchPlan &plan,
                          std::min<uint32_t>(1, proposalCap), proposalCap)
             : proposalCap;
     budgets[lane] = budget;
-    proposals[lane] =
-        std::min(budget, laneResult.maximumRetained - 1);
-    liveRows[lane] = proposals[lane] + 1;
+    const SpeculativeRowPlan rows =
+        speculativeRowPlan(budget, laneResult.maximumRetained);
+    proposals[lane] = rows.proposals;
+    liveRows[lane] = rows.liveRows;
     // An audio slot is a single host-controlled position: the lm_head
     // output is discarded, so the lane verifies its anchor alone and the
     // draft machinery never proposes or accepts rows for it. Its anchor's
@@ -944,7 +1073,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
     }
     // A Null draft's n-gram proposals carry no draft probabilities, so a
     // sampled lane cannot verify them: it decodes its anchor row alone.
-    if (std::holds_alternative<NullDraft>(impl_->draftModel) &&
+    if (impl_->draftModel->draftKind() == DraftKind::Null &&
         Impl::samplingEnabled(entry)) {
       proposals[lane] = 0;
       liveRows[lane] = 1;
@@ -960,6 +1089,12 @@ Runtime::decodeAsync(const BatchPlan &plan,
     static const uint32_t rowCap = envUint("RICHENGINE_VERIFY_ROW_CAP", 0);
     if (rowCap)
       proposals[lane] = std::min(proposals[lane], rowCap ? rowCap - 1 : 0);
+    // RICHENGINE_NO_SPEC: measurement-only anchor-only decode. Gating the
+    // proposers alone is insufficient — their rows would still be verified
+    // from stale arena contents, which is exactly the interaction this
+    // diagnostic exists to remove.
+    if (envFlag("RICHENGINE_NO_SPEC"))
+      proposals[lane] = 0;
     liveRows[lane] = proposals[lane] + 1;
     laneResult.proposals = proposals[lane];
 
@@ -971,7 +1106,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
 
   const std::span<Impl::Request *const> entries(requests.data(), width);
   const bool nullDraft =
-      std::holds_alternative<NullDraft>(impl_->draftModel);
+      impl_->draftModel->draftKind() == DraftKind::Null;
   // The tree decision needs every lane's policy: a tree batch is all greedy,
   // unconstrained, unpenalized draft lanes, at most two wide. It is decided
   // before the predraft so a Null draft's n-gram chain can leave as a comb
@@ -1061,14 +1196,17 @@ Runtime::decodeAsync(const BatchPlan &plan,
     if (draftBypassed) {
       for (uint32_t lane = 0; lane < width; ++lane) {
         Impl::Request &entry = *entries[lane];
-        // The full proposal-table width is the acceptance kernel's
-        // uncapped value — it clamps to the lane's verify stride — so the
-        // bypass is expressed through the buffer: anchor-repeat proposals
-        // almost never match the target's argmax, and a lucky match only
-        // emits real verified tokens. All verify rows stay live so a
-        // matched row never emits a dead row's stale argmax.
-        proposals[lane] = RICHENGINE_DRAFT_PROPOSAL_TOKENS;
-        liveRows[lane] = impl_->geometry.draft.verifyRows();
+        // The bypass is expressed through the buffer: anchor-repeat
+        // proposals almost never match the target's argmax, and a lucky
+        // match only emits real verified tokens. The offer still caps at
+        // the lane's retention limit: rows past it cannot be kept, and the
+        // selector's verify-row count must never exceed that limit near
+        // the output end. Every retainable row stays live so a matched row
+        // never emits a dead row's stale argmax.
+        const SpeculativeRowPlan bypassRows = speculativeRowPlan(
+            RICHENGINE_DRAFT_PROPOSAL_TOKENS, lanes[lane].maximumRetained);
+        proposals[lane] = bypassRows.proposals;
+        liveRows[lane] = bypassRows.liveRows;
         lanes[lane].proposals = proposals[lane];
         entry.draftBypassed = true;
         std::fill_n(
@@ -1088,7 +1226,17 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // any predraft a later decode might still be holding.
   ++impl_->arenaEpoch_;
   const uint32_t ropeRows = width * kDecodeRows;
-  CommandGraph commandGraph;
+  const std::optional<EventStep> predraftWait =
+      overlapPredraft ? impl_->inFlightPredraftWait() : std::nullopt;
+  CommandGraph commandGraph = impl_->newGraph(Impl::GraphSite::Decode);
+  // A streamed verify flushes its first partial graph long before the final
+  // submission below. Put the predraft dependency at the graph's head: the
+  // move into that flush carries the event step with it, so no partial Metal
+  // 4 commit can run into the still-in-flight predraft. Non-streamed graphs
+  // keep the dependency for the final submission instead; adding it here too
+  // would needlessly split their first baked spans.
+  if (predraftWait && impl_->targetStreamsExperts())
+    commandGraph.wait(predraftWait->event, predraftWait->value);
   if (tree) {
     // The draft's tables come from its host-written positions before the
     // draft graph; the target's positions are the tree input pass's output,
@@ -1199,6 +1347,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   }
   commandGraph.setEncodePhase(metal::EncodePhase::Draft);
   if (!predrafted && !draftBypassed && !spanSkipDraft) {
+    impl_->encodeDmtpDraftInput(commandGraph, entries, width);
     impl_->encodeDraftInputEmbedding(commandGraph, DecodeTensor::DraftInputTokens,
                                 DecodeTensor::DraftHidden0, width, 1,
                                 impl_->geometry.draft.queryRows());
@@ -1233,8 +1382,22 @@ Runtime::decodeAsync(const BatchPlan &plan,
         !impl_->verifyBudget_.explores(width, constrained)) {
       const VerifyBudget::Acceptance &acceptance =
           impl_->verifyBudget_.acceptance();
-      verify = {acceptance.slope, acceptance.intercepts,
-                impl_->verifyBudget_.costs(width, constrained), false};
+      ops::VerifyRowsModel scaled{acceptance.slope, acceptance.intercepts,
+                             impl_->verifyBudget_.costs(width, constrained),
+                             false};
+      // Measurement knob: scale the marginal row cost without disturbing the
+      // online cost fit. Scaling the whole cost vector would cancel in the
+      // selector's expected-tokens/cost ratio, so keep the anchor-row cost
+      // fixed and scale only the growth above it. Values below one verify
+      // more rows; above one fewer.
+      const double scale = modelPolicy().verifyCostScale;
+      if (scale > 0.0 && scale != 1.0) {
+        const float anchorCost = scaled.costs[width];
+        for (float &cost : scaled.costs)
+          if (cost > 0.0F)
+            cost = anchorCost + static_cast<float>((cost - anchorCost) * scale);
+      }
+      verify = scaled;
     }
     for (uint32_t lane = 0; lane < width; ++lane) {
       // Adopted GPU predrafts carry real DSpark confidences too. Once O4
@@ -1245,7 +1408,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
           entries[lane]->ngramMixedInFlight)
         lanes[lane].verifyLabels = false;
     }
-    // RICHENGINE_DRAFT_CONF_MIN prunes DSpark's confidence-head prefix and
+    // RICHENGINE_DRAFT_CONF_MIN prunes DSpark/DFlash2's confidence prefix and
     // RICHENGINE_LILICORR_PMIN LiLiCorr's lattice-walk prefix — valid only
     // on a cycle whose draft graph just scored it (this step's or an
     // adopted GPU predraft's). Constrained lanes can replace the proposals
@@ -1264,7 +1427,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
     }
     const float confMin =
         !constrained && !impl_->ngram_.mixMask_ && (drafted || gpuPredrafted)
-            ? (std::holds_alternative<DSparkDraft>(impl_->draftModel)
+            ? (impl_->draftModel->draftKind() == DraftKind::DSpark ||
+                       impl_->draftModel->draftKind() == DraftKind::DFlashTwo
                    ? static_cast<float>(modelPolicy().draftConfMin)
                : lilicorrScored
                    ? static_cast<float>(modelPolicy().lilicorrPmin)
@@ -1277,6 +1441,9 @@ Runtime::decodeAsync(const BatchPlan &plan,
         {liveRows.data(), width}, confMin);
   }
   if (constrained) {
+    if (impl_->targetModel.dmtpActive())
+      throw std::runtime_error(
+          "DMTP v1 does not support constrained decode batches");
     // RICHENGINE_DFA_MERGE: a Full-mode batch owes no host mask work — so
     // the ticket encodes draft, verify and commit as one command instead of
     // three — unless a constrained lane lacks the GPU DFA or holds a
@@ -1308,6 +1475,20 @@ Runtime::decodeAsync(const BatchPlan &plan,
               !chainPolicy.penalties.active()
           ? 8
           : verifyStride;
+  // The terminal prefill anchor row is independent of the verify shape.
+  // Encode it before either branch so a tree first decode cannot strand or
+  // mis-token the chain's terminal MTP input. Non-qwen4 targets no-op here.
+  {
+    std::array<uint32_t, kLaneCount> stateLanes{};
+    std::array<uint32_t, kLaneCount> anchorTokens{};
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      stateLanes[lane] = entries[lane]->stateLane;
+      anchorTokens[lane] = *entries[lane]->pendingToken;
+    }
+    impl_->targetModel.addDmtpPrefillAnchors(
+        commandGraph, std::span(stateLanes).first(width),
+        std::span(anchorTokens).first(width), tree);
+  }
   if (tree) {
     // A comb's tables are host-written and nothing like the predraft's
     // assumed inputs — drain it before the tree passes write theirs.
@@ -1403,6 +1584,28 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl_->encodeBatchStepPack(commandGraph, entries, items,
                                {budgets.data(), width},
                                impl_->geometry.draft.verifyRows());
+    // qwen4exp DMTP consumes the just-written OutputTokens/RetainedCount
+    // rows before T1 consumption. On every other target, or without the
+    // additive checkpoint opt-in, this hook encodes nothing.
+    {
+      std::array<uint64_t, kLaneCount> firstPositions{};
+      std::array<uint32_t, kLaneCount> stateLanes{};
+      std::array<uint32_t, kLaneCount> anchorTokens{};
+      for (uint32_t lane = 0; lane < width; ++lane) {
+        firstPositions[lane] = items[lane].logicalPosition;
+        stateLanes[lane] = entries[lane]->stateLane;
+        anchorTokens[lane] = *entries[lane]->pendingToken;
+      }
+      impl_->targetModel.addDmtpCommit(
+          commandGraph,
+          impl_->decodeArena->packed(DecodeTensor::OutputTokens, width),
+          impl_->decodeArena->packed(DecodeTensor::RetainedCount, width), width,
+          impl_->geometry.draft.verifyRows(),
+          std::span(firstPositions).first(width),
+          std::span(stateLanes).first(width),
+          std::span(anchorTokens).first(width),
+          impl_->decodeArena->linearScratch());
+    }
     // The chained predraft's dispatches follow the pack they read.
     commandGraph.setEncodePhase(metal::EncodePhase::Predraft);
     impl_->encodeChainedPredraft(commandGraph, entries, items);
@@ -1415,7 +1618,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   const uint32_t verifyLiveMax = *std::max_element(liveRows.begin(), liveRows.begin() + width);
   const auto encodeEnd = richengine::AwakeClock::now();
   auto finish = [impl, lanes = std::move(lanes),
-                 items = std::move(copiedItems), tree,
+                 items = std::move(copiedItems), tree, decodeEntry,
                  encodeStart, encodeEnd, verifyLiveMax, targetStride](CommandTiming timing) mutable {
     const auto t0 = richengine::AwakeClock::now();
     static const bool dbg = getenv("RICHENGINE_VERIFY_DUMP2") != nullptr;
@@ -1427,6 +1630,9 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl->settleGpuPredraft();
     if (dbg) fprintf(stderr, "probe settle-done\n");
     auto result = impl->finalizeDecode(lanes, items, timing, tree);
+    for (uint32_t lane = 0; lane < items.size(); ++lane)
+      impl->logStateHash(*lanes[lane].request, items[lane], lane,
+                         lanes[lane].retained, tree ? "tree" : "decode");
     if (dbg) fprintf(stderr, "probe finalize-returned\n");
     const auto t1 = richengine::AwakeClock::now();
     // The committed step's anchors and positions are host-known now: the
@@ -1457,6 +1663,43 @@ Runtime::decodeAsync(const BatchPlan &plan,
               std::chrono::duration<double, std::milli>(t2 - t1).count(),
               timing.gpuSeconds * 1e3, timing.wallSeconds * 1e3);
     }
+    if (decodeCycleTiming) {
+      const auto t2 = richengine::AwakeClock::now();
+      uint32_t retained = 0;
+      uint32_t accepted = 0;
+      uint32_t verifyRows = 0;
+      for (const auto &lane : lanes) {
+        retained += lane.retained;
+        accepted += lane.accepted;
+        verifyRows += lane.verifyRows;
+      }
+      fprintf(stderr,
+              "decode-cycle width=%zu pre-encode=%.3fms encode=%.3fms "
+              "finalize=%.3fms predraft=%.3fms final-gpu=%.3fms "
+              "final-wall=%.3fms host=%.3fms longest-buffer=%.3fms "
+              "median-buffer=%.3fms cycle=%.3fms completion=%.3fms retained=%u "
+              "accepted=%u verify-rows=%u live-max=%u stride=%u tree=%u "
+              "entry-us=%llu end-us=%llu\n",
+              items.size(),
+              std::chrono::duration<double, std::milli>(encodeStart - decodeEntry).count(),
+              std::chrono::duration<double, std::milli>(encodeEnd - encodeStart).count(),
+              std::chrono::duration<double, std::milli>(t1 - t0).count(),
+              std::chrono::duration<double, std::milli>(t2 - t1).count(),
+              timing.gpuSeconds * 1e3, timing.wallSeconds * 1e3,
+              timing.hostSeconds * 1e3,
+              timing.longestBufferSeconds * 1e3,
+              timing.medianBufferSeconds * 1e3,
+              std::chrono::duration<double, std::milli>(t2 - decodeEntry).count(),
+              std::chrono::duration<double, std::milli>(t0 - decodeEntry).count(),
+              retained, accepted, verifyRows, verifyLiveMax, targetStride,
+              tree ? 1 : 0,
+              static_cast<unsigned long long>(
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                      decodeEntry.time_since_epoch()).count()),
+              static_cast<unsigned long long>(
+                  std::chrono::duration_cast<std::chrono::microseconds>(
+                      t2.time_since_epoch()).count()));
+    }
     return result;
   };
   // A predraft still in flight orders this command behind its tail signal
@@ -1465,6 +1708,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // of the shared arena ended, while this host submission already ran
   // during its execution. The event step keeps the command off the baked
   // span replay (MetalEncode.mm), so each dispatch encodes directly.
+  impl_->recordGraph(Impl::GraphSite::Decode, commandGraph);
   static const bool decodeDispatchStats = envFlag("RICHENGINE_DECODE_DISPATCH_STATS");
   if (decodeDispatchStats) {
     struct PhaseStats {
@@ -1542,15 +1786,21 @@ Runtime::decodeAsync(const BatchPlan &plan,
   }
 
   CommandTicket command;
-  if (const std::optional<EventStep> wait =
-          overlapPredraft ? impl_->inFlightPredraftWait() : std::nullopt) {
-    const EventStep steps[1] = {*wait};
+  if (predraftWait && !impl_->targetStreamsExperts()) {
+    // A resident graph has no event steps of its own; submit it behind the
+    // predraft exactly as before. A streamed graph instead carries that wait
+    // at its head, where its first partial flush forwards it.
+    const EventStep steps[1] = {*predraftWait};
     const metal::Command behind{commandGraph.dispatches(),
                                 std::span<const EventStep>(steps)};
     command =
         impl_->backend.submitCommandAsync(behind, std::move(completion));
   } else {
-    command = impl_->backend.submitCommandAsync(commandGraph.dispatches(),
+    // Streamed expert staging adds route/stage event steps while the graph is
+    // encoded. Submit the command, not merely its dispatches: dropping those
+    // steps would both race the predraft and let expert passes run before
+    // their CPU-side slices were published.
+    command = impl_->backend.submitCommandAsync(commandGraph.command(),
                                                 std::move(completion));
   }
   return std::make_unique<detail::DeferredMetalTicket>(std::move(command),
@@ -1734,25 +1984,27 @@ bool Runtime::provideDfa(uint64_t requestId,
     dfa.marker.assign(marker.begin(), marker.end());
     dfa.tableBuffer = impl_->backend.allocateBuffer(
         bytesFor<int16_t>(table.size()), BufferStorage::Shared, "dfa-table");
-    dfa.acceptBuffer = impl_->backend.allocateBuffer(
-        accepting.size(), BufferStorage::Shared, "dfa-accepting");
-    dfa.markerBuffer = impl_->backend.allocateBuffer(
-        marker.size(), BufferStorage::Shared, "dfa-marker");
     std::memcpy(dfa.tableBuffer.contents(), table.data(),
                 bytesFor<int16_t>(table.size()));
-    std::memcpy(dfa.acceptBuffer.contents(), accepting.data(),
-                accepting.size());
-    std::memcpy(dfa.markerBuffer.contents(), marker.data(), marker.size());
     // A frame without the cost section keeps the all-zero stand-in: its
     // zeros read as "terminates here", which gates no mask row.
     if (costs.size() == states)
       dfa.costs.assign(costs.begin(), costs.end());
     else
       dfa.costs.assign(states, 0);
-    dfa.costBuffer = impl_->backend.allocateBuffer(
-        bytesFor<int16_t>(states), BufferStorage::Shared, "dfa-costs");
-    std::memcpy(dfa.costBuffer.contents(), dfa.costs.data(),
-                bytesFor<int16_t>(states));
+    // The width-8 kernel ABI cannot bind four lane arrays per lane inside
+    // Metal's buffer-index range, so the small accepting/marker/cost arrays
+    // ride one per-lane sidecar in the shared Dfa.h layout.
+    const uint32_t states32 = static_cast<uint32_t>(states);
+    dfa.sidecarBuffer = impl_->backend.allocateBuffer(
+        richengine_dfa_sidecar_bytes(states32), BufferStorage::Shared,
+        "dfa-sidecar");
+    auto *sidecar = static_cast<uint8_t *>(dfa.sidecarBuffer.contents());
+    std::memcpy(sidecar, accepting.data(), accepting.size());
+    std::memcpy(sidecar + richengine_dfa_marker_offset(states32),
+                marker.data(), marker.size());
+    std::memcpy(sidecar + richengine_dfa_cost_offset(states32),
+                dfa.costs.data(), bytesFor<int16_t>(states));
     std::copy(eosIds.begin(), eosIds.end(), dfa.eosIds.begin());
     dfa.eosCount = static_cast<uint32_t>(eosIds.size());
     dfa.states = static_cast<uint32_t>(states);
@@ -1804,10 +2056,15 @@ void requireLanesSucceeded(std::span<const ModelStepResult> results) {
 
 // Warmup runs on the startup runway the engine's KV pool allocated
 // (ExecutionLimits::warmupKvPages); it never allocates KV.
+uint32_t warmupRunwayPages(const kv::PageStorage &storage) noexcept {
+  return ExecutionLimits::warmupKvPages *
+         (storage.layout().windowedLayers ? storage.layout().blockPages() : 1);
+}
+
 void requireRunwayPages(const kv::PageStorage &storage,
                         std::span<const uint32_t> pages) {
   for (uint32_t page : pages) {
-    if (page >= ExecutionLimits::warmupKvPages || !storage.isAllocated(page)) {
+    if (page >= warmupRunwayPages(storage) || !storage.isAllocated(page)) {
       throw std::logic_error("warmup KV page " + std::to_string(page) +
                              " is outside the startup runway");
     }
@@ -1817,14 +2074,28 @@ void requireRunwayPages(const kv::PageStorage &storage,
 // A warmup request's batch item. Each warmup residency keeps one page list,
 // so its revision stays 1.
 ModelBatchItem warmupItem(uint64_t id, uint64_t position, uint32_t tokens,
-                          std::span<const uint32_t> pages) {
+                          std::span<const uint32_t> pages,
+                          bool packedWindow = false) {
   auto owner =
       std::make_shared<const std::vector<uint32_t>>(pages.begin(), pages.end());
+  std::shared_ptr<const std::vector<uint32_t>> windowOwner;
+  std::span<const uint32_t> windowPages;
+  if (packedWindow) {
+    std::vector<uint32_t> windows;
+    windows.reserve(pages.size());
+    for (const uint32_t page : pages)
+      windows.push_back(ExecutionLimits::warmupKvPages + page);
+    windowOwner =
+        std::make_shared<const std::vector<uint32_t>>(std::move(windows));
+    windowPages = *windowOwner;
+  }
   return {.requestId = id,
           .logicalPosition = position,
           .tokenCount = tokens,
           .pageTable = std::span<const uint32_t>(*owner),
           .pageTableOwner = std::move(owner),
+          .windowPageTable = windowPages,
+          .windowPageTableOwner = std::move(windowOwner),
           .pageTableRevision = 1};
 }
 
@@ -1868,7 +2139,7 @@ WarmupStepResult Runtime::warmupPrefill(uint32_t rows) {
     BatchPlan plan{.kind = WorkKind::Prefill,
                    .items = {{id, rows}},
                    .decodeStage = DecodeStage::Regular};
-    ModelBatchItem item = warmupItem(id, 0, rows, pages);
+    ModelBatchItem item = warmupItem(id, 0, rows, pages, impl_->kvPages.layout().windowedLayers != 0);
     item.inputTokens = request.prompt;
     item.requestTokens = request.prompt;
     const auto phaseStart = AwakeClock::now();
@@ -1902,7 +2173,21 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
   // lanes follow the explicit BatchPlan, while recurrent and KV state stay
   // addressed by each request's state lane; batching must never assume lanes
   // 0..3.
-  constexpr std::array<uint32_t, kLaneCount> stateLaneOrder{2, 0, 3, 1};
+  constexpr auto stateLaneOrder = [] {
+    if constexpr (kLaneCount == 4) {
+      return std::array<uint32_t, kLaneCount>{2, 0, 3, 1};
+    } else {
+      std::array<uint32_t, kLaneCount> order{};
+      for (uint32_t lane = 0, even = 0, odd = kLaneCount / 2;
+           lane < kLaneCount; ++lane) {
+        if ((lane & 1) == 0)
+          order[even++] = kLaneCount - 2 - lane;
+        else
+          order[odd++] = kLaneCount - lane;
+      }
+      return order;
+    }
+  }();
   double wallSeconds = 0.0;
   std::vector<WarmupLaneResult> lanes;
   std::array<std::vector<uint32_t>, kLaneCount> pages;
@@ -1913,7 +2198,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       request.id = firstId + lane;
       request.prompt = warmupPrompt;
       request.maxNewTokens = 16;
-      beginColdRequest(request, lane < 4 ? stateLaneOrder[lane] : lane);
+      beginColdRequest(request, stateLaneOrder[lane]);
       impl_->request(request.id).warmup = true;
       if (impl_->diffusion) {
         // The canvas writes KV into the request's own admitted pages:
@@ -1932,7 +2217,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       BatchPlan prefillPlan{.kind = WorkKind::Prefill,
                             .items = {{request.id, 1}},
                             .decodeStage = DecodeStage::Regular};
-      ModelBatchItem item = warmupItem(request.id, 0, 1, pages[lane]);
+      ModelBatchItem item = warmupItem(request.id, 0, 1, pages[lane], impl_->kvPages.layout().windowedLayers != 0);
       item.inputTokens = request.prompt;
       item.requestTokens = request.prompt;
       requireLanesSucceeded(
@@ -1944,7 +2229,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
     std::vector<ModelBatchItem> items;
     for (uint32_t lane = 0; lane < width; ++lane) {
       plan.items.push_back({firstId + lane, 0});
-      items.push_back(warmupItem(firstId + lane, 1, 0, pages[lane]));
+      items.push_back(warmupItem(firstId + lane, 1, 0, pages[lane], impl_->kvPages.layout().windowedLayers != 0));
     }
     const auto phaseStart = AwakeClock::now();
     auto decoded = decode(plan, items);
@@ -1952,7 +2237,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
     requireLanesSucceeded(decoded);
     bool committedEveryLane = decoded.size() == width;
     for (uint32_t lane = 0; committedEveryLane && lane < width; ++lane) {
-      const auto &lengths = impl_->states.metadata(lane < 4 ? stateLaneOrder[lane] : lane).lengths;
+      const auto &lengths = impl_->states.metadata(stateLaneOrder[lane]).lengths;
       // A diffusion decode commits a whole canvas, not the single anchor
       // the draft/verify arithmetic expects.
       committedEveryLane = impl_->diffusion
@@ -1975,7 +2260,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
     for (uint32_t lane = 0; lane < width; ++lane) {
       lanes.push_back({std::move(decoded[lane]),
                        impl_->request(firstId + lane).pendingToken,
-                       impl_->states.metadata(lane < 4 ? stateLaneOrder[lane] : lane).lengths.targetTokens});
+                       impl_->states.metadata(stateLaneOrder[lane]).lengths.targetTokens});
       end(firstId + lane);
     }
   } catch (...) {
@@ -2017,7 +2302,7 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
     BatchPlan plan{.kind = WorkKind::Prefill,
                    .items = {{id, prefixTokens}},
                    .decodeStage = DecodeStage::Regular};
-    ModelBatchItem item = warmupItem(id, 0, prefixTokens, pages);
+    ModelBatchItem item = warmupItem(id, 0, prefixTokens, pages, impl_->kvPages.layout().windowedLayers != 0);
     item.inputTokens =
         std::span<const uint32_t>(request.prompt).first(prefixTokens);
     item.requestTokens = request.prompt;
@@ -2045,7 +2330,7 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
     BatchPlan suffixPlan{.kind = WorkKind::Prefill,
                          .items = {{id, suffixTokens}},
                          .decodeStage = DecodeStage::Regular};
-    ModelBatchItem suffix = warmupItem(id, prefixTokens, suffixTokens, pages);
+    ModelBatchItem suffix = warmupItem(id, prefixTokens, suffixTokens, pages, impl_->kvPages.layout().windowedLayers != 0);
     suffix.inputTokens = std::span<const uint32_t>(request.prompt)
                              .subspan(prefixTokens, suffixTokens);
     suffix.requestTokens = request.prompt;
@@ -2058,7 +2343,7 @@ WarmupStepResult Runtime::warmupCompositeStateRestore() {
     BatchPlan decodePlan{.kind = WorkKind::Decode,
                          .items = {{id, 0}},
                          .decodeStage = DecodeStage::Regular};
-    ModelBatchItem decodeItem = warmupItem(id, promptTokens, 0, pages);
+    ModelBatchItem decodeItem = warmupItem(id, promptTokens, 0, pages, impl_->kvPages.layout().windowedLayers != 0);
     decodeItem.requestTokens = request.prompt;
     auto decoded =
         decode(decodePlan, std::span<const ModelBatchItem>(&decodeItem, 1));
@@ -2163,15 +2448,15 @@ void Runtime::withPrefillFfn(const PrefillFfnUse &use) {
   use(buffers.ffn(), buffers.hidden);
 }
 
-ModelMemoryPlan plannedRuntimeMemory(const DeviceCapabilities &device,
-                                     const ModelPackage &package,
-                                     const ops::ExecutionPlans &operators,
-                                     kv::Format format) {
+ModelMemoryPlan plannedRuntimeMemory(
+    const DeviceCapabilities &device, const ModelPackage &package,
+    const ops::ExecutionPlans &operators, kv::Format format,
+    const std::optional<kv::Layout> &storageKvLayout) {
   requireCompatibleModelPackage(package);
   if (const auto error = device.validationError()) {
     throw std::invalid_argument(*error);
   }
-  const RuntimeGeometry geometry = RuntimeGeometry::from(package, format);
+  const RuntimeGeometry geometry = RuntimeGeometry::from(package, format, storageKvLayout);
   return {package.stateLayout().laneBytes(),
           plannedPrefillBytes(geometry, operators),
           plannedDecodeBytes(geometry, operators)};

@@ -180,6 +180,10 @@ class ClientTests(unittest.TestCase):
                 MODEL,
                 "--permission-mode",
                 "default",
+                # The corpus hook's settings layer, written under the
+                # user's cache.
+                "--settings",
+                str(self.home / ".cache/richengine/claude/settings.json"),
             ],
         )
         self.assertEqual(
@@ -258,6 +262,12 @@ class ClientTests(unittest.TestCase):
                         },
                     }
                 },
+                # The corpus plugin, written under the user's cache.
+                "plugin": [
+                    str(
+                        self.home / ".cache/richengine/opencode/corpus.js"
+                    )
+                ],
             },
         )
 

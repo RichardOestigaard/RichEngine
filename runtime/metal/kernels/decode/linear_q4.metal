@@ -1,6 +1,18 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/q4_mpp_tiles.h"
 
+// RICHENGINE_Q4_STAGE_EPILOGUE opt-in scratch: two block-parity slots, each
+// holding four quant groups of scale+bias for one stream (plain/residual) or
+// both gate/up streams.
+#if RICHENGINE_Q4_STAGE_EPILOGUE
+#define Q4_DECODE_EPILOGUE_STAGE_DECL(TileN, Streams)                         \
+  alignas(16) threadgroup bfloat epilogue_stage[16 * (Streams) * (TileN)];
+#define Q4_DECODE_EPILOGUE_STAGE_ARG , epilogue_stage
+#else
+#define Q4_DECODE_EPILOGUE_STAGE_DECL(TileN, Streams)
+#define Q4_DECODE_EPILOGUE_STAGE_ARG
+#endif
+
 // Decode projections: the grid's params.groups persistent threadgroups
 // stride over TileN-wide output tiles, TileCall names the q4_mpp_tiles.h
 // instantiation and Sums holds eight input sums per row. The auxiliary buffer
@@ -19,11 +31,13 @@
                    uint simd_lane [[thread_index_in_simdgroup]],               \
                    uint simd_group [[simdgroup_index_in_threadgroup]]) {       \
     threadgroup float input_sums[Sums];                                        \
+    Q4_DECODE_EPILOGUE_STAGE_DECL(TileN, 1)                                    \
     uint tiles = params.output_size / TileN;                                   \
     for (uint tile = group; tile < tiles; tile += params.groups) {             \
       TileCall(input, weights, scales, biases, output, weights, scales,        \
                biases, input, params.output_size, params.input_size,           \
-               input_sums, tile * TileN, simd_lane, simd_group);               \
+               input_sums, tile * TileN, simd_lane,                            \
+               simd_group Q4_DECODE_EPILOGUE_STAGE_ARG);                       \
     }                                                                          \
   }
 #define Q4_DECODE_OUTPUT(Name, TileCall, Sums, TileN, Out)                     \
@@ -51,11 +65,13 @@
                    uint simd_lane [[thread_index_in_simdgroup]],               \
                    uint simd_group [[simdgroup_index_in_threadgroup]]) {       \
     threadgroup float input_sums[Sums];                                        \
+    Q4_DECODE_EPILOGUE_STAGE_DECL(TileN, 1)                                    \
     uint tiles = params.output_size / TileN;                                   \
     for (uint tile = group; tile < tiles; tile += params.groups) {             \
       TileCall(input, weights, scales, biases, output, weights, scales,        \
                biases, Auxiliary, params.output_size, params.input_size,       \
-               input_sums, tile * TileN, simd_lane, simd_group);               \
+               input_sums, tile * TileN, simd_lane,                            \
+               simd_group Q4_DECODE_EPILOGUE_STAGE_ARG);                       \
     }                                                                          \
   }
 #define Q4_DECODE_AUXILIARY(Name, Auxiliary, TileCall, Sums, TileN)            \
@@ -76,12 +92,13 @@
                    uint simd_lane [[thread_index_in_simdgroup]],               \
                    uint simd_group [[simdgroup_index_in_threadgroup]]) {       \
     threadgroup float input_sums[Sums];                                        \
+    Q4_DECODE_EPILOGUE_STAGE_DECL(TileN, 2)                                    \
     uint tiles = params.output_size / TileN;                                   \
     for (uint tile = group; tile < tiles; tile += params.groups) {             \
       TileCall(input, weights_0, scales_0, biases_0, output, weights_1,        \
                scales_1, biases_1, output, params.output_size,                 \
                params.input_size, input_sums, tile * TileN, simd_lane,         \
-               simd_group);                                                    \
+               simd_group Q4_DECODE_EPILOGUE_STAGE_ARG);                       \
     }                                                                          \
   }
 
@@ -165,3 +182,5 @@ Q4_DECODE_AUXILIARY(decode_linear_q4_n256_up_silu_m24, gate,
 #undef Q4_DECODE_AUXILIARY
 #undef Q4_DECODE_AUXILIARY_THREADS
 #undef Q4_DECODE_GATE_UP
+#undef Q4_DECODE_EPILOGUE_STAGE_DECL
+#undef Q4_DECODE_EPILOGUE_STAGE_ARG

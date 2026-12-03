@@ -43,9 +43,33 @@ OPTIONS = {
         ("", "has space", "a?b", "a#b", "a%b", "a\\b", "/a", "a//b", "a/../b"),
         repeatable=True,
     ),
+    "--extra-model": values(
+        "--extra-model",
+        {"owner/repo": "owner/repo", "owner/repo:variant": "owner/repo:variant"},
+        (),
+        repeatable=True,
+    ),
+    "--max-residents": values("--max-residents", {"2": 2, "1": 1}, ("x", "1.5")),
     "--announce-served-name": (
         [(["--announce-served-name", "--served-model-name=local"], True)],
         [["--announce-served-name"]],
+    ),
+    "--reasoning-effort": values(
+        "--reasoning-effort",
+        {effort: effort for effort in serve_options.REASONING_EFFORTS},
+        ("", "turbo", "XHIGH"),
+    ),
+    "--chat-template-file": values(
+        "--chat-template-file",
+        {"/srv/template.jinja": Path("/srv/template.jinja")},
+        ("", "  "),
+    ),
+    "--cached-states": values(
+        "--cached-states", {"int8": "int8", "exact": "exact"}, ("bf16", "fp16", "")
+    ),
+    "--recalibrate-ane": (
+        [(["--recalibrate-ane"], True)],
+        [["--recalibrate-ane", "--disable-ane"]],
     ),
     "--default-reasoning-effort": values(
         "--default-reasoning-effort",
@@ -53,6 +77,11 @@ OPTIONS = {
         ("", "turbo", "XHIGH"),
     ),
     "--kv-format": values("--kv-format", {"int8": "int8", "bf16": "bf16"}, ("fp16",)),
+    "--engine": values(
+        "--engine",
+        {"width4": "width4", "width8": "width8"},
+        ("", "8", "wide", "WIDTH8"),
+    ),
     "--weight-layout": values(
         "--weight-layout",
         {"auto": "auto", "block": "block", "affine": "affine"},
@@ -116,6 +145,19 @@ OPTIONS = {
         ("", "draft", "PAPER"),
     ),
     "--moe-union": values("--moe-union", {"0": 0, "8": 8}, ("half", "0.5", "")),
+    "--specprefill": (
+        [(["--specprefill", "--specprefill-draft-model=/srv/draft"], True)],
+        [["--specprefill"]],
+    ),
+    "--specprefill-draft-model": values(
+        "--specprefill-draft-model", {"/srv/draft": "/srv/draft", "owner/repo": "owner/repo"}, ()
+    ),
+    "--specprefill-threshold": values(
+        "--specprefill-threshold", {"8192": 8192, "1": 1}, ("x", "1.5")
+    ),
+    "--specprefill-keep-pct": values(
+        "--specprefill-keep-pct", {"0.2": 0.2, "1": 1.0}, ("x", "abc")
+    ),
     "--allowed-host": values(
         "--allowed-host", {"proxy.example": "proxy.example"}, (), repeatable=True
     ),
@@ -163,6 +205,13 @@ OPTIONS = {
         [(["--shared-prefix-state"], True), (["--no-shared-prefix-state"], False)],
         [],
     ),
+    "--branch-checkpoint-state": (
+        [
+            (["--no-branch-checkpoint-state"], False),
+            (["--branch-checkpoint-state"], True),
+        ],
+        [],
+    ),
     "--no-webui": ([(["--no-webui"], True)], []),
 }
 
@@ -175,7 +224,11 @@ class ServeOptionsTests(unittest.TestCase):
     def setUp(self):
         # The parsers' defaults ignore the caller's RichEngine settings.
         self.enterContext(mock.patch.dict(os.environ))
-        for name in ("RICHENGINE_API_KEY", "RICHENGINE_DEFAULT_REASONING_EFFORT"):
+        for name in (
+            "RICHENGINE_API_KEY",
+            "RICHENGINE_DEFAULT_REASONING_EFFORT",
+            "RICHENGINE_ENGINE",
+        ):
             os.environ.pop(name, None)
 
     def refuse(self, parse, arguments):
@@ -218,6 +271,7 @@ class ServeOptionsTests(unittest.TestCase):
                 "--default-reasoning-effort",
             ),
             ("RICHENGINE_API_KEY", "environment-key", "--api-key"),
+            ("RICHENGINE_ENGINE", "width8", "--engine"),
         ):
             for parse, required in PARSERS:
                 with (
@@ -247,10 +301,16 @@ class ServeOptionsTests(unittest.TestCase):
                     self.assertEqual(getattr(parse(required), option.dest), [])
 
     def test_launcher_forwards_exactly_what_the_server_parses(self):
+        # Mutually exclusive pairs cannot pass together: the recalibration
+        # needs the engine --disable-ane turns off, and the efforts share
+        # one default. The aggregate keeps one of each pair and leaves the
+        # other out; test_both_parsers covers its parse.
+        excluded = {"--disable-ane", "--reasoning-effort"}
         launched = [
             *(
                 argument
-                for accepted, _ in OPTIONS.values()
+                for flag, (accepted, _) in OPTIONS.items()
+                if flag not in excluded
                 for arguments, _ in accepted[-1:]
                 for argument in arguments
             ),
@@ -277,7 +337,7 @@ class ServeOptionsTests(unittest.TestCase):
             {
                 option.flag
                 for option in serve_options.SERVE_OPTIONS
-                if not option.secret
+                if not option.secret and option.flag not in excluded
             },
         )
         self.assertFalse(any("secret-key" in argument for argument in argv))

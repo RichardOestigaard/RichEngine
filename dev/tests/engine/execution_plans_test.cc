@@ -2,6 +2,7 @@
 #include "Tuning.hpp"
 #include "ops/DeviceTuning.hpp"
 #include "ops/ExecutionPlans.hpp"
+#include "metal/abi/MoE.h"
 
 #include <algorithm>
 #include <array>
@@ -27,6 +28,7 @@ struct AttentionShape final {
   uint32_t queryHeads;
   kv::Layout layout;
 };
+constexpr uint32_t kLaneCount = RICHENGINE_MAXIMUM_BATCH_WIDTH;
 constexpr std::array attentionShapes{
     AttentionShape{24,
                    {.attentionLayers = 1, .kvHeads = 4, .headDimension = 256,
@@ -80,7 +82,7 @@ void baselinePlans() {
     const Linear baseline(device(family));
     for (auto matrix : matrices) {
       uint64_t gateBound = 0;
-      for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
+      for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes) {
         for (auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual,
                               LinearEpilogue::GateUp}) {
           const LinearWorkload w{matrix, lanes * RICHENGINE_TARGET_VERIFY_ROWS, LinearPhase::Decode, epilogue};
@@ -91,8 +93,14 @@ void baselinePlans() {
             gateBound = std::max(gateBound, baseline.plan(w).gateScratchBytes());
         }
       }
+      // The fused-M affine gate/up kernels end at 64 rows. Wider batches use
+      // the z-tiled simdgroup gate/up kernel, which needs no gate scratch, so
+      // the scratch bound comes from the widest decomposed shape rather than
+      // necessarily the physical width.
+      constexpr uint32_t scratchLanes =
+          std::min(kLaneCount, 64U / RICHENGINE_TARGET_VERIFY_ROWS);
       require(plans.gateUpWorkspace(affineGateUp(matrix)) == gateBound &&
-                  gateBound == (family == 9 ? 0 : uint64_t{4 * RICHENGINE_TARGET_VERIFY_ROWS} * matrix.outputSize * 2),
+                  gateBound == (family == 9 ? 0 : uint64_t{scratchLanes * RICHENGINE_TARGET_VERIFY_ROWS} * matrix.outputSize * 2),
               "gate/up workspace disagrees with fused or decomposed baseline");
       for (uint32_t rows : {1U, 17U, 2048U})
         for (auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual,
@@ -109,8 +117,8 @@ void baselinePlans() {
         covers(memory, plans.prefillAttention(rows, queryHeads, kvLayout).workspace, 1,
                attentionFields);
       const auto stride = plans.verifyAttentionWorkspacePerLane(queryHeads, kvLayout);
-      for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
-        const std::array<uint32_t, 4> histories{0, 31, 2048, 8192};
+      for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes) {
+        const std::array<uint32_t, kLaneCount> histories{0, 31, 2048, 8192};
         const auto selected = plans.verifyAttention(lanes, queryHeads, kvLayout,
                                                     std::span(histories).first(lanes));
         require(selected.splits == 8, "verify baseline changed");
@@ -127,7 +135,7 @@ void baselinePlans() {
     }
     for (auto shape : draftShapes) {
       const auto stride = plans.draftAttentionWorkspacePerLane(shape);
-      for (uint32_t lanes = 1; lanes <= 4; ++lanes)
+      for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
         covers(stride, plans.draftAttention(shape, lanes).workspace(), lanes, draftFields);
     }
     for (auto shape : moeShapes) {
@@ -136,7 +144,7 @@ void baselinePlans() {
       const auto prefill = plans.moePrefillWorkspace(shape, 2048);
       for (uint32_t rows = 1; rows <= 2048; ++rows)
         covers(prefill, plans.moePrefill(shape, rows).workspace(), 1, kMoeWorkspaceFields);
-      for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
+      for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes) {
         const auto selected = plans.moeDecode(shape, lanes);
         require(selected.tileRows() == 8 &&
                     selected.configuration().m8Simdgroups == moeDecodeSimdgroups(DevicePolicy{family}),
@@ -159,7 +167,7 @@ void moeDeviceTiles() {
             "decode expert simdgroups are not gated on GPU family 9");
     const ExecutionPlans plans(device(family));
     for (auto shape : moeShapes) {
-      for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
+      for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes) {
         const MoePlan plan = plans.moeDecode(shape, lanes);
         require(plan.configuration().m8Simdgroups == expected && plan.tileRows() == 8 &&
                     !plan.splitExperts(),
@@ -186,7 +194,7 @@ void ggufMoePlans() {
     ExecutionPlans plans(device(family));
     const MoeGgufTile expected = family == 9 ? MoeGgufTile::Register : MoeGgufTile::Staged;
     require(moeGgufTile(DevicePolicy{family}, shape) == expected, "GGUF expert tile is not gated on GPU family 9");
-    for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
+    for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes) {
       const MoePlan plan = plans.moeDecode(shape, lanes);
       require(plan.configuration().ggufTile == expected && plan.tileRows() == 8 && plan.splitExperts() &&
                   plan.configuration().ggufRouterTile == FloatTile::Simdgroup,
@@ -214,7 +222,7 @@ void ggufMoePlans() {
     require(moeGgufTile(DevicePolicy{family}, staged) == MoeGgufTile::Staged &&
                 moeGgufTile(DevicePolicy{family}, q4k) == expected,
             "GGUF expert tile does not follow the experts' format on GPU family 9");
-    for (uint32_t lanes = 1; lanes <= 4; ++lanes) {
+    for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes) {
       const MoePlan plan = plans.moeDecode(staged, lanes);
       require(plan.configuration().ggufTile == MoeGgufTile::Staged &&
                   plan.workspace().groupedSumsBytes ==
@@ -350,7 +358,7 @@ void unknownCoreCount() {
     const ExecutionPlans unknown(device(family)), planned(assumed);
     for (auto matrix : matrices)
       for (auto layout : {WeightLayout::Affine64, WeightLayout::Block32})
-        for (uint32_t lanes = 1; lanes <= 4; ++lanes)
+        for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
           for (auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp}) {
             const LinearWorkload w{matrix, lanes * RICHENGINE_TARGET_VERIFY_ROWS, LinearPhase::Decode, epilogue, layout};
             require(unknown.linear().plan(w).configuration() == planned.linear().plan(w).configuration(),
@@ -359,7 +367,7 @@ void unknownCoreCount() {
     MoeShape block = routedShape;
     block.weightLayout = WeightLayout::Block32;
     for (auto shape : {routedShape, block})
-      for (uint32_t lanes = 1; lanes <= 4; ++lanes)
+      for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
         require(unknown.moeDecode(shape, lanes).configuration() == planned.moeDecode(shape, lanes).configuration(),
                 "an unknown core count planned a MoE decode step for other than the assumed cores");
   }
@@ -367,7 +375,7 @@ void unknownCoreCount() {
 
 void workspaceBounds() {
   const ExecutionPlans plans(device());
-  const std::array<uint32_t, 4> histories{31, 32, 2049, std::numeric_limits<uint32_t>::max()};
+  const std::array<uint32_t, kLaneCount> histories{31, 32, 2049, std::numeric_limits<uint32_t>::max()};
   rejects([&] { (void)plans.verifyAttention(3, 24, attentionShapes[0].layout, histories); });
   const auto exact =
       plans.verifyAttention(3, 24, attentionShapes[0].layout, std::span(histories).first(3));
@@ -381,28 +389,53 @@ void workspaceBounds() {
                   uint64_t{RICHENGINE_TREE_VERIFY_NODES} *
                       kv::kVerifyMaximumSplits * 24 * 2 * 4,
           "verify workspace does not cover the maximum split count");
-  // 65 tiles of 8 grouped rows per lane at every width.
+  // One lane's decode rows set the per-lane bound: the routed tiles cap at
+  // one per route, with one shared tile per 8-row tile. Compute the geometry
+  // independently rather than hard-coding the verify16 size.
+  constexpr uint32_t laneRows = RICHENGINE_TARGET_VERIFY_ROWS;
+  constexpr uint32_t routed = laneRows * routedShape.expertsPerToken;
+  constexpr uint32_t tiles =
+      std::min(routed / 8 + routedShape.experts, routed) +
+      (laneRows + 7) / 8;
+  constexpr uint64_t groupedRows = uint64_t{tiles} * 8;
   const auto moe = plans.moeDecodeWorkspacePerLane(routedShape);
-  require(moe.groupedInputBytes == 4259840 && moe.expertOutputBytes == 4259840 &&
-              moe.expertIntermediateBytes == 1064960 && moe.groupedRoutesBytes == 4160 &&
-              moe.tileDescriptorsBytes == 1040 && moe.tileCountBytes == 4,
+  require(moe.groupedInputBytes == groupedRows * routedShape.hiddenSize * 2 &&
+              moe.expertOutputBytes == groupedRows * routedShape.hiddenSize * 2 &&
+              moe.expertIntermediateBytes ==
+                  groupedRows * routedShape.expertIntermediateSize * 2 &&
+              moe.groupedRoutesBytes == groupedRows * sizeof(uint32_t) &&
+              moe.tileDescriptorsBytes == tiles * sizeof(MoeTileDescriptor) &&
+              moe.tileCountBytes == 4,
           "MoE decode workspace per lane changed");
   require(plans.gateUpWorkspace(affineGateUp(matrices[0])) == 2228224 &&
               plans.gateUpWorkspace(affineGateUp(matrices[1])) == 786432,
           "gate/up workspace omitted the B3/B4 gate pass");
   const auto draft = plans.draftAttentionWorkspacePerLane(draftShapes[0]);
-  // Grouped queries per lane plus eight heads x four splits of 32 x 130 fp32
-  // attention partials behind them.
-  require(draft.convolutionBytes == 163840 && draft.qkvBytes == 196608 &&
-              draft.groupedQueriesBytes == 131072 + 8 * 4 * 33280 &&
-              draft.queryKeysBytes == 32768 && draft.queryValuesBytes == 32768,
+  // Grouped query rows per lane plus the KV heads' four split partial blocks.
+  // Each partial is query-heads-per-KV-head x draft rows x (headDim + max +
+  // sum) fp32 values.
+  constexpr DraftAttentionShape draftShape = draftShapes[0];
+  constexpr uint64_t draftRows = RICHENGINE_DRAFT_QUERY_ROWS;
+  constexpr uint64_t partialFloats =
+      uint64_t{draftShape.queryHeads / draftShape.kvHeads} * draftRows *
+      (draftShape.headDimension + 2);
+  constexpr uint64_t partialBytes =
+      uint64_t{draftShape.kvHeads} * RICHENGINE_DRAFT_ATTENTION_SPLITS *
+      partialFloats * sizeof(float);
+  require(draft.convolutionBytes == draftRows * draftShape.hiddenSize * 2 &&
+              draft.qkvBytes == draftRows * draftShape.qkvSize * 2 &&
+              draft.groupedQueriesBytes ==
+                  draftRows * draftShape.attentionSize * 2 + partialBytes &&
+              draft.queryKeysBytes ==
+                  draftRows * draftShape.kvHeads * draftShape.headDimension * 2 &&
+              draft.queryValuesBytes == draft.queryKeysBytes,
           "draft workspace ABI changed");
 }
 
 void invalidLookupsAndContextEdges() {
   const ExecutionPlans plans(device());
   const auto kvLayout = attentionShapes[0].layout;
-  const std::array<uint32_t, 4> histories{0, 1, 2, 3};
+  const std::array<uint32_t, kLaneCount> histories{0, 1, 2, 3};
   rejects([&] { (void)plans.verifyAttention(0, 24, kvLayout, histories); });
   rejects([&] { (void)plans.verifyAttention(UINT32_MAX, 24, kvLayout, histories); });
   rejects([&] { (void)plans.verifyAttention(3, 24, kvLayout, std::span(histories).first(2)); });
@@ -472,7 +505,7 @@ void moeIndirectDispatchPolicy() {
   // The per-lane bound covers every verify stride and lane count the row
   // installs, and the tile-count scratch follows the mode.
   for (uint32_t stride = 1; stride <= RICHENGINE_TARGET_VERIFY_ROWS; ++stride)
-    for (uint32_t lanes = 1; lanes <= 4; ++lanes)
+    for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes)
       covers(plans.moeDecodeWorkspacePerLane(shape),
              plans.moeDecode(shape, lanes, stride).workspace(), lanes,
              kMoeWorkspaceFields);

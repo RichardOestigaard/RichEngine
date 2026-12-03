@@ -493,8 +493,37 @@ static void testForeignFilesAndDamagedRecordsAreDropped() {
   // The second record starts one record after the first, past the header.
   flipByte(directory.records(), 4096 + 64 + 3);
   SlotFile file(size, std::make_shared<DiskBudget>(4 * size), directory.persistence("one"));
-  require(file.records().size() == 1 && file.records()[0].label == labelOf(0),
+  require(file.records().size() == 2 && file.records()[0].label == labelOf(0) &&
+              file.records()[1].index == 1 && !file.records()[1].payloadBytes &&
+              file.records()[1].label.empty(),
           "a damaged record was taken back, or took an intact one with it");
+}
+
+// A record file truncated inside a record keeps every whole valid record and
+// reports the partial one as a dropped copy.
+static void testTruncatedRecordIsIsolated() {
+  constexpr size_t size = kHostPageBytes;
+  Directory directory;
+  std::vector<std::byte> payload(size, std::byte{8});
+  {
+    SlotFile file(size, std::make_shared<DiskBudget>(4 * size), directory.persistence());
+    file.finishAdoption();
+    std::vector<std::shared_ptr<SlotFile::Slot>> kept;
+    for (int index = 0; index < 3; ++index) {
+      kept.push_back(file.acquire());
+      require(file.write(kept.back(), {payload}, {})->wait(), "persistent write failed");
+      file.label(kept.back(), labelOf(static_cast<uint64_t>(index)));
+    }
+    require(file.synchronize({})->wait(), "a persistent file did not synchronize");
+    file.seal();
+  }
+  require(::truncate(directory.records().c_str(), 4096 + 2 * 64 + 10) == 0,
+          "the record file could not be truncated");
+  SlotFile file(size, std::make_shared<DiskBudget>(4 * size), directory.persistence());
+  require(file.records().size() == 3 && file.records()[0].label == labelOf(0) &&
+              file.records()[1].label == labelOf(1) && file.records()[2].index == 2 &&
+              !file.records()[2].payloadBytes && file.records()[2].label.empty(),
+          "a truncated record was taken back, or took an intact one with it");
 }
 
 // Adopted slots count against the budget past its capacity, so the caller
@@ -546,6 +575,7 @@ int main() {
     testPersistentSlotsComeBack();
     testAdoptedSlotsCheckTheirFirstRead();
     testForeignFilesAndDamagedRecordsAreDropped();
+    testTruncatedRecordIsIsolated();
     testAdoptionCountsPastTheQuota();
     constexpr size_t size = 4 * kHostPageBytes;
     auto budget = std::make_shared<DiskBudget>(size * 2 + 1);

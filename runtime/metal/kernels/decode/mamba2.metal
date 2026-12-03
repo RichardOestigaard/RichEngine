@@ -1,6 +1,7 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/abi/Mamba2.h"
 #include "metal/kernels/common/gdn_primitives.h"
+#include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/rms_inverse.h"
 
@@ -416,10 +417,8 @@ template <uint Heads, uint HeadDim, uint Groups, uint StateSize, uint ConvDim,
 inline void mamba2_decode_batch_phase(
     device const bfloat *packed, device const bfloat *conv_weights,
     device const bfloat *conv_bias,
-    device const uchar *current0, device const uchar *current1,
-    device const uchar *current2, device const uchar *current3,
-    device uchar *next0, device uchar *next1, device uchar *next2,
-    device uchar *next3, device bfloat *mixed, device const float *a_weights,
+    RICHENGINE_LANE_PARAMS(device const uchar *, current),
+    RICHENGINE_LANE_PARAMS(device uchar *, next), device bfloat *mixed, device const float *a_weights,
     device const bfloat *dt_bias, device float *step_sizes,
     device const float *skip_weights, device const W *norm_weight,
     device bfloat *hidden, constant Mamba2DecodeBatchParams &params,
@@ -429,12 +428,8 @@ inline void mamba2_decode_batch_phase(
   constexpr uint HeadsPerGroup = Heads / Groups;
   constexpr uint InnerSize = Heads * HeadDim;
   const uint batch = group.y;
-  device const uchar *current = batch == 0
-      ? current0
-      : (batch == 1 ? current1 : (batch == 2 ? current2 : current3));
-  device uchar *next = batch == 0
-      ? next0
-      : (batch == 1 ? next1 : (batch == 2 ? next2 : next3));
+  device const uchar *current = RICHENGINE_LANE_SELECT(batch, current);
+  device uchar *next = RICHENGINE_LANE_SELECT(batch, next);
   const uint stride = params.verify_stride;
   packed += ulong(batch) * stride * PackedWidth;
   mixed += ulong(batch) * stride * ConvDim;
@@ -505,20 +500,16 @@ inline void mamba2_decode_batch_phase(
 #define MAMBA2_DECODE_BUFFERS(W)                                                \
   device const bfloat *packed [[buffer(0)]],                                    \
       device const bfloat *conv_weights [[buffer(1)]],                          \
-      device const uchar *current0 [[buffer(2)]],                               \
-      device const uchar *current1 [[buffer(3)]],                               \
-      device const uchar *current2 [[buffer(4)]],                               \
-      device const uchar *current3 [[buffer(5)]],                               \
-      device uchar *next0 [[buffer(6)]], device uchar *next1 [[buffer(7)]],     \
-      device uchar *next2 [[buffer(8)]], device uchar *next3 [[buffer(9)]],     \
-      device bfloat *mixed [[buffer(10)]],                                      \
-      device const float *a_weights [[buffer(11)]],                             \
-      device const bfloat *dt_bias [[buffer(12)]],                              \
-      device float *step_sizes [[buffer(13)]],                                  \
-      device const float *skip_weights [[buffer(14)]],                          \
-      device const W *norm_weight [[buffer(15)]],                               \
-      device bfloat *hidden [[buffer(16)]],                                     \
-      device const bfloat *conv_bias [[buffer(21)]]
+      RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, current, 2), \
+      RICHENGINE_LANE_BUFFER_ARGS(device uchar *, next, 2 + RICHENGINE_MAXIMUM_BATCH_WIDTH), \
+      device bfloat *mixed [[buffer(2 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                                      \
+      device const float *a_weights [[buffer(3 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                             \
+      device const bfloat *dt_bias [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                              \
+      device float *step_sizes [[buffer(5 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                                  \
+      device const float *skip_weights [[buffer(6 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                          \
+      device const W *norm_weight [[buffer(7 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                               \
+      device bfloat *hidden [[buffer(8 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                                     \
+      device const bfloat *conv_bias [[buffer(13 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]]
 #define MAMBA2_DECODE_THREADS                                                   \
   uint2 group [[threadgroup_position_in_grid]],                                 \
       uint lane [[thread_index_in_simdgroup]],                                  \
@@ -528,8 +519,8 @@ inline void mamba2_decode_batch_phase(
   threadgroup Mamba2DecodeShared<Heads / Groups, HeadDim, StateSize> shared;    \
   mamba2_decode_batch_phase<Heads, HeadDim, Groups, StateSize, ConvDim,        \
                             PackedWidth, 2, Layout>(                           \
-      packed, conv_weights, conv_bias, current0, current1, current2,           \
-      current3, next0, next1, next2, next3, mixed, a_weights, dt_bias,         \
+      packed, conv_weights, conv_bias, RICHENGINE_LANE_VALUES(current),         \
+      RICHENGINE_LANE_VALUES(next), mixed, a_weights, dt_bias,                  \
       step_sizes, skip_weights, norm_weight, hidden, params, group, lane,      \
       simd_group, shared, table, sums, tape);
 // Entries without a table pass null pointers, which skip the write; their
@@ -538,8 +529,8 @@ inline void mamba2_decode_batch_phase(
                             PackedWidth, W)                                    \
   [[max_total_threads_per_threadgroup(256)]]                                   \
   kernel void Name(MAMBA2_DECODE_BUFFERS(W),                                   \
-                   constant Mamba2DecodeBatchParams &params [[buffer(17)]],    \
-                   device uchar *tape [[buffer(20)]], MAMBA2_DECODE_THREADS) { \
+                   constant Mamba2DecodeBatchParams &params [[buffer(9 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],    \
+                   device uchar *tape [[buffer(12 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], MAMBA2_DECODE_THREADS) { \
     MAMBA2_DECODE_BODY(Heads, HeadDim, Groups, StateSize, ConvDim, PackedWidth,\
                        (device bfloat *)nullptr, (device float *)nullptr,      \
                        q4sg::Table64)                                          \
@@ -550,10 +541,10 @@ inline void mamba2_decode_batch_phase(
                                   ConvDim, PackedWidth, Layout, W)             \
   [[max_total_threads_per_threadgroup(256)]]                                   \
   kernel void Name(MAMBA2_DECODE_BUFFERS(W),                                   \
-                   device bfloat *table [[buffer(17)]],                        \
-                   device float *sums [[buffer(18)]],                          \
-                   constant Mamba2DecodeBatchParams &params [[buffer(19)]],    \
-                   device uchar *tape [[buffer(20)]], MAMBA2_DECODE_THREADS) { \
+                   device bfloat *table [[buffer(9 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                        \
+                   device float *sums [[buffer(10 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                          \
+                   constant Mamba2DecodeBatchParams &params [[buffer(11 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],    \
+                   device uchar *tape [[buffer(12 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], MAMBA2_DECODE_THREADS) { \
     MAMBA2_DECODE_BODY(Heads, HeadDim, Groups, StateSize, ConvDim, PackedWidth,\
                        table, sums, Layout)                                    \
   }
@@ -565,10 +556,10 @@ inline void mamba2_decode_batch_phase(
                                    ConvDim, PackedWidth, W)                    \
   [[max_total_threads_per_threadgroup(256)]]                                   \
   kernel void Name(MAMBA2_DECODE_BUFFERS(W),                                   \
-                   device half *plane [[buffer(17)]],                          \
-                   device uchar *exponents [[buffer(18)]],                     \
-                   constant Mamba2DecodeBatchParams &params [[buffer(19)]],    \
-                   device uchar *tape [[buffer(20)]], MAMBA2_DECODE_THREADS) { \
+                   device half *plane [[buffer(9 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                          \
+                   device uchar *exponents [[buffer(10 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                     \
+                   constant Mamba2DecodeBatchParams &params [[buffer(11 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],    \
+                   device uchar *tape [[buffer(12 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], MAMBA2_DECODE_THREADS) { \
     MAMBA2_DECODE_BODY(Heads, HeadDim, Groups, StateSize, ConvDim, PackedWidth,\
                        plane, exponents, gguf_sg::Packed)                      \
   }
@@ -623,10 +614,9 @@ template <uint Heads, uint HeadDim, uint Groups, uint StateSize, uint ConvDim,
           uint PackedWidth>
 inline void mamba2_decode_split_prepare_phase(
     device const bfloat *packed, device const bfloat *conv_weights,
-    device const uchar *current0, device const uchar *current1,
-    device const uchar *current2, device const uchar *current3,
-    device uchar *next0, device uchar *next1, device uchar *next2,
-    device uchar *next3, device bfloat *mixed, device const float *a_weights,
+    RICHENGINE_LANE_PARAMS(device const uchar *, current),
+    RICHENGINE_LANE_PARAMS(device uchar *, next),
+    device bfloat *mixed, device const float *a_weights,
     device const bfloat *dt_bias, device float *step_sizes,
     device float *decay_values, device const float *skip_weights,
     constant Mamba2DecodeBatchParams &params, device uchar *tape_out,
@@ -634,12 +624,8 @@ inline void mamba2_decode_split_prepare_phase(
     threadgroup Mamba2DecodeShared<Heads / Groups, HeadDim, StateSize> &shared) {
   constexpr uint InnerSize = Heads * HeadDim;
   const uint batch = group.y;
-  device const uchar *current = batch == 0
-      ? current0
-      : (batch == 1 ? current1 : (batch == 2 ? current2 : current3));
-  device uchar *next = batch == 0
-      ? next0
-      : (batch == 1 ? next1 : (batch == 2 ? next2 : next3));
+  device const uchar *current = RICHENGINE_LANE_SELECT(batch, current);
+  device uchar *next = RICHENGINE_LANE_SELECT(batch, next);
   const uint stride = params.verify_stride;
   packed += ulong(batch) * stride * PackedWidth;
   mixed += ulong(batch) * stride * ConvDim;
@@ -675,10 +661,9 @@ inline void mamba2_decode_split_prepare_phase(
 template <uint Heads, uint HeadDim, uint Groups, uint StateSize, uint ConvDim,
           uint RowsInFlight, uint RowsPerThreadgroup>
 inline void mamba2_decode_split_scan_tile(
-    device const uchar *current0, device const uchar *current1,
-    device const uchar *current2, device const uchar *current3,
-    device uchar *next0, device uchar *next1, device uchar *next2,
-    device uchar *next3, device const bfloat *mixed,
+    RICHENGINE_LANE_PARAMS(device const uchar *, current),
+    RICHENGINE_LANE_PARAMS(device uchar *, next),
+    device const bfloat *mixed,
     device const float *a_weights, device const float *step_sizes,
     device const float *decay_values, device const float *skip_weights,
     device bfloat *hidden,
@@ -695,12 +680,8 @@ inline void mamba2_decode_split_scan_tile(
                 "scan rows tile the group");
   const uint batch = position.y;
   const uint group = position.z;
-  device const uchar *current = batch == 0
-      ? current0
-      : (batch == 1 ? current1 : (batch == 2 ? current2 : current3));
-  device uchar *next = batch == 0
-      ? next0
-      : (batch == 1 ? next1 : (batch == 2 ? next2 : next3));
+  device const uchar *current = RICHENGINE_LANE_SELECT(batch, current);
+  device uchar *next = RICHENGINE_LANE_SELECT(batch, next);
   const uint stride = params.verify_stride;
   mixed += ulong(batch) * stride * ConvDim;
   step_sizes += ulong(batch) * stride * Heads;
@@ -807,53 +788,47 @@ inline void mamba2_decode_split_scan_tile(
 kernel void verify_mamba2_prepare_h128(
     device const bfloat *packed [[buffer(0)]],
     device const bfloat *conv_weights [[buffer(1)]],
-    device const uchar *current0 [[buffer(2)]],
-    device const uchar *current1 [[buffer(3)]],
-    device const uchar *current2 [[buffer(4)]],
-    device const uchar *current3 [[buffer(5)]],
-    device uchar *next0 [[buffer(6)]], device uchar *next1 [[buffer(7)]],
-    device uchar *next2 [[buffer(8)]], device uchar *next3 [[buffer(9)]],
-    device bfloat *mixed [[buffer(10)]],
-    device const float *a_weights [[buffer(11)]],
-    device const bfloat *dt_bias [[buffer(12)]],
-    device float *step_sizes [[buffer(13)]],
-    device float *decay_values [[buffer(14)]],
-    device const float *skip_weights [[buffer(15)]],
-    constant Mamba2DecodeBatchParams &params [[buffer(16)]],
-    device uchar *tape [[buffer(17)]],
-    device const bfloat *conv_bias [[buffer(18)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, current, 2),
+    RICHENGINE_LANE_BUFFER_ARGS(device uchar *, next,
+                                2 + RICHENGINE_MAXIMUM_BATCH_WIDTH),
+    device bfloat *mixed [[buffer(2 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const float *a_weights [[buffer(3 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const bfloat *dt_bias [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device float *step_sizes [[buffer(5 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device float *decay_values [[buffer(6 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const float *skip_weights [[buffer(7 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    constant Mamba2DecodeBatchParams &params [[buffer(8 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device uchar *tape [[buffer(9 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const bfloat *conv_bias [[buffer(10 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
     uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
   threadgroup Mamba2DecodeShared<16, 64, 128> shared;
   mamba2_decode_split_prepare_phase<128, 64, 8, 128, 10240, 18688>(
-      packed, conv_weights, current0, current1, current2, current3, next0,
-      next1, next2, next3, mixed, a_weights, dt_bias, step_sizes,
+      packed, conv_weights, RICHENGINE_LANE_VALUES(current),
+      RICHENGINE_LANE_VALUES(next), mixed, a_weights, dt_bias, step_sizes,
       decay_values, skip_weights, params, tape, conv_bias, group, lane,
       simd_group, shared);
 }
 
 [[max_total_threads_per_threadgroup(256)]]
 kernel void verify_mamba2_scan_h128(
-    device const uchar *current0 [[buffer(0)]],
-    device const uchar *current1 [[buffer(1)]],
-    device const uchar *current2 [[buffer(2)]],
-    device const uchar *current3 [[buffer(3)]],
-    device uchar *next0 [[buffer(4)]], device uchar *next1 [[buffer(5)]],
-    device uchar *next2 [[buffer(6)]], device uchar *next3 [[buffer(7)]],
-    device const bfloat *mixed [[buffer(8)]],
-    device const float *a_weights [[buffer(9)]],
-    device const float *step_sizes [[buffer(10)]],
-    device const float *decay_values [[buffer(11)]],
-    device const float *skip_weights [[buffer(12)]],
-    device bfloat *hidden [[buffer(13)]],
-    constant Mamba2DecodeBatchParams &params [[buffer(14)]],
-    device uchar *tape [[buffer(15)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, current, 0),
+    RICHENGINE_LANE_BUFFER_ARGS(device uchar *, next,
+                                RICHENGINE_MAXIMUM_BATCH_WIDTH),
+    device const bfloat *mixed [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const float *a_weights [[buffer(1 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const float *step_sizes [[buffer(2 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const float *decay_values [[buffer(3 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const float *skip_weights [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device bfloat *hidden [[buffer(5 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    constant Mamba2DecodeBatchParams &params [[buffer(6 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device uchar *tape [[buffer(7 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
     uint3 position [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
   mamba2_decode_split_scan_tile<128, 64, 8, 128, 10240, 2, 16>(
-      current0, current1, current2, current3, next0, next1, next2, next3,
+      RICHENGINE_LANE_VALUES(current), RICHENGINE_LANE_VALUES(next),
       mixed, a_weights, step_sizes, decay_values, skip_weights, hidden,
       params, tape, position, lane, simd_group);
 }
@@ -1092,10 +1067,8 @@ template <uint Heads, uint HeadDim, uint Groups, uint StateSize, uint ConvDim,
 inline void mamba2_decode_tree_batch_phase(
     device const bfloat *packed, device const bfloat *conv_weights,
     device const bfloat *conv_bias,
-    device const uchar *current0, device const uchar *current1,
-    device const uchar *current2, device const uchar *current3,
-    device uchar *next0, device uchar *next1, device uchar *next2,
-    device uchar *next3, device bfloat *mixed, device const float *a_weights,
+    RICHENGINE_LANE_PARAMS(device const uchar *, current),
+    RICHENGINE_LANE_PARAMS(device uchar *, next), device bfloat *mixed, device const float *a_weights,
     device const bfloat *dt_bias, device float *step_sizes,
     device const float *skip_weights, device const W *norm_weight,
     device bfloat *hidden, device const uint *tree_nodes,
@@ -1110,12 +1083,8 @@ inline void mamba2_decode_tree_batch_phase(
   constexpr uint GroupWidth = HeadsPerGroup * HeadDim;
   constexpr uint Rows = RICHENGINE_TREE_VERIFY_NODES;
   const uint batch = group.y;
-  device const uchar *current = batch == 0
-      ? current0
-      : (batch == 1 ? current1 : (batch == 2 ? current2 : current3));
-  device uchar *next = batch == 0
-      ? next0
-      : (batch == 1 ? next1 : (batch == 2 ? next2 : next3));
+  device const uchar *current = RICHENGINE_LANE_SELECT(batch, current);
+  device uchar *next = RICHENGINE_LANE_SELECT(batch, next);
   packed += ulong(batch) * Rows * PackedWidth;
   mixed += ulong(batch) * Rows * ConvDim;
   step_sizes += ulong(batch) * Rows * Heads;
@@ -1202,21 +1171,17 @@ inline void mamba2_decode_tree_batch_phase(
 #define MAMBA2_TREE_DECODE_BUFFERS(W)                                         \
   device const bfloat *packed [[buffer(0)]],                                  \
       device const bfloat *conv_weights [[buffer(1)]],                        \
-      device const uchar *current0 [[buffer(2)]],                             \
-      device const uchar *current1 [[buffer(3)]],                             \
-      device const uchar *current2 [[buffer(4)]],                             \
-      device const uchar *current3 [[buffer(5)]],                             \
-      device uchar *next0 [[buffer(6)]], device uchar *next1 [[buffer(7)]],   \
-      device uchar *next2 [[buffer(8)]], device uchar *next3 [[buffer(9)]],   \
-      device bfloat *mixed [[buffer(10)]],                                    \
-      device const float *a_weights [[buffer(11)]],                           \
-      device const bfloat *dt_bias [[buffer(12)]],                            \
-      device float *step_sizes [[buffer(13)]],                                \
-      device const float *skip_weights [[buffer(14)]],                        \
-      device const W *norm_weight [[buffer(15)]],                             \
-      device bfloat *hidden [[buffer(16)]],                                   \
-      device const uint *tree_nodes [[buffer(17)]],                           \
-      device const uint *tree_counts [[buffer(18)]]
+      RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, current, 2), \
+      RICHENGINE_LANE_BUFFER_ARGS(device uchar *, next, 2 + RICHENGINE_MAXIMUM_BATCH_WIDTH), \
+      device bfloat *mixed [[buffer(2 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                                    \
+      device const float *a_weights [[buffer(3 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                           \
+      device const bfloat *dt_bias [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                            \
+      device float *step_sizes [[buffer(5 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                                \
+      device const float *skip_weights [[buffer(6 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                        \
+      device const W *norm_weight [[buffer(7 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                             \
+      device bfloat *hidden [[buffer(8 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                                   \
+      device const uint *tree_nodes [[buffer(9 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                           \
+      device const uint *tree_counts [[buffer(10 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]]
 #define MAMBA2_TREE_DECODE_THREADS                                            \
   uint2 group [[threadgroup_position_in_grid]],                               \
       uint lane [[thread_index_in_simdgroup]],                                \
@@ -1228,8 +1193,8 @@ inline void mamba2_decode_tree_batch_phase(
       shared;                                                                 \
   mamba2_decode_tree_batch_phase<Heads, HeadDim, Groups, StateSize, ConvDim,  \
                                  PackedWidth, 2, Layout>(                     \
-      packed, conv_weights, conv_bias, current0, current1, current2,          \
-      current3, next0, next1, next2, next3, mixed, a_weights, dt_bias,        \
+      packed, conv_weights, conv_bias, RICHENGINE_LANE_VALUES(current),        \
+      RICHENGINE_LANE_VALUES(next), mixed, a_weights, dt_bias,                \
       step_sizes, skip_weights, norm_weight, hidden, tree_nodes,              \
       tree_counts, params, group, lane, simd_group, shared, table, sums);
 #define MAMBA2_TREE_DECODE_ENTRY(Name, Heads, HeadDim, Groups, StateSize,     \
@@ -1237,8 +1202,8 @@ inline void mamba2_decode_tree_batch_phase(
   [[max_total_threads_per_threadgroup(256)]]                                  \
   kernel void Name(                                                           \
       MAMBA2_TREE_DECODE_BUFFERS(W),                                          \
-      constant Mamba2DecodeBatchParams &params [[buffer(19)]],                \
-      device const bfloat *conv_bias [[buffer(20)]],                          \
+      constant Mamba2DecodeBatchParams &params [[buffer(11 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                \
+      device const bfloat *conv_bias [[buffer(12 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                          \
       MAMBA2_TREE_DECODE_THREADS) {                                           \
     MAMBA2_TREE_DECODE_BODY(Heads, HeadDim, Groups, StateSize, ConvDim,       \
                             PackedWidth, (device bfloat *)nullptr,            \
@@ -1249,10 +1214,10 @@ inline void mamba2_decode_tree_batch_phase(
                                        Layout, W)                             \
   [[max_total_threads_per_threadgroup(256)]]                                  \
   kernel void Name(                                                           \
-      MAMBA2_TREE_DECODE_BUFFERS(W), device bfloat *table [[buffer(19)]],     \
-      device float *sums [[buffer(20)]],                                      \
-      constant Mamba2DecodeBatchParams &params [[buffer(21)]],                \
-      device const bfloat *conv_bias [[buffer(22)]],                          \
+      MAMBA2_TREE_DECODE_BUFFERS(W), device bfloat *table [[buffer(11 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],     \
+      device float *sums [[buffer(12 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                                      \
+      constant Mamba2DecodeBatchParams &params [[buffer(13 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                \
+      device const bfloat *conv_bias [[buffer(14 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                          \
       MAMBA2_TREE_DECODE_THREADS) {                                           \
     MAMBA2_TREE_DECODE_BODY(Heads, HeadDim, Groups, StateSize, ConvDim,       \
                             PackedWidth, table, sums, Layout)                 \
@@ -1261,10 +1226,10 @@ inline void mamba2_decode_tree_batch_phase(
                                         StateSize, ConvDim, PackedWidth, W)   \
   [[max_total_threads_per_threadgroup(256)]]                                  \
   kernel void Name(                                                           \
-      MAMBA2_TREE_DECODE_BUFFERS(W), device half *plane [[buffer(19)]],       \
-      device uchar *exponents [[buffer(20)]],                                 \
-      constant Mamba2DecodeBatchParams &params [[buffer(21)]],                \
-      device const bfloat *conv_bias [[buffer(22)]],                          \
+      MAMBA2_TREE_DECODE_BUFFERS(W), device half *plane [[buffer(11 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],       \
+      device uchar *exponents [[buffer(12 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                                 \
+      constant Mamba2DecodeBatchParams &params [[buffer(13 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                \
+      device const bfloat *conv_bias [[buffer(14 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                          \
       MAMBA2_TREE_DECODE_THREADS) {                                           \
     MAMBA2_TREE_DECODE_BODY(Heads, HeadDim, Groups, StateSize, ConvDim,       \
                             PackedWidth, plane, exponents, gguf_sg::Packed)   \
@@ -1285,6 +1250,24 @@ MAMBA2_TREE_DECODE_PACKED_ENTRY(verify_tree_mamba2_fused_packed_f32, 64, 64,
                                 8, 128, 6144, 10496, float)
 MAMBA2_TREE_DECODE_PACKED_ENTRY(verify_tree_mamba2_fused_packed, 64, 64, 8,
                                 128, 6144, 10496, bfloat)
+#if RICHENGINE_TREE_VERIFY_NODES <= 8
+// Bolt's h128 geometry: the same comb scan over sixteen-head groups.
+MAMBA2_TREE_DECODE_ENTRY(verify_tree_mamba2_fused_h128, 128, 64, 8, 128,
+                         10240, 18688, bfloat)
+MAMBA2_TREE_DECODE_ENTRY(verify_tree_mamba2_fused_h128_f32, 128, 64, 8, 128,
+                         10240, 18688, float)
+MAMBA2_TREE_DECODE_TABLE_ENTRY(verify_tree_mamba2_fused_h128_table64, 128, 64,
+                               8, 128, 10240, 18688, q4sg::Table64, bfloat)
+MAMBA2_TREE_DECODE_TABLE_ENTRY(verify_tree_mamba2_fused_h128_table16_f32, 128,
+                               64, 8, 128, 10240, 18688, gguf_sg::Table16,
+                               float)
+MAMBA2_TREE_DECODE_TABLE_ENTRY(verify_tree_mamba2_fused_h128_table16, 128, 64,
+                               8, 128, 10240, 18688, gguf_sg::Table16, bfloat)
+MAMBA2_TREE_DECODE_PACKED_ENTRY(verify_tree_mamba2_fused_h128_packed_f32, 128,
+                                64, 8, 128, 10240, 18688, float)
+MAMBA2_TREE_DECODE_PACKED_ENTRY(verify_tree_mamba2_fused_h128_packed, 128, 64,
+                                8, 128, 10240, 18688, bfloat)
+#endif
 #undef MAMBA2_TREE_DECODE_PACKED_ENTRY
 #undef MAMBA2_TREE_DECODE_TABLE_ENTRY
 #undef MAMBA2_TREE_DECODE_ENTRY
@@ -1364,22 +1347,14 @@ template <uint Heads, uint HeadDim, uint Groups, uint StateSize, uint ConvDim,
 inline void mamba2_commit_batch_phase(
     device const bfloat *packed, device const bfloat *mixed,
     device const float *step_sizes, device const float *a_weights,
-    device const uchar *current_0, device const uchar *current_1,
-    device const uchar *current_2, device const uchar *current_3,
-    device uchar *next_0, device uchar *next_1, device uchar *next_2,
-    device uchar *next_3, device const uint *retained,
+    RICHENGINE_LANE_PARAMS(device const uchar *, current),
+    RICHENGINE_LANE_PARAMS(device uchar *, next), device const uint *retained,
     constant Mamba2BatchCommitParams &params, uint3 group, uint thread_index,
     uint simd_lane, uint simd_group) {
   const uint batch = group.z;
   const uint layer = group.y;
-  device const uchar *current = batch == 0   ? current_0
-                                : batch == 1 ? current_1
-                                : batch == 2 ? current_2
-                                             : current_3;
-  device uchar *next = batch == 0   ? next_0
-                       : batch == 1 ? next_1
-                       : batch == 2 ? next_2
-                                    : next_3;
+  device const uchar *current = RICHENGINE_LANE_SELECT(batch, current);
+  device uchar *next = RICHENGINE_LANE_SELECT(batch, next);
   const ulong rows = (ulong(layer) * RICHENGINE_MAXIMUM_BATCH_WIDTH + batch) *
                      params.verify_stride;
   packed += rows * PackedWidth;
@@ -1411,23 +1386,18 @@ inline void mamba2_commit_batch_phase(
       device const bfloat *mixed [[buffer(1)]],                              \
       device const float *step_sizes [[buffer(2)]],                          \
       device const float *a_weights [[buffer(3)]],                           \
-      device const uchar *current_0 [[buffer(4)]],                           \
-      device const uchar *current_1 [[buffer(5)]],                           \
-      device const uchar *current_2 [[buffer(6)]],                           \
-      device const uchar *current_3 [[buffer(7)]],                           \
-      device uchar *next_0 [[buffer(8)]], device uchar *next_1 [[buffer(9)]],\
-      device uchar *next_2 [[buffer(10)]],                                   \
-      device uchar *next_3 [[buffer(11)]],                                   \
-      device const uint *retained [[buffer(12)]],                            \
-      constant Mamba2BatchCommitParams &params [[buffer(13)]],               \
+      RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, current, 4), \
+      RICHENGINE_LANE_BUFFER_ARGS(device uchar *, next, 4 + RICHENGINE_MAXIMUM_BATCH_WIDTH), \
+      device const uint *retained [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                            \
+      constant Mamba2BatchCommitParams &params [[buffer(5 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],               \
       uint3 group [[threadgroup_position_in_grid]],                          \
       uint thread_index [[thread_index_in_threadgroup]],                     \
       uint simd_lane [[thread_index_in_simdgroup]],                          \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                  \
     mamba2_commit_batch_phase<Heads, HeadDim, Groups, StateSize, ConvDim,    \
                               PackedWidth>(                                  \
-        packed, mixed, step_sizes, a_weights, current_0, current_1,          \
-        current_2, current_3, next_0, next_1, next_2, next_3, retained,      \
+        packed, mixed, step_sizes, a_weights, RICHENGINE_LANE_VALUES(current), \
+        RICHENGINE_LANE_VALUES(next), retained,                              \
         params, group, thread_index, simd_lane, simd_group);                 \
   }
 
@@ -1507,23 +1477,15 @@ template <uint Heads, uint HeadDim, uint Groups, uint StateSize, uint ConvDim,
 inline void mamba2_commit_tree_batch_phase(
     device const bfloat *packed, device const bfloat *mixed,
     device const float *step_sizes, device const float *a_weights,
-    device const uchar *current_0, device const uchar *current_1,
-    device const uchar *current_2, device const uchar *current_3,
-    device uchar *next_0, device uchar *next_1, device uchar *next_2,
-    device uchar *next_3, device const uint *retained,
+    RICHENGINE_LANE_PARAMS(device const uchar *, current),
+    RICHENGINE_LANE_PARAMS(device uchar *, next), device const uint *retained,
     device const uint *retained_path,
     constant Mamba2BatchCommitParams &params, uint3 group, uint thread_index,
     uint simd_lane, uint simd_group) {
   const uint batch = group.z;
   const uint layer = group.y;
-  device const uchar *current = batch == 0   ? current_0
-                                : batch == 1 ? current_1
-                                : batch == 2 ? current_2
-                                             : current_3;
-  device uchar *next = batch == 0   ? next_0
-                       : batch == 1 ? next_1
-                       : batch == 2 ? next_2
-                                    : next_3;
+  device const uchar *current = RICHENGINE_LANE_SELECT(batch, current);
+  device uchar *next = RICHENGINE_LANE_SELECT(batch, next);
   // The arena's mamba tensors hold verify_stride-row units per lane slot; a
   // tree lane's Nodes rows occupy Nodes/Verify units of the sixteen-row
   // stride a tree batch carries.
@@ -1562,27 +1524,24 @@ inline void mamba2_commit_tree_batch_phase(
       device const bfloat *mixed [[buffer(1)]],                               \
       device const float *step_sizes [[buffer(2)]],                           \
       device const float *a_weights [[buffer(3)]],                            \
-      device const uchar *current_0 [[buffer(4)]],                            \
-      device const uchar *current_1 [[buffer(5)]],                            \
-      device const uchar *current_2 [[buffer(6)]],                            \
-      device const uchar *current_3 [[buffer(7)]],                            \
-      device uchar *next_0 [[buffer(8)]], device uchar *next_1 [[buffer(9)]], \
-      device uchar *next_2 [[buffer(10)]],                                    \
-      device uchar *next_3 [[buffer(11)]],                                    \
-      device const uint *retained [[buffer(12)]],                             \
-      device const uint *retained_path [[buffer(13)]],                        \
-      constant Mamba2BatchCommitParams &params [[buffer(14)]],                \
+      RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, current, 4), \
+      RICHENGINE_LANE_BUFFER_ARGS(device uchar *, next, 4 + RICHENGINE_MAXIMUM_BATCH_WIDTH), \
+      device const uint *retained [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                             \
+      device const uint *retained_path [[buffer(5 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                        \
+      constant Mamba2BatchCommitParams &params [[buffer(6 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                \
       uint3 group [[threadgroup_position_in_grid]],                           \
       uint thread_index [[thread_index_in_threadgroup]],                      \
       uint simd_lane [[thread_index_in_simdgroup]],                           \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                   \
     mamba2_commit_tree_batch_phase<Heads, HeadDim, Groups, StateSize,         \
                                    ConvDim, PackedWidth>(                     \
-        packed, mixed, step_sizes, a_weights, current_0, current_1,           \
-        current_2, current_3, next_0, next_1, next_2, next_3, retained,       \
+        packed, mixed, step_sizes, a_weights, RICHENGINE_LANE_VALUES(current),  \
+        RICHENGINE_LANE_VALUES(next), retained,                               \
         retained_path, params, group, thread_index, simd_lane, simd_group);   \
   }
 
 MAMBA2_TREE_COMMIT_ENTRY(verify_mamba2_commit_tree, 64, 64, 8, 128, 6144,
                          10496)
+MAMBA2_TREE_COMMIT_ENTRY(verify_mamba2_commit_tree_h128, 128, 64, 8, 128,
+                         10240, 18688)
 #undef MAMBA2_TREE_COMMIT_ENTRY

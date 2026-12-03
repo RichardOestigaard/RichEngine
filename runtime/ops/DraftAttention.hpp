@@ -112,6 +112,22 @@ struct DraftPrepareBuffers final {
   metal::MetalBuffer queryValues;
 };
 
+struct DraftAneInputBuffers final {
+  // bf16 embedded rows and fp32 rope tables produced by the ordinary draft
+  // embedding/rope dispatches.
+  metal::MetalBuffer sourceEmbedded;
+  metal::MetalBuffer sourceRopeCos;
+  metal::MetalBuffer sourceRopeSin;
+  // fp16 fixed-shape artifact inputs owned by model::ane::DSparkMemory.
+  metal::MetalBuffer embedded;
+  metal::MetalBuffer ropeCos;
+  metal::MetalBuffer ropeSin;
+  metal::MetalBuffer contextMask;
+  metal::MetalBuffer blockMask;
+  // Optional DecodeStepPackLane block for device-resolved cache lengths.
+  metal::MetalBuffer devicePack;
+};
+
 struct DraftDecodeAttentionBuffers final {
   metal::MetalBuffer groupedQueries;
   std::span<const metal::MetalBuffer> persistentKeys;
@@ -179,6 +195,45 @@ public:
       metal::MetalBuffer retainedCounts,
       std::span<const uint32_t> startPositions, DraftAttentionShape shape,
       uint32_t queryRows = RICHENGINE_DRAFT_QUERY_ROWS);
+
+  // Writes the fp16 embedded, RoPE and mask inputs of an ANE DSpark
+  // evaluation from the GPU draft's decode tensors. cacheLengths is host
+  // authoritative unless devicePack is bound, matching addDecode.
+  static void addAneInputConversion(
+      metal::CommandGraph &graph, DraftAneInputBuffers buffers,
+      DraftAttentionShape shape, uint32_t lanes, uint32_t queryRows,
+      uint32_t ringModulus, std::span<const uint32_t> cacheLengths);
+
+  // fp16 shadow-ring maintenance for the ANE DSpark backbone. These copy
+  // only the rows a prefill or decode commit just wrote. The source rings use
+  // the runtime's physical capacity, while shadowModulus is the artifact's
+  // potentially compacted ring width. Positions are written modulo each width;
+  // rope already carries absolute position, so ring order is only a mask index.
+  static void addAneShadowPrefill(
+      metal::CommandGraph &graph, metal::MetalBuffer keys,
+      metal::MetalBuffer values, metal::MetalBuffer shadowKeys,
+      metal::MetalBuffer shadowValues, uint32_t tokens,
+      uint32_t startPosition, DraftAttentionShape shape,
+      uint32_t shadowModulus);
+  static void addAneShadowCommit(
+      metal::CommandGraph &graph,
+      std::span<const metal::MetalBuffer> persistentKeys,
+      std::span<const metal::MetalBuffer> persistentValues,
+      metal::MetalBuffer shadowKeys, metal::MetalBuffer shadowValues,
+      metal::MetalBuffer retainedCounts,
+      std::span<const uint32_t> startPositions, DraftAttentionShape shape,
+      uint32_t shadowModulus,
+      uint32_t queryRows = RICHENGINE_DRAFT_QUERY_ROWS);
+
+  // Converts every element of one layer's per-lane rings. Used only when a
+  // lane's derived shadow state is dirty; steady decode uses the row updates
+  // above instead.
+  static void addAneShadowRebuild(
+      metal::CommandGraph &graph,
+      std::span<const metal::MetalBuffer> persistentKeys,
+      std::span<const metal::MetalBuffer> persistentValues,
+      metal::MetalBuffer shadowKeys, metal::MetalBuffer shadowValues,
+      uint32_t lanes, DraftAttentionShape shape, uint32_t shadowModulus);
 };
 
 } // namespace richengine::ops

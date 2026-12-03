@@ -1,6 +1,6 @@
 #include "ops/GDN.hpp"
 #include "Tuning.hpp"
-#include "model/ModelPolicy.hpp"
+#include "ModelPolicy.hpp"
 #include "ops/KernelNames.hpp"
 
 #include "metal/abi/ExecutionGeometry.h"
@@ -92,7 +92,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, GdnPrefillBuffers buffers,
   if (chunk) {
     const GDNChunkedParams chunked{tokens, shape.keyHeads, shape.valueHeads,
                                    (tokens + chunk - 1) / chunk};
-    const std::vector<metal::MetalBuffer> bindings{
+    const metal::BufferList bindings{
         buffers.queries,      buffers.keys,       buffers.values,
         buffers.decay,        buffers.beta,       buffers.recurrentIn,
         buffers.recurrentOut, buffers.recurrentRows, buffers.chunkScratch};
@@ -115,7 +115,7 @@ void GDN::addPrefill(metal::CommandGraph &graph, GdnPrefillBuffers buffers,
                1, 1},
               {RICHENGINE_GDN_SCAN_THREADS, 1, 1});
   }
-  std::vector<metal::MetalBuffer> gateBindings{buffers.recurrentRows, buffers.packed,
+  metal::BufferList gateBindings{buffers.recurrentRows, buffers.packed,
                                                 buffers.mixerNorm.buffer, buffers.hidden};
   if (sums) gateBindings.push_back(sums);
   graph.add(gate, gateBindings,
@@ -136,7 +136,7 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
       (!liveRows.empty() && liveRows.size() != lanes))
     throw std::invalid_argument("invalid GDN decode geometry");
   const KernelLayout kernel = kernelShape(shape);
-  std::vector<metal::MetalBuffer> bindings{buffers.packed,
+  metal::BufferList bindings{buffers.packed,
                                            buffers.convolutionWeights};
   const bool prepare = input != LinearInput::Plain;
   if (prepare)
@@ -190,7 +190,9 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
   const std::string kernel_name = normKernel(name, buffers.mixerNorm, shape.headDimension);
   if (folded)
     graph.addParamsAt(kernel_name, std::move(bindings), params,
-                      prepare ? 19u : 17u, {shape.valueHeads, lanes, 1});
+                      prepare ? 11u + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH
+                              : 9u + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
+                      {shape.valueHeads, lanes, 1});
   else
     graph.add(kernel_name, std::move(bindings), params,
               {shape.valueHeads, lanes, 1});
@@ -215,7 +217,7 @@ void GDN::addDecodeScan(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
   // leaves the tape at 18 unbound — the shared argument table's stale
   // address there is harmless only because the kernel gates tape access on
   // GDN_TAPE_FOLD.
-  std::vector<metal::MetalBuffer> bindings{buffers.packed, std::move(tail),
+  metal::BufferList bindings{buffers.packed, std::move(tail),
                                            buffers.convolutionWeights};
   bindings.reserve(18);
   appendLaneBindings(bindings, buffers.currentStates, buffers.nextStates);
@@ -254,7 +256,8 @@ void GDN::addDecodeScan(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
   }
   graph.addParamsAt(std::string(kVerifyGdnFusedSplit) +
                         kernelName(kernel, "", "_vh32"),
-                    std::move(bindings), params, 17u,
+                    std::move(bindings), params,
+                    9u + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
                     {shape.valueHeads, lanes, 1});
 }
 
@@ -307,7 +310,7 @@ PreparedInput GDN::addDecodeTree(metal::CommandGraph &graph,
       !treeNodes || !treeCounts)
     throw std::invalid_argument("invalid GDN tree decode geometry");
   const KernelLayout kernel = kernelShape(shape);
-  std::vector<metal::MetalBuffer> bindings{buffers.packed,
+  metal::BufferList bindings{buffers.packed,
                                            buffers.convolutionWeights};
   const bool prepare = input != LinearInput::Plain;
   if (prepare)
@@ -350,7 +353,7 @@ void GDN::addCommit(metal::CommandGraph &graph, GdnCommitBuffers buffers,
       !state.valid() || !verifyStride)
     throw std::invalid_argument("invalid GDN commit geometry");
   const KernelLayout kernel = kernelShape(shape);
-  std::vector<metal::MetalBuffer> bindings{
+  metal::BufferList bindings{
       buffers.packed, buffers.mixed, buffers.decay, buffers.beta};
   bindings.reserve(13);
   appendLaneBindings(bindings, buffers.currentStates, buffers.nextStates);
@@ -380,7 +383,7 @@ void GDN::addCommitTree(metal::CommandGraph &graph, GdnCommitBuffers buffers,
       !state.valid() || !retainedPath)
     throw std::invalid_argument("invalid GDN tree commit geometry");
   const KernelLayout kernel = kernelShape(shape);
-  std::vector<metal::MetalBuffer> bindings{
+  metal::BufferList bindings{
       buffers.packed, buffers.mixed, buffers.decay, buffers.beta};
   bindings.reserve(14);
   appendLaneBindings(bindings, buffers.currentStates, buffers.nextStates);

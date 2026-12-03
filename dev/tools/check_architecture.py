@@ -67,6 +67,8 @@ HUGGING_FACE_TOKEN = re.compile(
 # (ENGINE_REPORTING, ruled in check()) is policy.
 ENGINE_ASSEMBLY = frozenset(
     {
+        "runtime/assembly/AneFfnStartup.cpp",
+        "runtime/assembly/AneFfnStartup.hpp",
         "runtime/engine/Bootstrap.hpp",
         "runtime/engine/Bootstrap.mm",
         "runtime/engine/RuntimeResources.hpp",
@@ -74,7 +76,7 @@ ENGINE_ASSEMBLY = frozenset(
     }
 )
 ENGINE_REPORTING = frozenset(
-    {"runtime/engine/wire/Status.hpp", "runtime/engine/wire/Status.cpp"}
+    {"runtime/wire/Status.hpp", "runtime/wire/Status.cpp"}
 )
 # Identifier word parts (identifier_parts): engine policy decides from what
 # the model reports (costs, pools, shape), never from which model
@@ -162,13 +164,25 @@ LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
         ("server/", "richengine", "install/", "runtime/qwen4/install/"),
         (),
     ),
-    ("startup", ("runtime/main.mm",), ("engine assembly", "engine", "shared")),
+    ("startup", ("runtime/main.mm",), ("engine assembly", "engine", "wire", "shared")),
     (
         "engine assembly",
         tuple(sorted(ENGINE_ASSEMBLY)),
-        ("engine", "model interface", "model", "ops", "metal", "kernels", "shared"),
+        ("engine", "model interface", "model", "ops", "ane", "metal", "kernels", "wire", "shared"),
     ),
-    ("engine", ("runtime/engine/",), ("model interface", "shared")),
+    ("engine", ("runtime/engine/",), ("model interface", "wire", "shared")),
+    (
+        "wire",
+        ("runtime/wire/",),
+        (
+            "engine assembly",
+            "engine",
+            "model interface",
+            "metal",
+            "kernels",
+            "shared",
+        ),
+    ),
     (
         "model interface",
         tuple(sorted(f"runtime/{header}" for header in ENGINE_MODEL_BOUNDARY)),
@@ -208,24 +222,18 @@ LAYERS: tuple[tuple[str, tuple[str, ...], tuple[str, ...]], ...] = (
 # include is gone or no longer crosses a layer is an error.
 LAYER_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
     {
-        # ModelPolicy.hpp: the model's static policy the operators and the
-        # Metal encoder read, until it moves to a layer they may reach.
-        ("runtime/metal/MetalEncode.mm", "model/ModelPolicy.hpp"),
         # Tuning.hpp names the tile table every layer reads; its geometry
-        # constants live with the kernels that consume them.
+        # constants live with the kernels that consume them. ModelTuning and
+        # ModelPolicy are the same shape: shared policy snapshots whose
+        # geometry constants live with the kernels.
         ("runtime/Tuning.hpp", "metal/abi/ExecutionGeometry.h"),
-        ("runtime/ops/DraftAttention.cpp", "model/ModelPolicy.hpp"),
-        ("runtime/ops/ExecutionPlans.cpp", "model/ModelPolicy.hpp"),
-        ("runtime/ops/GDN.cpp", "model/ModelPolicy.hpp"),
-        ("runtime/ops/Linear.cpp", "model/ModelPolicy.hpp"),
+        ("runtime/ModelTuning.hpp", "metal/abi/ExecutionGeometry.h"),
+        ("runtime/ModelPolicy.hpp", "metal/abi/ExecutionGeometry.h"),
         # Types the model interface exposes from below it: model/Model.hpp
         # includes ops/PagedKv.hpp and ops/Vision.hpp.
         ("runtime/engine/Engine.hpp", "ops/PagedKv.hpp"),
         ("runtime/engine/Engine.hpp", "ops/Vision.hpp"),
         # Operator and device facts the engine reads past the interface.
-        ("runtime/engine/AneFfnStartup.cpp", "ane/Program.hpp"),
-        ("runtime/engine/AneFfnStartup.hpp", "ops/AneFfnCalibration.hpp"),
-        ("runtime/engine/AneFfnStartup.hpp", "ops/FfnSplit.hpp"),
         ("runtime/engine/cache/KvCache.hpp", "ops/PagedKv.hpp"),
         ("runtime/engine/cache/KvPageTier.hpp", "ops/PageStorage.hpp"),
         ("runtime/engine/cache/KvPool.hpp", "ops/PagedKv.hpp"),
@@ -234,10 +242,6 @@ LAYER_EXCEPTIONS: frozenset[tuple[str, str]] = frozenset(
         ("runtime/engine/memory/MemoryGovernor.hpp", "metal/MetalBackend.hpp"),
         ("runtime/engine/memory/MemoryPlan.hpp", "metal/DeviceCapabilities.hpp"),
         ("runtime/engine/memory/MemoryPlan.hpp", "ops/PagedKv.hpp"),
-        ("runtime/engine/wire/NativeRuntime.cpp", "metal/MetalBackend.hpp"),
-        ("runtime/engine/wire/Status.cpp", "engine/RuntimeResources.hpp"),
-        ("runtime/engine/wire/Status.cpp", "metal/abi/ExecutionGeometry.h"),
-        ("runtime/engine/wire/Status.hpp", "metal/MetalBackend.hpp"),
         # Startup reads the model's descriptor and interface past engine
         # assembly.
         ("runtime/main.mm", "model/Model.hpp"),

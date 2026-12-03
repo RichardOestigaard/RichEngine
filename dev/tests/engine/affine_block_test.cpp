@@ -6,10 +6,16 @@
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "model/AffinePlan.hpp"
+#include "model/AffineTarget.hpp"
 #include "model/AffineToBlock.hpp"
 #include "model/DFlashDraft.hpp"
 #include "model/DraftCheckpoint.hpp"
+#include "model/Dense.hpp"
 #include "model/GgufImageLayout.hpp"
+#include "model/Lfm2.hpp"
+#include "model/Lfm3.hpp"
+#include "model/Ornith9B.hpp"
+#include "model/Qwen3_8.hpp"
 #include "model/SafetensorsCheckpoint.hpp"
 #include "model/WeightLayout.hpp"
 
@@ -223,7 +229,7 @@ int main() {
     writeFixture(root);
     auto planned = std::make_shared<affine::PlannedCheckpoint>(root);
     planned->images = {fixture()};
-    for (auto &image : planned->images) affine::bind(image, planned->source);
+    for (auto &image : planned->images) affine::bind(image, *planned->source);
 
     const affine::Image &affineImage = planned->images.front();
     const affine::Image blockImage = affine::blockImages(affineImage);
@@ -269,7 +275,7 @@ int main() {
     // row e*256+r must decode the source block's row e*512 + 256 + r — the
     // values are the fixture's generators evaluated at that source row.
     auto windowImage = windowFixture();
-    affine::bind(windowImage, planned->source);
+    affine::bind(windowImage, *planned->source);
     std::vector<uint8_t> windowBytes(windowImage.bytes);
     affine::writeAffineImage(windowBytes, windowImage);
     const affine::Section &window = windowImage.sections.back();
@@ -354,8 +360,33 @@ int main() {
     // Five projections per layer (qkv, o, gate, up, down) plus the fc.
     require(oqSections == 5 * offTile.layers + 1,
             "the off-tile draft did not plan float projections");
+
+    // Every dense MLX target opted into the block preference must have a
+    // uniform non-expert projection geometry the conversion accepts. This is
+    // the plan-only contract behind ModelFactory.cpp's block fallback.
+    for (const TargetLayout &layout : {denseTargetLayout(), lfm2TargetLayout(), lfm3TargetLayout(),
+                                       ornith9TargetLayout(), qwen38TargetLayout()}) {
+      const std::vector<affine::Image> affineImages = affineTargetImages(layout);
+      const std::vector<affine::Image> blockPlans = affine::blockImages(affineImages);
+      require(blockPlans.size() == affineImages.size(), "a target block plan changed shape");
+      uint32_t blocks = 0;
+      for (size_t image = 0; image < blockPlans.size(); ++image) {
+        require((blockPlans[image].type & kBlockWeightsImageType) != 0,
+                "a target image missed the block type flag");
+        require(blockPlans[image].sections.size() == affineImages[image].sections.size(),
+                "a target image's sections changed shape");
+        for (size_t section = 0; section < blockPlans[image].sections.size(); ++section) {
+          if (affineImages[image].sections[section].kind == affine::SectionKind::Projection) {
+            require(blockPlans[image].sections[section].kind == affine::SectionKind::Block,
+                    "a target projection did not take the block layout");
+            ++blocks;
+          }
+        }
+      }
+      require(blocks >= layout.layers, "a target block plan has too few projections");
+    }
     std::cout << "affine block: descriptor, repacked planes equal to the affine tiles, fused parts, "
-                 "section rejection, draft checkpoints, off-tile float draft PASS\n";
+                 "section rejection, draft checkpoints, off-tile float draft, target plans PASS\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';
     return 1;

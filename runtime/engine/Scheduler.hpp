@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/wire/Types.hpp"
+#include "engine/Types.hpp"
 #include "model/Model.hpp"
 
 #include <array>
@@ -61,16 +61,25 @@ struct SchedulerSnapshot final {
       decodeBatchesByWidth{};
 };
 
+[[nodiscard]] constexpr uint32_t
+normalizedSchedulerWidth(uint32_t width) noexcept {
+  constexpr uint32_t physical = model::ExecutionLimits::maximumBatchWidth;
+  return width && width < physical ? width : physical;
+}
+
 // One single-owner policy for the specialized backend. Prefill packs the
 // shortest remaining sequences first into an actual-row budget, with a bound
 // on how often later arrivals may overtake a lane; decode dispatches every
-// ready lane immediately and therefore has only the four real
-// M8/M16/M24/M32 shapes.
+// ready lane immediately up to the compiled physical width.
 class Scheduler final {
 public:
   // Decode time owed for each unit of time a prefill runs while requests of
   // equal or higher priority decode; zero alternates one command of each kind.
-  explicit Scheduler(double decodeShare) noexcept : decodeShare_(decodeShare) {}
+  explicit Scheduler(
+      double decodeShare,
+      uint32_t widthLimit = model::ExecutionLimits::maximumBatchWidth) noexcept
+      : decodeShare_(decodeShare),
+        maximumOvertakes_(normalizedSchedulerWidth(widthLimit) - 1) {}
 
   // Whether a TokenMask request's decode masks come from the host
   // (model::Model::decodeUsesHostMask). Unset, every TokenMask lane counts
@@ -103,7 +112,9 @@ public:
   [[nodiscard]] std::vector<uint64_t> admissionOrder() const;
   // Preview the dispatch row budget before allocating new lanes.
   [[nodiscard]] std::vector<uint64_t>
-  prefillAdmissionOrder(std::span<const PrefillAdmission> candidates) const;
+  prefillAdmissionOrder(std::span<const PrefillAdmission> candidates,
+                        uint32_t widthLimit =
+                            model::ExecutionLimits::maximumBatchWidth) const;
   // The highest priority among requests that prefill or decode. A waiting
   // request of a lower priority cannot be in prefillAdmissionOrder's result
   // while it lasts: the plan takes one tier, the highest among resident
@@ -186,7 +197,9 @@ private:
   [[nodiscard]] std::optional<BatchPlan>
   nextDecode(std::span<const uint64_t> excluded) const;
   [[nodiscard]] std::optional<BatchPlan>
-  planPrefill(std::vector<PrefillRequestView> ready) const;
+  planPrefill(std::vector<PrefillRequestView> ready,
+              uint32_t widthLimit =
+                  model::ExecutionLimits::maximumBatchWidth) const;
   // Whether `prefill`, which runs as no decode can, holds for a decoder
   // among the excluded whose memory lands: one of its priority or a higher
   // that has not decoded since the last prefill unit began, owed decode
@@ -210,6 +223,7 @@ private:
   uint64_t decodeDispatchOrder_ = 0;
   double prefillMillisecondsPerToken_ = 0.0;
   double decodeShare_;
+  uint32_t maximumOvertakes_ = 0;
   // Decode time that prefill still owes the lanes that decoded beside it
   // (not those waiting for a mask): equal-priority decode runs until its
   // commands' wall time, and the time a prefill unit waited for decoders

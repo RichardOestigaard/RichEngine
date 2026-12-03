@@ -42,9 +42,10 @@ struct MoeShape final {
   bool ungatedExperts = false;
   // A shared expert whose route weight is a constant 1 — no scalar gate
   // (sharedScalarGate stays empty; the block still carries expertBias for
-  // the routed select) — run on the dense shared passes
-  // (moe_shared_gguf_*, grouping shared == 2), so its intermediate width
-  // does not have to match the routed experts'.
+  // the routed select). On Nemotron's ungated blocks it runs on the dense
+  // shared passes (moe_shared_gguf_*, grouping shared == 2); a gated block
+  // whose shared width matches the routed experts' instead joins the
+  // grouped expert tiles as expert id `experts`.
   bool sharedExpertUnitWeight = false;
   // The shared expert's intermediate width when it differs from the routed
   // experts' (Nemotron's is twice). Zero reads expertIntermediateSize.
@@ -72,6 +73,14 @@ struct MoeShape final {
                                         : expertIntermediateSize;
   }
 
+  // Whether the unit-weight shared expert runs the separate dense GGUF
+  // passes. Nemotron's ungated form requires them: its width may differ
+  // from the routed experts'. A gated unit-weight shared expert instead
+  // runs through the ordinary grouped tiles.
+  [[nodiscard]] constexpr bool usesDenseSharedExpert() const noexcept {
+    return sharedExpert && sharedExpertUnitWeight && ungatedExperts;
+  }
+
   [[nodiscard]] constexpr bool valid() const noexcept {
     if ((weightLayout != WeightLayout::Affine64 &&
          weightLayout != WeightLayout::Block32) ||
@@ -81,14 +90,19 @@ struct MoeShape final {
     // Ungated experts are a GGUF-block-only feature (the affine slabs'
     // fused gate/up tiles have no relu^2 form), and an ungated block's
     // shared expert is either absent or unit-weight: the scalar-gated
-    // shared route needs the gated select and passes. The unit-weight
-    // route and the separate shared intermediate only exist on the
-    // ungated dense passes.
+    // shared route needs the gated select and passes. Unit-weight routing
+    // itself is independent of gating, but only the GGUF block path
+    // implements its sigmoid+bias select. A divergent shared width still
+    // requires the ungated dense passes; a grouped shared expert must use
+    // the routed experts' width.
     if ((ungatedExperts && weightLayout != WeightLayout::Block32) ||
         (ungatedExperts && sharedExpert && !sharedExpertUnitWeight) ||
-        (sharedExpertUnitWeight && (!ungatedExperts || !sharedExpert)) ||
+        (sharedExpertUnitWeight &&
+         (!sharedExpert || weightLayout != WeightLayout::Block32)) ||
         (sharedExpertIntermediateSize &&
-         (!sharedExpertUnitWeight || sharedExpertIntermediateSize % 64 != 0)))
+         (!sharedExpertUnitWeight || sharedExpertIntermediateSize % 64 != 0 ||
+          (!usesDenseSharedExpert() &&
+           sharedExpertIntermediateSize != expertIntermediateSize))))
       return false;
     // Latent experts are Bolt's ungated GGUF form: the encoder runs the
     // hidden<->latent projections and any shared expert outside the op, so
@@ -236,6 +250,10 @@ struct MoeWorkspace final {
   uint64_t groupedRoutesBytes = 0;
   uint64_t routeRowsBytes = 0;
   uint64_t groupedInputBytes = 0;
+  // Split GGUF repetitions need a gate plane distinct from expertOutput:
+  // gate and down have different grouped-row strides, so a later repetition's
+  // gate writes would otherwise overwrite an earlier repetition's final rows.
+  uint64_t expertGateBytes = 0;
   uint64_t expertIntermediateBytes = 0;
   uint64_t expertOutputBytes = 0;
   // The row sums of the Table16 tiles the GGUF register expert tile reads.
@@ -278,6 +296,7 @@ struct MoeScratch final {
   metal::MetalBuffer groupedRoutes;
   metal::MetalBuffer routeRows;
   metal::MetalBuffer groupedInput;
+  metal::MetalBuffer expertGate;
   metal::MetalBuffer expertIntermediate;
   metal::MetalBuffer expertOutput;
   // GGUF register plans: the row sums of the Table16 tiles in groupedInput.
@@ -308,7 +327,7 @@ struct MoeScratchField final {
   metal::MetalBuffer MoeScratch::*buffer;
   uint64_t MoeWorkspace::*bytes;
 };
-inline constexpr std::array<MoeScratchField, 18> kMoeScratchFields{{
+inline constexpr std::array<MoeScratchField, 19> kMoeScratchFields{{
     {&MoeScratch::selectedExperts, &MoeWorkspace::selectedExpertsBytes},
     {&MoeScratch::routingWeights, &MoeWorkspace::routingWeightsBytes},
     {&MoeScratch::tileDescriptors, &MoeWorkspace::tileDescriptorsBytes},
@@ -316,6 +335,7 @@ inline constexpr std::array<MoeScratchField, 18> kMoeScratchFields{{
     {&MoeScratch::groupedRoutes, &MoeWorkspace::groupedRoutesBytes},
     {&MoeScratch::routeRows, &MoeWorkspace::routeRowsBytes},
     {&MoeScratch::groupedInput, &MoeWorkspace::groupedInputBytes},
+    {&MoeScratch::expertGate, &MoeWorkspace::expertGateBytes},
     {&MoeScratch::expertIntermediate, &MoeWorkspace::expertIntermediateBytes},
     {&MoeScratch::expertOutput, &MoeWorkspace::expertOutputBytes},
     {&MoeScratch::groupedSums, &MoeWorkspace::groupedSumsBytes},
@@ -540,6 +560,39 @@ struct MoeStreamBinding final {
   metal::MetalBuffer chunkAddresses;
   uint32_t floorSlots = 0;
   uint32_t chunkSlots = 0;
+  // Compact-native per-slot region strides, indexed [projection][plane]
+  // where plane is 0 plane0, 1 plane1 and 2 meta. Zero in the first entry
+  // of a projection keeps the legacy padded slot addressing. Formats
+  // without plane1 repeat their meta stride in plane 1.
+  std::array<std::array<uint32_t, 3>, 3> planeStrides{};
+  // Valid gate/up rows per compact expert, zero in the padded layout.
+  uint32_t validRows = 0;
+  // Split hit/miss repetitions compute the resident shared expert in the
+  // hit repetition only. Its output does not depend on streamed bytes, and
+  // repeating it would race/reuse the expertOutput gate scratch.
+  bool skipShared = false;
+  // Optional compact launch form of one hit/miss repetition: original
+  // grouping-tile indices, that list's count, and the indirect grids for the
+  // intermediate-width (gate/up) and output-width (down) passes. When all
+  // four are present the pass launches exactly its live tiles instead of
+  // scanning the grouping's maximum tile grid and discarding most rows.
+  metal::MetalBuffer compactTileIndices{};
+  metal::MetalBuffer compactTileCount{};
+  metal::MetalBuffer compactGateUpGrid{};
+  metal::MetalBuffer compactDownGrid{};
+  // Encoded immediately before the down-projection pass, after every
+  // gate/up dispatch. Region-progressive staging uses it to insert the
+  // full-stage event wait exactly where the down bytes are first consumed.
+  std::function<void()> encodeBeforeDown{};
+};
+
+// Cache-conditional expert skipping for the streamed decode path. slotTable
+// is the arena's pre-stage residency table; threshold is the normalized
+// routed-share cutoff (for example 0.8 / top_k). This is a lossy performance
+// experiment and is never enabled implicitly.
+struct MoeCacheSkipBinding final {
+  metal::MetalBuffer slotTable;
+  float threshold = 0.0f;
 };
 
 // Routes and executes grouped experts from immutable weight views.
@@ -566,7 +619,13 @@ struct MoE final {
   // streamed binding on a plan that is not the staged GGUF tile. add()
   // itself is unchanged and remains the path of every other caller.
   static void addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
-                         const MoeWeights &weights, const MoePlan &plan);
+                         const MoeWeights &weights, const MoePlan &plan,
+                         const MoeCacheSkipBinding *cacheSkip = nullptr);
+  // The router-score and top-k select dispatches of addRouting, without the
+  // tile grouping. Predictive prefetch uses these routes only as a host-side
+  // hint; execution still routes and groups exactly through addRouting.
+  static void addRouteSelection(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                                const MoeWeights &weights, const MoePlan &plan);
   static void addGgufGather(metal::CommandGraph &graph, const MoeBuffers &buffers,
                             const MoeWeights &weights, const MoePlan &plan);
   static void addGgufPasses(metal::CommandGraph &graph, const MoeBuffers &buffers,

@@ -39,12 +39,13 @@ struct WeightSource::Impl {
   int file = -1;
   struct stat state{};
   uint64_t dataOffset = 0;
-  explicit Impl(const std::filesystem::path &path) : path(path) {
+  explicit Impl(const std::filesystem::path &path, bool useNoCache) : path(path) {
     file = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (file < 0) fail("unable to open", path);
-    // Loading reads each tensor once into memory: through the page cache it
-    // would leave another copy of the model there.
-    if (fstat(file, &state) || fcntl(file, F_NOCACHE, 1)) {
+    // Loading reads most tensors once into memory: through the page cache
+    // they would leave another copy of the model there. Streamed experts are
+    // the exception and open their sidecars without F_NOCACHE.
+    if (fstat(file, &state) || (useNoCache && fcntl(file, F_NOCACHE, 1))) {
       const int error = errno;
       close(file);
       errno = error;
@@ -58,7 +59,8 @@ struct WeightSource::Impl {
   ~Impl() { close(file); }
 };
 
-WeightSource::WeightSource(const std::filesystem::path &path) : impl_(std::make_unique<Impl>(path)) {}
+WeightSource::WeightSource(const std::filesystem::path &path, bool useNoCache)
+    : impl_(std::make_unique<Impl>(path, useNoCache)) {}
 WeightSource::~WeightSource() = default;
 const std::filesystem::path &WeightSource::path() const noexcept { return impl_->path; }
 int WeightSource::descriptor() const noexcept { return impl_->file; }

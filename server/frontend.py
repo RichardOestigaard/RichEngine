@@ -7,6 +7,7 @@ import queue
 import re
 import secrets
 import threading
+import time
 from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -20,6 +21,7 @@ from . import dfa as dfa_compiler
 from . import images as image_input
 from . import protocol as wire
 from . import serving as serving_mod
+from . import specprefill
 from . import video as video_input
 from .api_shapes import (
     IMAGE_PAD_TOKEN,
@@ -39,6 +41,7 @@ from .diagnostics import print_status
 from .errors import APIError, ContextLengthError
 from .latency import LatencyMetrics
 from .metrics import is_finite_number
+from .output import RejectedCalls
 from .serve_options import REASONING_EFFORTS, parse_served_model_name
 from .tokenization import PromptTokenizer, unquoted
 from .tool_schema import (
@@ -56,6 +59,21 @@ from .tool_schema import (
 )
 
 PREPARATION_WAIT_SECONDS = 30.0
+# Shutdown must wake preparation waiters promptly; normal capacity waits still
+# run to PREPARATION_WAIT_SECONDS.
+PREPARATION_SHUTDOWN_POLL_SECONDS = 0.05
+# Small media still travels as one bytes object; large media stays chunked so
+# submission does not copy every pixel and mel payload through a join first.
+MEDIA_SEGMENT_BYTES = 256 * 1024
+
+
+def _wire_media_payload(chunks):
+    chunks = tuple(chunk for chunk in chunks if chunk)
+    if not chunks:
+        return b""
+    if sum(len(chunk) for chunk in chunks) < MEDIA_SEGMENT_BYTES:
+        return b"".join(chunks)
+    return wire.ByteSegments(chunks)
 
 # The priority a request names, by its lowercase wire name.
 _PRIORITIES = {priority.name.lower(): priority for priority in wire.RequestPriority}
@@ -557,6 +575,9 @@ class Frontend:
         serving=None,
         shared_prefix_states=False,
         branch_checkpoint_states=False,
+        specprefill_scorer=None,
+        specprefill_threshold=8192,
+        specprefill_keep_pct=0.2,
     ):
         if not isinstance(preparation_capacity, int) or preparation_capacity <= 0:
             raise ValueError("frontend preparation capacity must be positive")
@@ -573,6 +594,7 @@ class Frontend:
             vision and serving is not None and serving.video is not None
         )
         self.latencies = LatencyMetrics()
+        self.rejected_calls = RejectedCalls()
         self.tokenizer = tokenizer
         # Probed at startup; requests choose among these, never the
         # tokenizer's own.
@@ -637,6 +659,7 @@ class Frontend:
                 patch=serving.vision.patch_size,
                 merge=serving.vision.merge_size,
                 min_pixels=serving.vision.min_pixels,
+                resize_algorithm=serving.vision.resolved_resize_algorithm(),
             )
             if serving is not None and serving.vision is not None
             else image_input.DEFAULT_GEOMETRY
@@ -718,6 +741,10 @@ class Frontend:
         self.thinking_codec = thinking_codec
         self.shared_prefix_states = shared_prefix_states
         self.branch_checkpoint_states = branch_checkpoint_states
+        self.specprefill_scorer = specprefill_scorer
+        self.specprefill_threshold = specprefill_threshold
+        self.specprefill_keep_pct = specprefill_keep_pct
+        self.specprefill_lock = threading.Lock()
         # A d1-family checkpoint answers /v1/systemone through its own
         # prompt and grouped readout; every other model keeps the SemIf
         # letter-slot pathway. Nothing else changes: same score-only jobs.
@@ -792,6 +819,7 @@ class Frontend:
         status["audio_cache"] = self.audios.stats()
         status["tokenizer_cache"] = self.prompt_tokenizer.stats()
         status["latency"] = self.latencies.snapshot()
+        status["rejected_calls"] = self.rejected_calls.stats()
         return status
 
     def _prepare_images(self, messages, deadline, *, check_context=True):
@@ -872,8 +900,13 @@ class Frontend:
             for part in message["content"]
             if part.get("type") == "video"
         ]
-        if len(parts) > 8:
-            raise APIError(400, "requests support at most 8 videos")
+        max_videos = self.video_spec.max_videos
+        if len(parts) > max_videos:
+            raise APIError(
+                400,
+                f"requests support at most {max_videos} video"
+                + ("s" if max_videos != 1 else ""),
+            )
         prepared = self.videos.request_batch()
         for part in parts:
             remaining_request_time(deadline)
@@ -985,7 +1018,14 @@ class Frontend:
         if audios:
             marked = marked.replace(self.audio_pad_token, AUDIO_RENDER_MARKER)
         if videos:
-            marked = marked.replace(self.video_pad_token, VIDEO_RENDER_MARKER)
+            # The spelling the template emits per clip is the contract's
+            # template_marker where one is declared (Nemotron's "<video>",
+            # absent from the vocabulary); the embedding placeholder the
+            # marker becomes is the pad token ("<image>" there).
+            marked = marked.replace(
+                self.video_spec.template_marker or self.video_pad_token,
+                VIDEO_RENDER_MARKER,
+            )
         rendered = self._apply_chat_template(
             self._template_messages(messages, marked),
             {**template, "tokenize": False, "chat_template": marked},
@@ -993,6 +1033,7 @@ class Frontend:
         # Marker positions in the final string, pad tokens spliced in: each
         # recorded kind is where its pad token lands once markers leave.
         seen = set()
+        splice_order = []
         offsets = (set(), set(), set())
         parts, clean_len, cursor = [], 0, 0
         while True:
@@ -1019,6 +1060,7 @@ class Frontend:
             else:
                 pad, kind = self.video_pad_token, 2
             seen.add(kind)
+            splice_order.append(kind)
             parts.append(rendered[cursor:at_])
             clean_len += at_ - cursor
             offsets[kind].add((clean_len, clean_len + len(pad)))
@@ -1033,19 +1075,35 @@ class Frontend:
             # encodes as its token; text a client sent encodes as no added
             # token, so every pad token in the encoding is a splice's.
             tokens = prompt_tokenizer.tokens(clean)
-            positions = []
+            pad_ids = []
             for kind, attribute in enumerate(
                 ("image_pad_token", "audio_pad_token", "video_pad_token")
             ):
                 pad = getattr(self, attribute, None) if kind in seen else None
-                pad_id = (
+                pad_ids.append(
                     self.tokenizer.convert_tokens_to_ids(pad)
                     if pad is not None
                     else None
                 )
+            positions = []
+            for kind in range(3):
+                pad_id = pad_ids[kind]
+                if pad_id is None:
+                    positions.append([])
+                    continue
+                found = [i for i, token in enumerate(tokens) if token == pad_id]
+                shared = [k for k in range(3) if pad_ids[k] == pad_id]
+                if len(shared) == 1:
+                    positions.append(found)
+                    continue
+                # Nemotron reuses "<image>" as the video placeholder: several
+                # kinds share one pad id, so the scan alone cannot attribute
+                # positions. Every occurrence is a splice, and the splice
+                # loop recorded the kinds in order — distribute by order.
+                order = [k for k in splice_order if k in shared]
                 positions.append(
-                    [i for i, token in enumerate(tokens) if token == pad_id]
-                    if pad_id is not None
+                    [found[i] for i, k in enumerate(order) if k == kind]
+                    if len(order) == len(found)
                     else []
                 )
         else:
@@ -1116,7 +1174,14 @@ class Frontend:
                 for image in prepared
             )
             + sum(clip.tokens - 1 for clip in audios)
-            + sum(len(expansion) - 1 for expansion in video_expansions)
+            + sum(
+                sum(
+                    len(step[1]) if step[0] == "tokens" else step[2]
+                    for step in expansion
+                )
+                - 1
+                for expansion in video_expansions
+            )
         )
 
     def _video_expansions(self, videos):
@@ -1124,10 +1189,15 @@ class Frontend:
         frame pair a timestamp text, an inner media span of pad tokens and,
         when a soundtrack rides along, its interleaved audio pad run
         (processing_lfm3_omni.py's _video_expansion; the pair consumes the
-        two temporal conv slices' frames)."""
+        two temporal conv slices' frames). Nemotron's expansion labels each
+        pair with its frames' sampled times instead
+        (processing_nemotron_h_omni.py)."""
         expansions = []
         for video in videos:
             spec = video.geometry
+            if spec.expansion == "nemotron":
+                expansions.append(self._nemotron_video_expansion(video))
+                continue
             start_id = self.tokenizer.convert_tokens_to_ids(
                 spec.vision_start_token
             )
@@ -1152,6 +1222,44 @@ class Frontend:
                         plan.append(("sound", index, piece))
             expansions.append(plan)
         return expansions
+
+    def _nemotron_video_expansion(self, video):
+        """One Nemotron video's placeholder expansion: per temporal pair the
+        HF processor's timestamped label, then <img>, the merged-token pad
+        run and </img>, pairs joined by a newline inside the next label's
+        text (processing_nemotron_h_omni.py's video_prompt). The sampled
+        sequence ordinals name the frames; source indices and fps spell the
+        times, and an odd final pair labels only its real frame."""
+        spec = video.geometry
+        start_id = self.tokenizer.convert_tokens_to_ids(spec.vision_start_token)
+        end_id = self.tokenizer.convert_tokens_to_ids(spec.vision_end_token)
+        if start_id is None or end_id is None:
+            raise APIError(
+                400, "the tokenizer does not define the media span tokens"
+            )
+        temporal = spec.temporal_patch_size
+        plan = []
+        for group in range(video.pairs):
+            labels = []
+            for j in range(temporal):
+                fi = group * temporal + j
+                if fi >= video.sampled:
+                    break
+                prefix = "Frame" if j == 0 else "frame"
+                if video.indices and video.fps:
+                    ts = int(video.indices[fi]) / video.fps
+                    labels.append(f"{prefix} {fi + 1} sampled at {ts:.2f} seconds")
+                else:
+                    labels.append(f"{prefix} {fi + 1}")
+            text = " and ".join(labels) + ": "
+            if group:
+                text = "\n" + text
+            stamp = self._tokenize(text, add_special_tokens=False)["input_ids"]
+            plan.append(("tokens", list(stamp)))
+            plan.append(("tokens", [start_id]))
+            plan.append(("pair", group, video.tokens))
+            plan.append(("tokens", [end_id]))
+        return plan
 
     def _expand_media_pads(
         self,
@@ -1302,11 +1410,13 @@ class Frontend:
                         expanded.extend([pad_id("audio_pad_token")] * step[2])
             cursor = position + 1
         expanded.extend(prompt_tokens[cursor:])
-        pixels = b"".join(image.pixels for image in prepared) + b"".join(
-            pair for video in videos for pair in video.pair_pixels
+        pixels = _wire_media_payload(
+            tuple(image.pixels for image in prepared)
+            + tuple(pair for video in videos for pair in video.pair_pixels)
         )
-        mel = b"".join(clip.mel for clip in audios) + b"".join(
-            video.soundtrack[0] for video in videos if video.soundtrack
+        mel = _wire_media_payload(
+            tuple(clip.mel for clip in audios)
+            + tuple(video.soundtrack[0] for video in videos if video.soundtrack)
         )
         return expanded, tuple(image_spans), pixels, tuple(audio_spans), mel
 
@@ -1569,16 +1679,37 @@ class Frontend:
     @contextmanager
     def _preparation(self, deadline):
         remaining = remaining_request_time(deadline)
+        backend_closing = getattr(self.backend, "is_closing", None)
+
+        def shutting_down():
+            return backend_closing is not None and backend_closing()
+
         with self.preparation_lock:
             self.preparation_waiting += 1
+        wait_deadline = time.monotonic() + min(
+            remaining, PREPARATION_WAIT_SECONDS
+        )
+        acquired = False
+        shutdown = False
         with self.latencies.measure("preparation_queue"):
-            acquired = self.preparation_slots.acquire(
-                timeout=min(remaining, PREPARATION_WAIT_SECONDS)
-            )
+            while True:
+                shutdown = shutting_down()
+                if shutdown:
+                    break
+                wait_left = wait_deadline - time.monotonic()
+                if wait_left <= 0:
+                    break
+                acquired = self.preparation_slots.acquire(
+                    timeout=min(wait_left, PREPARATION_SHUTDOWN_POLL_SECONDS)
+                )
+                if acquired:
+                    break
         with self.preparation_lock:
             self.preparation_waiting -= 1
             if acquired:
                 self.preparation_active += 1
+        if shutdown or (not acquired and shutting_down()):
+            raise APIError(503, "server is shutting down", "server_shutdown")
         if not acquired:
             remaining_request_time(deadline)
             raise APIError(
@@ -1588,6 +1719,8 @@ class Frontend:
             )
         try:
             remaining_request_time(deadline)
+            if shutting_down():
+                raise APIError(503, "server is shutting down", "server_shutdown")
             with self.latencies.measure("preparation"):
                 yield
         finally:
@@ -1949,6 +2082,49 @@ class Frontend:
             video_positions=video_positions,
         )
 
+
+    def _apply_specprefill(self, prompt_tokens, shared_prefix_tokens, has_media):
+        """Reduce a long text prompt to SpecPrefill's selected tokens.
+
+        Returns (positions, tokens). Positions are original prompt indexes;
+        empty positions mean ordinary exact prefill. The system prefix stays
+        dense, and the scorer ranks only tokens after it.
+        """
+        if self.specprefill_scorer is None or has_media:
+            return (), prompt_tokens
+        plan = specprefill.plan_scoring(
+            remaining_tokens=prompt_tokens,
+            threshold=self.specprefill_threshold,
+            keep_pct=self.specprefill_keep_pct,
+            system_prompt_end=shared_prefix_tokens,
+        )
+        if plan is None or plan.n_to_score > 65536:
+            return (), prompt_tokens
+        try:
+            with self.specprefill_lock:
+                importance = self.specprefill_scorer.score(plan.tokens_to_score)
+            if len(importance) != plan.n_to_score:
+                raise specprefill.SpecPrefillUnsupported(
+                    "scorer returned invalid scores"
+                )
+        except Exception as error:
+            print_status(
+                f"SpecPrefill scoring failed · {type(error).__name__} · dense prefill",
+                error=True,
+            )
+            return (), prompt_tokens
+        selected = specprefill.select_chunks(
+            importance,
+            keep_pct=self.specprefill_keep_pct,
+        )
+        positions = list(range(plan.effective_system)) + [
+            plan.effective_system + index for index in selected
+        ]
+        if not positions or len(positions) == len(prompt_tokens):
+            return (), prompt_tokens
+        assert positions[-1] == len(prompt_tokens) - 1
+        return tuple(positions), [prompt_tokens[index] for index in positions]
+
     def _request_generation_prompt(self, messages, template, rendered, tokens):
         """This request's generation prompt as a (text, tokens) pair, when
         no probe conversation's prompt could stand for it: the suffix the
@@ -2051,7 +2227,9 @@ class Frontend:
         rendered = self._render_prompt(
             prompt,
             deadline,
-            shared_prefix=self.shared_prefix_states,
+            shared_prefix=(
+                self.shared_prefix_states or self.specprefill_scorer is not None
+            ),
             branch_checkpoint=self.branch_checkpoint_states,
         )
         prompt_tokens, prepared_images = rendered.tokens, rendered.images
@@ -2097,6 +2275,20 @@ class Frontend:
                     rendered.video_positions,
                 )
             )
+        original_prompt_tokens = len(prompt_tokens)
+        sparse_positions, prompt_tokens = self._apply_specprefill(
+            prompt_tokens,
+            rendered.shared_prefix_tokens,
+            bool(image_spans or audio_spans),
+        )
+        if sparse_positions:
+            # Positions in the reduced sequence no longer describe the chat
+            # template's original boundaries; state reuse is disabled native-side.
+            rendered = replace(
+                rendered,
+                generation_prompt_tokens=0,
+                branch_boundary_tokens=0,
+            )
         remaining_request_time(deadline)
         requested = body.get("max_completion_tokens", body.get("max_tokens"))
         if output_field is None:
@@ -2107,7 +2299,13 @@ class Frontend:
                 else "max_tokens"
             )
         max_new = self._output_budget(
-            requested, prompt_tokens, output_field, clamp_output_budget
+            requested,
+            prompt_tokens,
+            output_field,
+            clamp_output_budget,
+            context_tokens=(
+                sparse_positions[-1] + 1 if sparse_positions else len(prompt_tokens)
+            ),
         )
         job = self._generation_job(
             options,
@@ -2130,8 +2328,16 @@ class Frontend:
             tools_signature=tools_signature,
             reply_memory=self.prompt_tokenizer,
             generation_prompt_tokens=rendered.generation_prompt_tokens,
-            shared_prefix_tokens=rendered.shared_prefix_tokens,
+            shared_prefix_tokens=(
+                rendered.shared_prefix_tokens
+                if self.shared_prefix_states and not sparse_positions
+                else 0
+            ),
             branch_boundary_tokens=rendered.branch_boundary_tokens,
+            sparse_positions=sparse_positions,
+            specprefill_original_prompt_tokens=(
+                original_prompt_tokens if sparse_positions else 0
+            ),
             output_clamped_to_context=requested is not None and max_new < requested,
             n_samples=n,
         )
@@ -2175,7 +2381,9 @@ class Frontend:
             # and later same-prefix requests — resume from it instead of
             # recomputing the prefill.
             sibling.shared_prefix_tokens = (
-                len(sibling.prefix_tokens) + len(sibling.prompt_tokens)
+                0
+                if sibling.sparse_positions
+                else len(sibling.prefix_tokens) + len(sibling.prompt_tokens)
             )
         return cohort
 
@@ -2343,13 +2551,16 @@ class Frontend:
             corpus_opt_out,
         )
 
-    def _output_budget(self, requested, prompt_tokens, field, clamp=False):
+    def _output_budget(
+        self, requested, prompt_tokens, field, clamp=False, context_tokens=None
+    ):
         """The output token budget requested under the API's field name,
         within the context window the prompt leaves. A request that names
         none may use all of that window, as in vLLM and SGLang."""
-        if len(prompt_tokens) >= self.max_context:
-            raise ContextLengthError(len(prompt_tokens), self.max_context - 1)
-        remaining = self.max_context - len(prompt_tokens)
+        occupied = len(prompt_tokens) if context_tokens is None else context_tokens
+        if occupied >= self.max_context:
+            raise ContextLengthError(occupied, self.max_context - 1)
+        remaining = self.max_context - occupied
         max_new = remaining if requested is None else requested
         if not isinstance(max_new, int) or isinstance(max_new, bool) or max_new <= 0:
             raise APIError(400, f"{field} must be a positive integer")
@@ -2358,7 +2569,7 @@ class Frontend:
                 raise APIError(
                     400,
                     f"prompt and {field} exceed the context window: "
-                    f"{len(prompt_tokens)} + {max_new} > {self.max_context} tokens",
+                    f"{occupied} + {max_new} > {self.max_context} tokens",
                     "context_length_exceeded",
                 )
             # This API treats the output budget as a ceiling. Generate up to

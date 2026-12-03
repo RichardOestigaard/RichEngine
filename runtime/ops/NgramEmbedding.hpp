@@ -56,15 +56,42 @@ struct NgramEmbedding final {
                          metal::MetalBuffer historyIn,
                          metal::MetalBuffer historyOut, NgramShape shape,
                          uint32_t rows);
+  // One tree lane's rows. `treeNodes` is the selector's descriptor table
+  // and `treeMasks` the input pass's ancestor masks, both viewed at this
+  // lane's RICHENGINE_TREE_VERIFY_NODES rows.
+  static void addConvolutionTree(metal::CommandGraph &graph,
+                                 metal::MetalBuffer convolutionInput,
+                                 metal::MetalBuffer historyIn,
+                                 metal::MetalBuffer taps,
+                                 metal::MetalBuffer gated,
+                                 metal::MetalBuffer streams,
+                                 metal::MetalBuffer treeNodes,
+                                 metal::MetalBuffer treeMasks,
+                                 NgramShape shape, uint32_t rows);
   // The history after a lane's `retained` (a GPU count) rows.
   static void addCommit(metal::CommandGraph &graph,
                         metal::MetalBuffer convolutionInput,
                         metal::MetalBuffer historyIn,
                         metal::MetalBuffer historyOut,
                         metal::MetalBuffer retained, NgramShape shape);
+  // The history after a tree lane's retained path. `retainedPath` is the
+  // lane's depth-ordered row indices.
+  static void addCommitTree(metal::CommandGraph &graph,
+                            metal::MetalBuffer convolutionInput,
+                            metal::MetalBuffer historyIn,
+                            metal::MetalBuffer historyOut,
+                            metal::MetalBuffer retainedPath,
+                            metal::MetalBuffer retained, NgramShape shape);
   static void addHash(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                       metal::MetalBuffer before, metal::MetalBuffer indices,
                       const NgramHashParams &params, uint32_t heads);
+  // Tree-verify hash: each row's token context follows its ancestor path,
+  // with `before` supplying tokens before the lane anchor.
+  static void addHashTree(metal::CommandGraph &graph, metal::MetalBuffer tokens,
+                          metal::MetalBuffer before, metal::MetalBuffer indices,
+                          metal::MetalBuffer treeNodes,
+                          metal::MetalBuffer treeMasks,
+                          const NgramHashParams &params, uint32_t heads);
 };
 
 } // namespace richengine::ops

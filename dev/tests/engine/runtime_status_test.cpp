@@ -2,7 +2,8 @@
 #include "TestModel.hpp"
 #include "engine/RuntimeResources.hpp"
 #include "StderrLine.hpp"
-#include "engine/wire/Status.hpp"
+#include "wire/Protocol.hpp"
+#include "wire/Status.hpp"
 
 #include <unistd.h>
 
@@ -64,6 +65,7 @@ void testCleanRuntimeStatus() {
   EngineMemoryPlan memoryPlan = plan();
   engine::EngineSnapshot engine;
   engine.maximumContextTokens = 102400;
+  engine.maximumBatchWidth = 2;
   require(memoryPlan.maximumContextTokens() > engine.maximumContextTokens,
           "context regression needs a model capacity larger than the limit");
   engine.submitted = 3;
@@ -84,7 +86,11 @@ void testCleanRuntimeStatus() {
   engine.scheduler.prefillBatches = 4;
   engine.scheduler.prefillRows = 4096;
   engine.scheduler.decodeBatches = 4;
-  engine.scheduler.decodeBatchesByWidth = {1, 1, 1, 1};
+  for (size_t width = 0;
+       width < model::ExecutionLimits::maximumBatchWidth; ++width) {
+    engine.scheduler.prefillBatchesByWidth[width] = 20 + width;
+    engine.scheduler.decodeBatchesByWidth[width] = 1 + width;
+  }
   engine.resources.pool = {128, 72, 24, 32, 128 * 4096ULL,
                            32 * 4096ULL, 5, 3, 2.5, 0.75, 2, 9};
   engine.resources.extentCompactMaxMilliseconds = 1.25;
@@ -98,12 +104,21 @@ void testCleanRuntimeStatus() {
   engine.resources.lookup = {.probeHashedBlocks = 7,
                              .kvHitTokens = 128,
                              .stateDiskHits = 1,
-                             .lazyJunctions = 1};
+                             .lazyJunctions = 1,
+                             .lostStateMisses = 2,
+                             .lostStateTokens = 8192};
+  engine.resources.victim = {.ordinaryKvVictims = 3,
+                             .inUseKvVictims = 1,
+                             .kvVictimBytes = 16384,
+                             .kvVictimWriteBytes = 8192,
+                             .diskCopyVictims = 5,
+                             .kvDiskCopyVictimBytes = 12288};
   engine.resources.activeRequests = 1;
   engine.resources.kvTier.restores = 3;
   engine.resources.kvTier.readBytes = 12345;
   engine.resources.kvTier.writtenBytes = 67890;
   engine.resources.kvTier.fileBytes = 24680;
+  engine.resources.kvTier.unlinkFailures = 2;
   engine.resources.persistent = true;
   engine.resources.kvTier.copies = 64;
   engine.resources.adoption = {2, 96, 4096, 1};
@@ -191,6 +206,17 @@ void testCleanRuntimeStatus() {
   const std::string json = runtimeStatusJson(
       memoryPlan, engine, metal, warmup, audit(memoryPlan), metrics, executorTelemetry,
       identity, governor, true, {}, wait, NativeLoopTiming{1843.25}, {600.0, false, 2}, aneFfn);
+  const auto widthsJson = [](const char *name, const auto &values) {
+    std::ostringstream text;
+    text << '"' << name << "\":{";
+    for (size_t width = 0; width < values.size(); ++width) {
+      if (width)
+        text << ',';
+      text << "\"b" << width + 1 << "\":" << values[width];
+    }
+    text << '}';
+    return text.str();
+  };
   require(json.find("\"ane_ffn\":{\"state\":\"stopped\",\"share\":0.235,"
                     "\"minimum_rows\":1037,\"reason\":\"an evaluation did not "
                     "complete within 2 s\",\"split_commands\":12,\"reruns\":1,"
@@ -201,7 +227,8 @@ void testCleanRuntimeStatus() {
           "disk token accounting must include transfers completed before admission retries");
   require(json.find("\"read_bytes\":12345") != std::string::npos &&
               json.find("\"written_bytes\":67890") != std::string::npos &&
-              json.find("\"file_bytes\":24680,") != std::string::npos,
+              json.find("\"file_bytes\":24680,") != std::string::npos &&
+              json.find("\"unlink_failures\":2") != std::string::npos,
           "disk byte accounting was not exposed");
   require(json.find("\"persistent\":true,\"kv_copies\":64,\"kv_copy_failures\":0,"
                     "\"taken_back\":{\"states\":2,\"kv_blocks\":96,\"bytes\":4096,"
@@ -232,12 +259,14 @@ void testCleanRuntimeStatus() {
   require(bf16Status.find("\"format\":\"bf16\"") != std::string::npos &&
               bf16Status.find("\"scale_type\":\"none\"") != std::string::npos,
           "BF16 cache identity advertised INT8 storage");
-  require(json.find("\"schema_version\":7") != std::string::npos &&
+  require(json.find("\"schema_version\":" +
+                    std::to_string(protocol::kStatusSchemaVersion)) !=
+              std::string::npos &&
               json.find("\"ready\":true") != std::string::npos,
           "status readiness/schema is wrong");
-  require(json.find("\"ready\":true,\"maximum_context_tokens\":102400,") !=
-              std::string::npos,
-          "status advertised model capacity instead of the active engine limit");
+  require(json.find("\"ready\":true,\"maximum_context_tokens\":102400,"
+                    "\"maximum_batch_width\":2,") != std::string::npos,
+          "status advertised model capacity instead of the active engine limits");
   require(json.find("\"images\":{\"encodes\":3,\"embedding_reuses\":4,"
                     "\"arena_bytes\":5,\"cached_bytes\":6,\"state_held_bytes\":7,"
                     "\"rows_bytes\":8}") !=
@@ -298,17 +327,41 @@ void testCleanRuntimeStatus() {
               std::string::npos,
           "states unfinished requests use are missing from status");
   require(json.find("\"cache\":{\"probe_hashed_blocks\":7,\"hits\":1,\"cold_misses\":2,") !=
-              std::string::npos &&
-              json.find("\"disk_hits\":1,") != std::string::npos &&
-              json.find("\"misses\"") == std::string::npos &&
-              json.find("\"lookups\"") == std::string::npos &&
+              std::string::npos,
+          "status lost the cache hit counters");
+  require(json.find("\"lost_state_misses\":2,\"lost_state_tokens\":8192,"
+                    "\"victims\":{\"ordinary_kv\":3,\"in_use_kv\":1,"
+                    "\"kv_bytes\":16384,\"kv_write_bytes\":8192,"
+                    "\"disk_copies\":5,\"kv_disk_copy_bytes\":12288}") !=
+              std::string::npos,
+          "status lost victim and recompute instrumentation");
+  require(json.find("\"disk_hits\":1,") != std::string::npos,
+          "status lost the state disk hit counter");
+  require(json.find("\"lookups\"") == std::string::npos &&
               json.find("\"state_hit_tokens\"") == std::string::npos &&
               json.find("\"deduplicated_publications\"") == std::string::npos,
           "status reported a lookup counter twice");
   require(json.find("\"block_tokens\":32") != std::string::npos &&
-              json.find("\"decode_batches_by_width\":{\"b1\":1,\"b2\":1,\"b3\":"
-                        "1,\"b4\":1}}") != std::string::npos,
-          "Page32 or real B3 status is missing");
+              json.find(widthsJson("decode_batches_by_width",
+                                   engine.scheduler.decodeBatchesByWidth)) !=
+                  std::string::npos &&
+              json.find(widthsJson("prefill_batches_by_width",
+                                   engine.scheduler.prefillBatchesByWidth)) !=
+                  std::string::npos,
+          "Page32 or width-native batch status is missing");
+  std::ostringstream warmupJson;
+  warmupJson << "\"warmup\":{\"prefill_"
+             << RICHENGINE_PREFILL_TOKEN_BUDGET << "\":true";
+  for (size_t width = 0;
+       width < model::ExecutionLimits::maximumBatchWidth; ++width) {
+    warmupJson << ",\"decode_b" << width + 1 << "\":true";
+  }
+  warmupJson << ",\"composite_state_restore\":true,\"memory_limited_steps\"";
+  require(json.find(warmupJson.str()) != std::string::npos &&
+              json.find("\"decode_b" +
+                        std::to_string(model::ExecutionLimits::maximumBatchWidth + 1) +
+                        "\"") == std::string::npos,
+          "warmup widths are not the compiled lane width exactly");
   require(
       json.find("\"dynamic_budget_bytes\"") != std::string::npos &&
           json.find("\"resource_replay_tokens\":1234") != std::string::npos &&
@@ -503,7 +556,9 @@ void testResourceWaitDiagnostics() {
       memoryPlan, {}, {}, {}, {}, {}, {}, {}, {}, true, {}, wait,
       NativeLoopTiming{1843.25}, {}, {});
   require(ticked.find("\"loop\":{\"max_tick_ms\":1843.25}") != std::string::npos &&
-              ticked.find("\"schema_version\":7") != std::string::npos,
+              ticked.find("\"schema_version\":" +
+                          std::to_string(protocol::kStatusSchemaVersion)) !=
+                  std::string::npos,
           "the loop's longest tick is missing, or changed the status schema");
 }
 

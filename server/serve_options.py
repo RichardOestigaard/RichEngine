@@ -22,6 +22,38 @@ DEFAULT_MAX_REQUEST_BYTES = 128 * 1024 * 1024
 DEFAULT_QUEUE_SIZE = 32
 # Where --persistent-cache keeps its files unless --cache-dir says otherwise.
 DEFAULT_CACHE_DIR = Path.home() / "Library/Caches/RichEngine/prefix-cache"
+ENGINE_METALLIBS = ("richengine.metallib", "richengine8.metallib")
+
+
+def complete_engine_tree(binary: Path) -> bool:
+    """Whether binary's sibling metallib lookup can satisfy both geometries."""
+    return binary.is_file() and all(
+        (binary.parent / metallib).is_file() for metallib in ENGINE_METALLIBS
+    )
+
+
+def width8_binary(binary: str | Path) -> Path | None:
+    """The complete width-eight sibling for a source or packaged width4 binary."""
+    path = Path(binary)
+    candidates = []
+    if path.parent.name == "w8":
+        candidates.append(path)
+    if path.parent.name == "engine":
+        candidates.append(path.parent / "w8" / path.name)
+    if path.parent.name == "build":
+        candidates.append(path.parent.parent / "build-w8" / path.name)
+    # A custom layout may still keep the release shape beside the binary.
+    candidates.append(path.parent / "w8" / path.name)
+    seen = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if complete_engine_tree(candidate):
+            return candidate
+    return None
+
+
 _SIZE_UNITS = {
     unit + suffix: 1024**power
     for power, unit in enumerate(("K", "M", "G"), 1)
@@ -252,7 +284,7 @@ class ServeOption:
 
     def default(self):
         if self.environment is not None:
-            return os.environ.get(self.environment)
+            return os.environ.get(self.environment, self.options.get("default"))
         return self.options.get("default")
 
 
@@ -359,6 +391,18 @@ SERVE_OPTIONS = (
         ),
     ),
     ServeOption(
+        "--engine",
+        dict(
+            choices=("width4", "width8"),
+            default="width4",
+            metavar="WIDTH",
+            help="decode engine ABI: width4 (default) or the opt-in width8 "
+            "sibling; a missing width8 build falls back to width4 (default: "
+            "RICHENGINE_ENGINE, else width4)",
+        ),
+        environment="RICHENGINE_ENGINE",
+    ),
+    ServeOption(
         "--weight-layout",
         dict(
             choices=("auto", "block", "affine"),
@@ -444,6 +488,45 @@ SERVE_OPTIONS = (
             "published schedule (48 steps, strict exits); 'balanced' enables "
             "drift exits at 75 percent settled and caps 32 steps; 'fast' "
             "uses 60 percent and 24 steps (default: paper)",
+        ),
+    ),
+    ServeOption(
+        "--specprefill",
+        dict(
+            action="store_true",
+            default=False,
+            help="enable experimental SpecPrefill prompt sparsification with "
+            "--specprefill-draft-model; changes model inputs and outputs",
+        ),
+    ),
+    ServeOption(
+        "--specprefill-draft-model",
+        dict(
+            default=None,
+            metavar="PATH_OR_REPO",
+            help="MLX draft model used to score SpecPrefill token importance "
+            "(required by --specprefill; default: RICHENGINE_SPECPREFILL_DRAFT_MODEL)",
+        ),
+        environment="RICHENGINE_SPECPREFILL_DRAFT_MODEL",
+    ),
+    ServeOption(
+        "--specprefill-threshold",
+        dict(
+            type=int,
+            default=8192,
+            metavar="TOKENS",
+            help="minimum uncached prompt length before SpecPrefill scores it "
+            "(default: 8192)",
+        ),
+    ),
+    ServeOption(
+        "--specprefill-keep-pct",
+        dict(
+            type=float,
+            default=0.2,
+            metavar="FRACTION",
+            help="share of scorable prompt chunks SpecPrefill keeps, 0-1 "
+            "(default: 0.2; experimental, changes outputs)",
         ),
     ),
     ServeOption(
@@ -613,12 +696,24 @@ def add_serve_arguments(parser):
 
 def check_serve_arguments(parser, args):
     """The checks of the shared options that involve more than one."""
+    # argparse validates command-line choices, but not a choice-taking default
+    # read from the environment. Validate the engine selection explicitly.
+    if getattr(args, "engine", "width4") not in ("width4", "width8"):
+        parser.error("--engine (RICHENGINE_ENGINE) must be 'width4' or 'width8'")
     if args.recalibrate_ane and args.disable_ane:
         parser.error(
             "--recalibrate-ane needs the Neural Engine --disable-ane turns off"
         )
     if args.announce_served_name and not args.served_model_name:
         parser.error("--announce-served-name needs --served-model-name")
+    if getattr(args, "specprefill", False):
+        if not getattr(args, "specprefill_draft_model", None):
+            parser.error("--specprefill needs --specprefill-draft-model")
+        if getattr(args, "specprefill_threshold", 8192) < 1:
+            parser.error("--specprefill-threshold must be positive")
+        keep = getattr(args, "specprefill_keep_pct", 0.2)
+        if not 0 < keep <= 1:
+            parser.error("--specprefill-keep-pct must be in (0, 1]")
     if args.persistent_cache and not args.max_cache_disk:
         parser.error("--persistent-cache needs --max-cache-disk")
     if args.cache_dir is not None and not args.persistent_cache:

@@ -9,6 +9,7 @@
 // kind, positive and nondecreasing, the seed's slope where their rows do not
 // spread; every kExploreCycles-th cycle of a lane count explores.
 #include "TestChecks.hpp"
+#include "model/SpeculativeRows.hpp"
 #include "model/VerifyBudget.hpp"
 
 #include <algorithm>
@@ -131,6 +132,7 @@ void priorAndExploration() {
       const bool inside = rows >= lanes && rows <= lanes * VerifyBudget::kBlockRows;
       require(inside ? std::fabs(costs[rows] - VerifyBudget::seed(lanes, rows)) < 1e-6 : costs[rows] == 0.0F,
               "a new budget's costs are not the seed's shape");
+      require(!inside || costs[rows] > 0.0F, "the seed's costs are not positive");
       require(!inside || rows == lanes || costs[rows] >= costs[rows - 1], "the seed's costs decrease");
     }
     require(std::fabs(costs[lanes * VerifyBudget::kBlockRows] - 1.0F) < 1e-6, "every row does not cost 1");
@@ -144,6 +146,18 @@ void priorAndExploration() {
     const std::array lanes{lane, lane};
     budget.observe(lanes, false, 10.0);
   }
+}
+
+void unmeasuredWidthsUseWidestMeasuredSeed() {
+  // Lanes past the four measured shapes use the fourth shape at the same
+  // rows a lane: each lane count's seed is only its own normalized curve.
+  for (uint32_t lanes = 5; lanes <= VerifyBudget::kLanes; ++lanes)
+    for (uint32_t perLane = 1; perLane <= VerifyBudget::kBlockRows; ++perLane) {
+      const double actual = VerifyBudget::seed(lanes, lanes * perLane);
+      const double expected = VerifyBudget::seed(4, 4 * perLane);
+      require(std::fabs(actual - expected) < 1e-12,
+              "an unmeasured width does not use the widest measured seed");
+    }
 }
 
 void labelsOfLanes() {
@@ -189,8 +203,10 @@ void fitsTheLabels() {
   generator.truth = {0.85, 0.8, 0.6, 0.4, 0.4, 0.3, 0.3, 0.2, 0.25, 0.25, 0.2, 0.2, 0.15, 0.15, 0.1, 0.1};
   VerifyBudget budget;
   // Enough cycles that the window drops the oldest labels; the last refits.
+  // The batch size stays fixed across compiled widths so the statistical
+  // fixture's random stream and label counts cannot change with kLanes.
   for (uint32_t cycle = 0; cycle < 40 * VerifyBudget::kRefitCycles; ++cycle) {
-    std::vector<VerifyBudget::Lane> lanes(1 + cycle % VerifyBudget::kLanes);
+    std::vector<VerifyBudget::Lane> lanes(2);
     for (auto &lane : lanes)
       lane = generator.lane();
     budget.observe(lanes, cycle % 3 == 0, 50.0);
@@ -285,13 +301,36 @@ void learnsTheCosts() {
             "a negative intercept gave a cost that is not positive or decreases");
 }
 
+void terminalSpeculativeRowsStayRetained() {
+  using richengine::model::speculativeRowPlan;
+  constexpr uint32_t proposals = RICHENGINE_DRAFT_PROPOSAL_TOKENS;
+  constexpr uint32_t rows = RICHENGINE_TARGET_VERIFY_ROWS;
+  const auto full = speculativeRowPlan(proposals, rows);
+  require(full.proposals == proposals && full.liveRows == rows,
+          "full-headroom row planning clipped the trained block");
+  // Regression: a bypassed DFA lane near its output cap still fills the
+  // proposal table with anchor repeats, but its offer and live rows must
+  // stop at the retention limit. The uncapped bypass used to emit 16 here
+  // with only 15 retainable, tripping finalizeDecode's verify-row check.
+  const auto terminal = speculativeRowPlan(proposals, rows - 1);
+  require(terminal.proposals == proposals - 1 &&
+              terminal.liveRows == rows - 1,
+          "terminal row planning exceeds the retention limit");
+  const auto anchorOnly = speculativeRowPlan(proposals, 1);
+  require(anchorOnly.proposals == 0 && anchorOnly.liveRows == 1,
+          "the final retainable row does not verify its anchor alone");
+  const auto budgeted = speculativeRowPlan(3, rows);
+  require(budgeted.proposals == 3 && budgeted.liveRows == 4,
+          "the proposal budget does not bound live rows");
+}
+
 void invalidInputs() {
   VerifyBudget budget;
   VerifyBudget::Lane lane;
   lane.verifyRows = 16;
   rejects([&] { budget.observe({}, false, 1.0); }, "invalid verify budget cycle", "an empty cycle was observed");
-  const std::vector<VerifyBudget::Lane> five(5, lane);
-  rejects([&] { budget.observe(five, false, 1.0); }, "invalid verify budget cycle", "five lanes were observed");
+  const std::vector<VerifyBudget::Lane> tooMany(VerifyBudget::kLanes + 1, lane);
+  rejects([&] { budget.observe(tooMany, false, 1.0); }, "invalid verify budget cycle", "too many lanes were observed");
   for (const auto &[rows, accepted] : {std::pair{0U, 0U}, std::pair{17U, 0U}, std::pair{16U, 16U}}) {
     VerifyBudget::Lane bad = lane;
     bad.verifyRows = rows;
@@ -299,7 +338,7 @@ void invalidInputs() {
     rejects([&] { budget.observe(std::array{bad}, false, 1.0); }, "invalid verify budget lane",
             "an impossible lane was observed");
   }
-  for (const uint32_t lanes : {0U, 5U}) {
+  for (const uint32_t lanes : {0U, VerifyBudget::kLanes + 1}) {
     rejects([&] { static_cast<void>(budget.costs(lanes, false)); }, "invalid verify budget lane count",
             "costs of an impossible lane count were given");
     rejects([&] { static_cast<void>(budget.explores(lanes, false)); }, "invalid verify budget lane count",
@@ -321,9 +360,11 @@ void invalidInputs() {
 int main() {
   try {
     priorAndExploration();
+    unmeasuredWidthsUseWidestMeasuredSeed();
     labelsOfLanes();
     fitsTheLabels();
     learnsTheCosts();
+    terminalSpeculativeRowsStayRetained();
     invalidInputs();
   } catch (const std::exception &error) {
     std::cerr << "verify_budget_test: FAIL: " << error.what() << '\n';

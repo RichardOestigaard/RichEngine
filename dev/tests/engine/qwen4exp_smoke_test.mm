@@ -38,6 +38,7 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/BlockIndexer.h"
 #include "metal/abi/KvExtent.h"
+#include "metal/abi/MtpForward.h"
 #include "model/CompositeStateStorage.hpp"
 #include "model/DFlashDraft.hpp"
 #include "model/DecodeArena.hpp"
@@ -121,6 +122,54 @@ uint16_t toBf16(float value) {
   std::memcpy(&bits, &value, sizeof bits);
   bits += 0x7FFFu + ((bits >> 16) & 1u);
   return static_cast<uint16_t>(bits >> 16);
+}
+
+float fromBf16(uint16_t value) {
+  const uint32_t bits = uint32_t{value} << 16;
+  float out = 0.0F;
+  std::memcpy(&out, &bits, sizeof out);
+  return out;
+}
+
+// Minimal single-file safetensors reader for the small DMTP conditioner
+// sidecar. It supports exactly the BF16 tensors this smoke validates.
+std::vector<uint16_t> readSafetensorsBf16(
+    const std::filesystem::path &path, const std::string &name,
+    uint64_t elements) {
+  std::ifstream file(path, std::ios::binary);
+  require(file.is_open(), "cannot open DMTP conditioner sidecar");
+  uint64_t headerBytes = 0;
+  file.read(reinterpret_cast<char *>(&headerBytes), sizeof headerBytes);
+  require(file && headerBytes < 1024 * 1024, "invalid safetensors header");
+  std::string header(headerBytes, '\0');
+  file.read(header.data(), static_cast<std::streamsize>(headerBytes));
+  const std::string key = "\"" + name + "\"";
+  const size_t keyAt = header.find(key);
+  require(keyAt != std::string::npos, "missing conditioner tensor " + name);
+  require(header.find("\"dtype\":\"BF16\"", keyAt) != std::string::npos,
+          "conditioner tensor is not BF16");
+  const size_t offsetsAt = header.find("\"data_offsets\":[", keyAt);
+  require(offsetsAt != std::string::npos, "missing conditioner data offsets");
+  size_t cursor = offsetsAt + std::strlen("\"data_offsets\":[");
+  const auto number = [&]() -> uint64_t {
+    while (cursor < header.size() &&
+           (header[cursor] < '0' || header[cursor] > '9')) ++cursor;
+    uint64_t value = 0;
+    while (cursor < header.size() && header[cursor] >= '0' &&
+           header[cursor] <= '9') {
+      value = value * 10 + uint64_t(header[cursor++] - '0');
+    }
+    return value;
+  };
+  const uint64_t begin = number();
+  const uint64_t end = number();
+  require(end - begin == elements * 2, "conditioner tensor byte count mismatch");
+  std::vector<uint16_t> values(elements);
+  file.seekg(static_cast<std::streamoff>(8 + headerBytes + begin));
+  file.read(reinterpret_cast<char *>(values.data()),
+            static_cast<std::streamsize>(elements * 2));
+  require(static_cast<bool>(file), "cannot read conditioner tensor bytes");
+  return values;
 }
 
 void put16(std::vector<uint8_t> &out, size_t at, uint16_t value) {
@@ -892,6 +941,11 @@ void runSmoke(const std::string &metallib) {
   model::TargetModelPrefillSequence sequence{};
   sequence.rowBegin = 0;
   sequence.rows = kPromptTokens;
+  sequence.stateLane = 0;
+  sequence.promptTokens = kPromptTokens;
+  sequence.postPromptRopePosition = kPromptTokens;
+  sequence.inputTokens = inputTokens;
+  sequence.targetPositions = targetPositions;
   sequence.attentionStride = attentionStride;
   sequence.chunk = ops::PagedAttention::prefillParams(
       0, kPromptTokens, attentionStride, kTableEntries);
@@ -920,16 +974,50 @@ void runSmoke(const std::string &metallib) {
       prefillArena.get(model::PrefillTensor::DraftRopeCos),
       prefillArena.get(model::PrefillTensor::DraftRopeSin),
       {kPromptTokens, 0, geometry.target.rotaryPairs,
-       geometry.target.ropeAxes, geometry.draftRotaryPairs()},
+       geometry.target.ropeAxes, geometry.draftRotaryPairs(), 1.0F},
       model::kPrefillRows);
   targetModel.addEmbedding(
       graph, inputTokens,
       prefillArena.get(model::PrefillTensor::Hidden0), kPromptTokens);
 
   std::cout << "rope + embedding encoded\n";
-  const metal::MetalBuffer finalHidden = targetModel.addPrefill(
-      graph, prefillBuffers(prefillArena), std::span(&sequence, 1),
-      kPromptTokens, std::span(kvLayers), nullptr, {});
+  model::TargetModelPrefillChunk prefillChunk;
+  prefillChunk.buffers = prefillBuffers(prefillArena);
+  prefillChunk.sequences = std::span(&sequence, 1);
+  prefillChunk.rows = kPromptTokens;
+  const std::vector<metal::MetalBuffer> prefillOutputs = targetModel.addPrefill(
+      graph, std::span(&prefillChunk, 1), std::span(kvLayers), nullptr, {});
+  const metal::MetalBuffer finalHidden =
+      prefillOutputs.empty() ? metal::MetalBuffer{} : prefillOutputs.front();
+
+  // With the explicit DMTP checkpoint opt-in, also exercise the production
+  // hook seam: terminal prefill anchor feed plus one fixed-width commit pass.
+  // The zeroed verify-capture plane is not a numerical oracle here; the
+  // runner test carries the exact algebra. This smoke proves the target-model
+  // encode order, embedding gathers, Q4 expert branch and write-mask plumbing
+  // link and execute in the production encoder.
+  if (std::getenv("RICHENGINE_DMTP_CHECKPOINT")) {
+    constexpr uint32_t width = 8;
+    metal::MetalBuffer outputTokens = backend.allocateBuffer(
+        width * sizeof(uint32_t), metal::BufferStorage::Shared,
+        "dmtp-smoke-output-tokens");
+    metal::MetalBuffer retainedCounts = backend.allocateBuffer(
+        sizeof(uint32_t), metal::BufferStorage::Shared,
+        "dmtp-smoke-retained");
+    auto *out = static_cast<uint32_t *>(outputTokens.contents());
+    auto *retained = static_cast<uint32_t *>(retainedCounts.contents());
+    require(out && retained, "DMTP smoke commit rows are not CPU-visible");
+    for (uint32_t row = 0; row < width; ++row)
+      out[row] = prompt[(row + 3) % prompt.size()];
+    *retained = 3;
+    const std::array<uint32_t, 1> stateLanes{0};
+    const std::array<uint32_t, 1> anchors{prompt[7]};
+    const std::array<uint64_t, 1> firstPositions{kPromptTokens};
+    targetModel.addDmtpPrefillAnchors(graph, stateLanes, anchors, false);
+    targetModel.addDmtpCommit(graph, outputTokens, retainedCounts, 1, width,
+                              firstPositions, stateLanes, anchors,
+                              prefillBuffers(prefillArena).linearScratch);
+  }
   const std::span<const metal::ComputeDispatch> dispatches =
       graph.dispatches();
   std::cout << "prefill encoded: " << dispatches.size()
@@ -989,6 +1077,111 @@ void runSmoke(const std::string &metallib) {
               << qsaBlocks.size() << " QSA blocks, "
               << pleRowIds.size() / layout.pleHeads() << "x"
               << layout.pleHeads() << " PLE rows\n";
+  }
+
+  // Numerically validate the DMTP row-1 conditioner against the real
+  // range-extracted Piggy12 tensors. The standalone graph uses one dispatch
+  // lane, one persistent state lane and a deterministic nonsynthetic-weight
+  // input; no draft checkpoint download is needed for this kernel oracle.
+  if (const char *checkpoint = std::getenv("RICHENGINE_DMTP_CHECKPOINT")) {
+    const metal::MetalBuffer t1Tokens = targetModel.dmtpT1Tokens();
+    auto *t1 = static_cast<const uint32_t *>(t1Tokens.contents());
+    require(t1 && t1[0] < layout.vocabularySize,
+            "DMTP T1 head output is missing or outside the vocabulary");
+    constexpr uint32_t hidden = RICHENGINE_MTP_HIDDEN;
+    constexpr uint32_t rows = 8;
+    const std::filesystem::path sidecar =
+        std::filesystem::path(checkpoint).string() + ".conditioner";
+    const std::vector<uint16_t> linear = readSafetensorsBf16(
+        sidecar, "mtp_prefix_conditioner.linear_fc.weight",
+        uint64_t{hidden} * 2 * hidden);
+    const std::vector<uint16_t> norm1 = readSafetensorsBf16(
+        sidecar, "mtp_prefix_conditioner.norm1.weight", hidden);
+    const std::vector<uint16_t> norm2 = readSafetensorsBf16(
+        sidecar, "mtp_prefix_conditioner.norm2.weight", hidden);
+
+    metal::MetalBuffer embedding = backend.allocateBuffer(
+        uint64_t{rows} * hidden * 2, metal::BufferStorage::Shared,
+        "dmtp-conditioner-test-embedding");
+    metal::MetalBuffer hmtp = backend.allocateBuffer(
+        hidden * sizeof(float), metal::BufferStorage::Shared,
+        "dmtp-conditioner-test-hmtp");
+    metal::MetalBuffer linearBuffer = backend.allocateBuffer(
+        linear.size() * 2, metal::BufferStorage::Shared,
+        "dmtp-conditioner-test-linear");
+    metal::MetalBuffer norm1Buffer = backend.allocateBuffer(
+        norm1.size() * 2, metal::BufferStorage::Shared,
+        "dmtp-conditioner-test-norm1");
+    metal::MetalBuffer norm2Buffer = backend.allocateBuffer(
+        norm2.size() * 2, metal::BufferStorage::Shared,
+        "dmtp-conditioner-test-norm2");
+    auto *embeddingBits = static_cast<uint16_t *>(embedding.contents());
+    auto *hmtpValues = static_cast<float *>(hmtp.contents());
+    require(embeddingBits && hmtpValues && linearBuffer.contents() &&
+                norm1Buffer.contents() && norm2Buffer.contents(),
+            "DMTP conditioner test buffers are not CPU-visible");
+    std::memset(embeddingBits, 0, embedding.sizeBytes());
+    std::memcpy(linearBuffer.contents(), linear.data(), linear.size() * 2);
+    std::memcpy(norm1Buffer.contents(), norm1.data(), norm1.size() * 2);
+    std::memcpy(norm2Buffer.contents(), norm2.data(), norm2.size() * 2);
+    std::vector<float> row(hidden), h(hidden);
+    for (uint32_t i = 0; i < hidden; ++i) {
+      row[i] = std::sin(float(i) * 0.013F) * 0.3F +
+               std::cos(float(i) * 0.002F) * 0.1F;
+      h[i] = std::cos(float(i) * 0.017F) * 0.5F +
+             std::sin(float(i) * 0.003F) * 0.2F;
+      embeddingBits[hidden + i] = toBf16(row[i]);
+      hmtpValues[i] = h[i];
+      row[i] = fromBf16(embeddingBits[hidden + i]);
+    }
+
+    constexpr float eps = 1e-6F;
+    const auto normalized = [](const std::vector<float> &values,
+                                  const std::vector<uint16_t> &weight) {
+      float squares = 0.0F;
+      for (float value : values) squares += value * value;
+      const float scale =
+          1.0F / std::sqrt(squares / float(values.size()) + eps);
+      std::vector<float> out(values.size());
+      for (size_t i = 0; i < values.size(); ++i)
+        out[i] = values[i] * scale * fromBf16(weight[i]);
+      return out;
+    };
+    const std::vector<float> embeddingNorm = normalized(row, norm1);
+    const std::vector<float> hmtpNorm = normalized(h, norm2);
+    std::vector<float> expected(hidden);
+    for (uint32_t out = 0; out < hidden; ++out) {
+      float sum = 0.0F;
+      for (uint32_t i = 0; i < hidden; ++i) {
+        sum += embeddingNorm[i] *
+               fromBf16(linear[uint64_t{out} * 2 * hidden + i]);
+        sum += hmtpNorm[i] *
+               fromBf16(linear[uint64_t{out} * 2 * hidden + hidden + i]);
+      }
+      expected[out] = row[out] + sum;
+    }
+
+    metal::CommandGraph conditionerGraph;
+    DmtpConditionerParams params{};
+    params.lanes = 1;
+    params.queryRows = rows;
+    params.hidden = hidden;
+    params.epsilon = eps;
+    params.stateLanes[0] = 0;
+    conditionerGraph.add("dmtp_condition_row1",
+                         {embedding, hmtp, linearBuffer, norm1Buffer,
+                          norm2Buffer},
+                         params, {1, 1, 1}, {256, 1, 1});
+    static_cast<void>(backend.submitCommand(conditionerGraph.dispatches()));
+    require(backend.healthy(),
+            "DMTP conditioner test failed: " + backend.unhealthyReason());
+    float maxError = 0.0F;
+    for (uint32_t i = 0; i < hidden; ++i)
+      maxError = std::max(
+          maxError, std::abs(fromBf16(embeddingBits[hidden + i]) - expected[i]));
+    require(maxError < 0.03F,
+            "DMTP conditioner mismatch max_abs=" + std::to_string(maxError));
+    std::cout << "dmtp conditioner oracle: max_abs=" << maxError << " PASS\n";
   }
 }
 

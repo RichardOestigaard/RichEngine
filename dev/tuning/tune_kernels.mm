@@ -6,7 +6,7 @@
 // can be judged by what it costs.
 #include "engine/memory/MemoryGovernor.hpp"
 #include "engine/memory/MemoryPlan.hpp"
-#include "engine/wire/Json.hpp"
+#include "Json.hpp"
 #include "model/ModelDescriptor.hpp"
 #include "model/ModelFactory.hpp"
 #include "tuning/LinearTuning.hpp"

@@ -1,7 +1,10 @@
 // GPU time of one GGUF projection through ops::Linear on both decode tiles (the Apple9 register tile and the staged
 // tile) at one to four lanes and every K split, the measurements behind the split tiers of runtime/ops/LinearGguf.cpp:
 //   gguf-projection-benchmark <metallib> <fmt[+fmt+fmt]> <N[+N+N]> <K> [none|residual|gateup] [rounds]
-//                             [prefill=R[,R...]]
+//                             [prefill=R[,R...]|decode=R[,R...]]
+// decode= selects staged decode rows directly, including multi-chunk grids.
+// GGUF_PROJECTION_OUTPUT writes raw active BF16 output from each plan, in
+// printed order, for cmp against a baseline run with the same arguments.
 // The projection has one segment per format and width (up to three, fused, no epilogue), each a multiple of 256
 // columns. With prefill=, it times the 128-row prefill tile instead, one case per chunk of R rows (more than 32: the
 // decode tiles run the smaller chunks) of a single segment, and for R up to 64 the staged 64-row tile at every K
@@ -18,7 +21,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <iostream>
 #include <random>
 #include <sstream>
@@ -66,19 +71,22 @@ struct Case {
 int main(int argc, char **argv) {
   @autoreleasepool {
     const std::string prefillOption = "prefill=";
-    const bool prefill = argc == 8;
-    if (argc < 5 || argc > 8 || (prefill && std::string(argv[7]).rfind(prefillOption, 0))) {
+    const std::string decodeOption = "decode=";
+    const std::string rowOption = argc == 8 ? argv[7] : "";
+    const bool prefill = rowOption.starts_with(prefillOption);
+    const bool decode = rowOption.starts_with(decodeOption);
+    if (argc < 5 || argc > 8 || (argc == 8 && !prefill && !decode)) {
       std::cerr << "usage: gguf-projection-benchmark <metallib> <fmt[+fmt+fmt]> <N[+N+N]> <K> "
-                   "[none|residual|gateup] [rounds] [prefill=R[,R...]]\n";
+                   "[none|residual|gateup] [rounds] [prefill=R[,R...]|decode=R[,R...]]\n";
       return 2;
     }
     const std::vector<std::string> formats = split(argv[2], '+'), widths = split(argv[3], '+');
     const uint32_t K = uint32_t(std::stoul(argv[4])), rounds = argc > 6 ? uint32_t(std::stoul(argv[6])) : 20;
     const std::string epilogueName = argc > 5 ? argv[5] : "none";
-    std::vector<uint32_t> prefillRows;
-    if (prefill)
-      for (const std::string &rows : split(argv[7] + prefillOption.size(), ','))
-        prefillRows.push_back(uint32_t(std::stoul(rows)));
+    std::vector<uint32_t> requestedRows;
+    if (prefill || decode)
+      for (const std::string &rows : split(rowOption.substr(prefill ? prefillOption.size() : decodeOption.size()), ','))
+        requestedRows.push_back(uint32_t(std::stoul(rows)));
     const LinearEpilogue epilogue = epilogueName == "residual" ? LinearEpilogue::Residual
                                   : epilogueName != "gateup"   ? LinearEpilogue::None
                                   : prefill                    ? LinearEpilogue::UpWithGate
@@ -86,13 +94,17 @@ int main(int argc, char **argv) {
     if (formats.size() != widths.size() || formats.size() > 3 ||
         (formats.size() > 1 && (epilogue != LinearEpilogue::None || prefill)) ||
         (epilogue == LinearEpilogue::None && epilogueName != "none") || !rounds ||
-        (prefill && (prefillRows.empty() ||
-                     std::any_of(prefillRows.begin(), prefillRows.end(), [](uint32_t r) { return r <= 32; })))) {
+        ((prefill || decode) && requestedRows.empty()) ||
+        (prefill && std::any_of(requestedRows.begin(), requestedRows.end(), [](uint32_t r) { return r <= 32; })) ||
+        (decode && std::any_of(requestedRows.begin(), requestedRows.end(), [](uint32_t r) {
+           return !r || r > kMaximumDecodeTileRows;
+         }))) {
       std::cerr << "one format per width, at most three, fused projections take no epilogue; prefill takes one "
-                   "format and chunks of more than 32 rows\n";
+                   "format and chunks of more than 32 rows; decode rows must fit the build's decode geometry\n";
       return 2;
     }
     try {
+      if (formats.empty()) throw std::invalid_argument("at least one projection segment is required");
       MetalBackend backend(argv[1]);
       std::mt19937 rng(9);
       // One image of the projection's segments, uploaded once per copy of the ring.
@@ -127,6 +139,8 @@ int main(int argc, char **argv) {
       }
       const Linear linear(backend.capabilities());
       std::vector<Case> cases;
+      const std::span<const uint32_t> prefillRows =
+          prefill ? std::span<const uint32_t>(requestedRows) : std::span<const uint32_t>{};
       for (const uint32_t rows : prefillRows) {
         const LinearWorkload w{{N, K}, rows, LinearPhase::Prefill, epilogue, WeightLayout::Block32};
         const LinearConfig policy = linear.plan(w, ring.front()).configuration();
@@ -143,18 +157,22 @@ int main(int argc, char **argv) {
                            Linear::plan(w, staged, FloatOutput::BFloat16), staged == policy, {}});
         }
       }
-      for (uint32_t lanes = 1; lanes <= kMaximumLanes && !prefill; ++lanes) {
-        const LinearWorkload w{{N, K}, lanes * kLaneRows, LinearPhase::Decode, epilogue, WeightLayout::Block32};
+      for (uint32_t i = 0; !prefill && i < (decode ? requestedRows.size() : kMaximumLanes); ++i) {
+        const uint32_t lanes = i + 1;
+        const uint32_t activeRows = decode ? requestedRows[i] : lanes * kLaneRows;
+        const LinearWorkload w{{N, K}, activeRows, LinearPhase::Decode, epilogue, WeightLayout::Block32};
         const LinearConfig policy = linear.plan(w, ring.front()).configuration();
-        for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})
+        for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged}) {
+          if (decode && tile == LinearTile::GgufRegister) continue;
           for (uint32_t splits = 1; splits <= LinearConfig::kMaximumSplits; splits *= 2) {
             const bool registerTile = tile == LinearTile::GgufRegister;
             if (registerTile ? K / 256 < splits : (K / 32) % splits) continue;
             const LinearConfig config{.tile = tile, .splits = splits};
-            cases.push_back({"L" + std::to_string(lanes),
+            cases.push_back({decode ? "R" + std::to_string(activeRows) : "L" + std::to_string(lanes),
                              std::string(registerTile ? "register" : "staged") + " S" + std::to_string(splits),
                              Linear::plan(w, config, FloatOutput::BFloat16), config == policy, {}});
           }
+        }
       }
       // Buffers of the widest plan; the scratch of the plan that needs the most.
       LinearScratchSize size;
@@ -178,12 +196,30 @@ int main(int argc, char **argv) {
       }
       const LinearScratch scratch{zeros(size.input), zeros(size.sums), zeros(size.partials), zeros(size.counters)};
       uint32_t next = 0;
+      const LinearBuffers b{.input = input, .output = output,
+                            .residual = epilogue == LinearEpilogue::Residual ? residual : MetalBuffer{},
+                            .gateScratch = gate, .scratch = scratch};
+      const uint32_t step = epilogue == LinearEpilogue::GateUp ? 2 : 1;
+      if (const char *path = std::getenv("GGUF_PROJECTION_OUTPUT")) {
+        std::ofstream dump(path, std::ios::binary);
+        if (!dump) throw std::runtime_error("cannot open projection output capture");
+        for (const Case &c : cases) {
+          CommandGraph graph;
+          constexpr uint16_t poison = 0x7fc1;
+          auto *values = static_cast<uint16_t *>(output.contents());
+          std::fill_n(values, rows * N, poison);
+          static_cast<void>(linear.add(graph, b, ring[0], c.plan, step > 1 ? &ring[1] : nullptr));
+          static_cast<void>(backend.submitCommand(graph.dispatches()));
+          const uint64_t count = uint64_t{c.plan.workload().rows} * N;
+          if (std::find(values, values + count, poison) != values + count)
+            throw std::runtime_error("projection left poisoned output: " + c.line + " " + c.label);
+          dump.write(reinterpret_cast<const char *>(values), count * sizeof(*values));
+        }
+        dump.close();
+        if (!dump) throw std::runtime_error("cannot write projection output capture");
+      }
       const auto time = [&](Case &c) {
         CommandGraph graph;
-        const LinearBuffers b{.input = input, .output = output,
-                              .residual = epilogue == LinearEpilogue::Residual ? residual : MetalBuffer{},
-                              .gateScratch = gate, .scratch = scratch};
-        const uint32_t step = epilogue == LinearEpilogue::GateUp ? 2 : 1;
         for (uint32_t i = 0; i < copies / step; ++i, next += step)
           static_cast<void>(linear.add(graph, b, ring[next % copies], c.plan,
                                        step > 1 ? &ring[(next + 1) % copies] : nullptr));

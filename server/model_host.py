@@ -35,8 +35,12 @@ IDLE_WATCH_TICK = 30.0
 HostState = Literal["unloaded", "loading", "loaded", "failed"]
 
 
-def _engine_binary(binary: str, assembly_dir: Path) -> str:
-    """The shipped binary: it carries both verify geometries now.
+def _engine_binary(binary: str, assembly_dir: Path, engine: str = "width4") -> str:
+    """The selected binary, falling back to the shipped width4 engine.
+
+    Width eight is strictly opt-in. A missing or incomplete sibling cannot
+    fail closed serving: the width4 production binary remains the safe
+    fallback. The shipped binary carries both verify geometries now.
 
     Older builds kept a block-8 variant in a sibling build8/ directory
     (packaged: engine8/) for drafts trained at eight rows; the unified
@@ -45,28 +49,42 @@ def _engine_binary(binary: str, assembly_dir: Path) -> str:
     by the main binary lacking the dispatcher's marker, since a stale
     sibling can predate the model's features.
     """
+    selected = binary
+    if engine == "width8":
+        width8 = serve_options.width8_binary(binary)
+        if width8 is None:
+            print_status("Engine · width8 unavailable; using width4")
+        else:
+            selected = str(width8)
+            print_status("Engine · width8")
     try:
-        if b"Verify geometry" in Path(binary).read_bytes():
-            return binary
+        if b"Verify geometry" in Path(selected).read_bytes():
+            return selected
     except OSError:
         pass
     try:
         draft = json.loads((assembly_dir / "draft" / "config.json").read_text())
     except (OSError, json.JSONDecodeError):
-        return binary
+        return selected
     block_size = draft.get("dflash_config", {}).get("block_size")
     if not block_size or block_size > 8:
-        return binary
+        return selected
     variant = (
-        Path(binary).parent.parent / (Path(binary).parent.name + "8") / "richengine"
+        Path(selected).parent.parent
+        / (Path(selected).parent.name + "8")
+        / "richengine"
     )
-    return str(variant) if variant.is_file() else binary
+    return str(variant) if variant.is_file() else selected
 
 
 def _native_command(args):
     """The native engine's argv: the assembly directory plus serve options."""
     command = [
-        _engine_binary(args.binary, Path(args.assembly_dir)),
+        _engine_binary(
+            args.binary,
+            Path(args.assembly_dir),
+            getattr(args, "engine", "width4"),
+        ),
         "serve-native",
         str(args.assembly_dir),
         "auto" if args.max_context is None else str(args.max_context),
@@ -435,6 +453,19 @@ class ModelHost:
                 dfa_mode_default=serving_contract.dfa_mode,
                 table=grammar_table,
             )
+            specprefill_scorer = None
+            if getattr(self.args, "specprefill", False):
+                from .specprefill import MlxSpecPrefillScorer
+
+                print_status(
+                    "SpecPrefill · loading scorer "
+                    + str(self.args.specprefill_draft_model)
+                )
+                specprefill_scorer = MlxSpecPrefillScorer(
+                    self.args.specprefill_draft_model,
+                    target_tokenizer=tokenizer,
+                )
+                print_status("SpecPrefill · experimental sparse prefill enabled")
             app = Frontend(
                 tokenizer,
                 backend,
@@ -461,6 +492,9 @@ class ModelHost:
                 serving=serving_contract,
                 shared_prefix_states=self.args.shared_prefix_state,
                 branch_checkpoint_states=self.args.branch_checkpoint_state,
+                specprefill_scorer=specprefill_scorer,
+                specprefill_threshold=getattr(self.args, "specprefill_threshold", 8192),
+                specprefill_keep_pct=getattr(self.args, "specprefill_keep_pct", 0.2),
             )
         except BaseException:
             # A start that failed while the engine loaded stops it.
@@ -590,6 +624,18 @@ class ModelHost:
                     self.error = str(error)
                 raise APIError(500, f"model failed to load: {error}") from error
             with self.lock:
+                if self.closed:
+                    # Shutdown won while the engine and tokenizer loaded.
+                    # Nothing may publish the stack, but its process is ours
+                    # to stop before the load errors out.
+                    runtime, backend, _app, _context, _vision = stack
+                    if backend is not None:
+                        backend.close()
+                    else:
+                        runtime.close()
+                    raise APIError(
+                        503, "server is shutting down", "server_shutdown"
+                    )
                 self._publish_locked(stack, root, record)
                 record = None
             app = self.app
@@ -678,6 +724,17 @@ class ModelHost:
             with self.lock:
                 self._unload_locked()
 
+    def drain(self, timeout):
+        """Close model admission, let started requests finish, then force close.
+
+        close() still runs after this and is the unchanged immediate-cancel
+        path for anything left at the timeout."""
+        with self.lock:
+            self.closed = True
+            backend = self.backend
+        if backend is not None:
+            backend.drain(timeout)
+
     def close(self):
         """Server shutdown: stop the watchdog and release the stack."""
         with self.lock:
@@ -709,6 +766,7 @@ class HostPool:
         # Membership (the resident list) is rare to change; each host's own
         # lock still orders its stack.
         self.lock = threading.RLock()
+        self.closed = False
 
     # -- resident set ---------------------------------------------------
 
@@ -885,6 +943,8 @@ class HostPool:
         """Load model_id as a resident: a free slot, a new one under
         max_residents, or — at one resident — the host's own swap."""
         with self.lock:
+            if self.closed:
+                raise APIError(503, "server is shutting down", "server_shutdown")
             host = None
             for candidate in self.hosts:
                 if (
@@ -943,7 +1003,41 @@ class HostPool:
                 )
         return host.unload(force=force)
 
+    def drain(self, timeout):
+        """Drain every resident in parallel under one shutdown timeout."""
+        with self.lock:
+            self.closed = True
+            hosts = list(self.hosts)
+        if len(hosts) == 1:
+            hosts[0].drain(timeout)
+            return
+        errors = []
+
+        def run(host):
+            try:
+                host.drain(timeout)
+            except BaseException as error:
+                errors.append(error)
+
+        threads = [
+            threading.Thread(
+                target=run,
+                args=(host,),
+                name=f"richengine-shutdown-drain-{index}",
+                daemon=True,
+            )
+            for index, host in enumerate(hosts)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        if errors:
+            raise errors[0]
+
     def close(self):
         """Server shutdown: release every resident."""
+        with self.lock:
+            self.closed = True
         for host in list(self.hosts):
             host.close()

@@ -20,7 +20,12 @@ class TokenizerContractTests(unittest.TestCase):
             "</think>": 248069,
             "<tool_call>": 248058,
         }
+        # validate_tokenizer first reads the fast backend's added tokens
+        # (tokenization.added_tokens); this one adds none.
+        backend = mock.Mock()
+        backend.get_added_tokens_decoder = mock.Mock(return_value={})
         return mock.Mock(
+            backend_tokenizer=backend,
             get_vocab=mock.Mock(return_value=vocabulary),
             encode=mock.Mock(side_effect=lambda text, **_: [vocabulary[text]]),
             eos_token_id=248046,
@@ -79,16 +84,22 @@ class TokenizerContractTests(unittest.TestCase):
                 with self.assertRaises(server.engine_runtime.EngineUnhealthy):
                     generation_constraints.validate_tokenizer(self.tokenizer(), config)
 
-    def test_startup_rejects_tokenizer_before_starting_the_native_worker(self):
+    def test_startup_rejects_tokenizer_and_stops_the_native_worker(self):
+        # The engine starts while the tokenizer loads (model_host._build:
+        # weight loading overlaps the transformers import), so a tokenizer
+        # the contract rejects fails the startup after the worker started:
+        # the worker is closed, nothing serves.
         import json as json_module
         import tempfile
         from pathlib import Path
 
+        assembly = tempfile.TemporaryDirectory()
         directory = tempfile.TemporaryDirectory()
+        self.addCleanup(assembly.cleanup)
         self.addCleanup(directory.cleanup)
         Path(directory.name, "config.json").write_text(json_module.dumps(CONFIG))
         args = server.parse_args(
-            ["model", "--tokenizer", directory.name, "--model", "owner/model"]
+            [assembly.name, "--tokenizer", directory.name, "--model", "owner/model"]
         )
         tokenizer = self.tokenizer()
         tokenizer.get_vocab()["</think>"] = 0
@@ -96,9 +107,9 @@ class TokenizerContractTests(unittest.TestCase):
         with (
             mock.patch.object(server, "parse_args", return_value=args),
             mock.patch.object(server.signal, "signal"),
-            mock.patch.object(model_host, "load_thinking_key", return_value=None),
-            mock.patch.object(
-                model_host.AutoTokenizer, "from_pretrained", return_value=tokenizer
+            mock.patch.object(server.signal, "pthread_sigmask"),
+            mock.patch(
+                "transformers.AutoTokenizer.from_pretrained", return_value=tokenizer
             ),
             mock.patch.object(server, "FrontendServer", return_value=http),
             mock.patch.object(
@@ -111,7 +122,10 @@ class TokenizerContractTests(unittest.TestCase):
             server.main()
         self.assertEqual(raised.exception.code, 1)
         self.assertIn("native token", stderr.getvalue())
-        native.assert_not_called()
+        runtime = native.return_value
+        runtime.start.assert_called_once()
+        runtime.close.assert_called_once()
+        self.assertFalse(runtime.wait_ready.called)
         http.server_activate.assert_not_called()
         http.server_close.assert_called_once()
 

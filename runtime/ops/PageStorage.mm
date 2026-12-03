@@ -34,6 +34,10 @@ PageStorage::PageStorage(metal::MetalBackend &backend,
         throw std::invalid_argument(
             "KV page pool is not a whole number of extents");
     }
+    if (layout_.windowedLayers && !layout_.packedWindowGeometryValid()) {
+        throw std::invalid_argument(
+            "packed-window KV storage requires uniform unindexed layers");
+    }
     // Layer regions pack back to back, each its own data and scale
     // geometry: a dual-geometry pool (Gemma 4's local h256 and global hd512
     // layers) prices each layer's region at that layer's shape, and the
@@ -41,11 +45,23 @@ PageStorage::PageStorage(metal::MetalBackend &backend,
     // extentAlignmentPages()'s stride. They fill the extent's K/V part; a
     // block index's plane (Layout::indexDimension, qwen4exp's QSA pooled
     // keys) takes the rest, where indexPlaneOffset() starts it and
-    // indexSpans() reaches it.
+    // indexSpans() reaches it. Packed-window storage instead gives every
+    // logical layer the offset of its component-page slot; the component
+    // table selects whether that slot's page is the block's base or window
+    // unit.
     uint64_t offset = 0;
-    for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
-        layers_.push_back({extentPages_, static_cast<uint32_t>(offset)});
-        offset += extentPages_ * layout_.bytesPerLayerPageAt(layer);
+    if (layout_.windowedLayers) {
+        const uint64_t slotBytes =
+            uint64_t{extentPages_} * layout_.bytesPerLayerPageAt(0);
+        for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer)
+            layers_.push_back({extentPages_,
+                               static_cast<uint32_t>(layout_.slot(layer) * slotBytes)});
+        offset = uint64_t{layout_.pageSlots()} * slotBytes;
+    } else {
+        for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
+            layers_.push_back({extentPages_, static_cast<uint32_t>(offset)});
+            offset += extentPages_ * layout_.bytesPerLayerPageAt(layer);
+        }
     }
     if (offset != indexPlaneOffset() ||
         indexPlaneOffset() +
@@ -152,7 +168,9 @@ void PageStorage::writeEntries(std::span<const uint32_t> pages,
             "KV page table entries start past the end of its pages");
     }
     for (size_t index = first; index < pages.size(); ++index)
-        entries[index] = entry(pages[index]);
+        entries[index] = pages[index] == kv::kAbsentPage
+                             ? RichKvPage{}
+                             : entry(pages[index]);
 }
 
 uint32_t PageStorage::indexOffset(uint32_t layer) const {
@@ -201,6 +219,33 @@ std::vector<std::span<std::byte>> PageStorage::spans(uint32_t page) const {
     }
     const uint32_t index = page % extentPages_;
     std::vector<std::span<std::byte>> result;
+    if (layout_.windowedLayers) {
+        // Compaction copies physical slots, not logical layers. A base page
+        // and a window page reuse the same slot offsets for different
+        // logical layers, so walking logical layers would copy overlapping
+        // regions repeatedly.
+        const auto data =
+            static_cast<uint32_t>(layout_.dataBytesPerLayerPageAt(0));
+        const auto scale =
+            static_cast<uint32_t>(layout_.scaleBytesPerLayerPageAt(0));
+        for (uint32_t slot = 0; slot < layout_.pageSlots(); ++slot) {
+            const uint64_t base =
+                uint64_t{slot} * extentPages_ * layout_.bytesPerLayerPageAt(0);
+            for (uint32_t tensor = RICHENGINE_KV_KEYS;
+                 tensor <= RICHENGINE_KV_VALUE_SCALES; ++tensor) {
+                if (const uint32_t bytes =
+                        richengine_kv_page_bytes(data, scale, tensor)) {
+                    const uint64_t before =
+                        (tensor + 1) / 2 * uint64_t(data) +
+                        tensor / 2 * uint64_t(scale);
+                    result.emplace_back(extent + base + extentPages_ * before +
+                                            uint64_t(index) * bytes,
+                                        bytes);
+                }
+            }
+        }
+        return result;
+    }
     for (uint32_t layer = 0; layer < layout_.attentionLayers; ++layer) {
         const auto data =
             static_cast<uint32_t>(layout_.dataBytesPerLayerPageAt(layer));

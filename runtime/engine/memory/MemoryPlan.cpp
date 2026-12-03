@@ -1,6 +1,6 @@
 #include "engine/memory/MemoryPlan.hpp"
 #include "Checked.hpp"
-#include "engine/wire/Json.hpp"
+#include "Json.hpp"
 
 #include <algorithm>
 #include <iomanip>
@@ -25,6 +25,20 @@ BudgetValidationStatus failure(BudgetErrorCode code, std::string message,
 }
 
 std::string modelStatusJson(const ModelMemoryProfile &model) {
+  uint32_t slidingLayers = 0;
+  uint32_t fullLayers = 0;
+  uint64_t slidingBytes = 0;
+  uint64_t fullBytes = 0;
+  for (uint32_t layer = 0; layer < model.targetKvLayout.attentionLayers; ++layer) {
+    const uint64_t bytes = model.targetKvLayout.bytesPerLayerPageAt(layer);
+    if (model.slidingWindowTokens && !model.targetKvLayout.isAltLayer(layer)) {
+      ++slidingLayers;
+      slidingBytes += bytes;
+    } else {
+      ++fullLayers;
+      fullBytes += bytes;
+    }
+  }
   std::ostringstream out;
   out << '{' << "\"model_name\":" << json::quote(model.name) << ','
       << "\"maximum_context_tokens\":" << model.maximumContextTokens << ','
@@ -33,9 +47,14 @@ std::string modelStatusJson(const ModelMemoryProfile &model) {
       << "\"head_dimension\":" << model.targetKvLayout.headDimension << ','
       << "\"kv_page_tokens\":" << kv::kPageTokens << ','
       << "\"kv_format\":" << json::quote(kv::formatName(model.targetKvLayout.format)) << ','
+      << "\"sliding_window_tokens\":" << model.slidingWindowTokens << ','
+      << "\"sliding_attention_layers\":" << slidingLayers << ','
+      << "\"full_attention_layers\":" << fullLayers << ','
+      << "\"sliding_attention_kv_page_bytes\":" << slidingBytes << ','
+      << "\"full_attention_kv_page_bytes\":" << fullBytes << ','
       << "\"kv_elements_per_scale\":"
       << model.targetKvLayout.elementsPerScale() << ','
-      << "\"kv_page_bytes\":" << model.targetKvLayout.bytesPerModelPage() << ','
+      << "\"kv_page_bytes\":" << model.targetKvLayout.storageBytesPerPage() << ','
       << "\"memory\":{" << "\"target_weights_bytes\":"
       << model.footprint.targetWeightsBytes << ','
       << "\"draft_weights_bytes\":" << model.footprint.draftWeightsBytes << ','
@@ -62,8 +81,9 @@ std::optional<uint64_t> minimumRequiredBytes(uint64_t fixedBytes,
   uint64_t runwayBytes = 0;
   uint64_t dynamicBytes = 0;
   uint64_t result = 0;
-  if (!checkedMultiply(layout.bytesPerModelPage(),
-                       kvRunwayPages(layout.minimumExtentPages()), runwayBytes) ||
+  if (!checkedMultiply(layout.storageBytesPerPage(),
+                       kvRunwayPages(layout.minimumExtentPages()) * layout.blockPages(),
+                       runwayBytes) ||
       !checkedAdd(laneStateBytes, runwayBytes, dynamicBytes) ||
       !checkedAdd(fixedBytes, dynamicBytes, result))
     return std::nullopt;
@@ -116,7 +136,8 @@ std::optional<std::string> ModelMemoryProfile::validationError() const {
   if (!footprint.targetWeightsBytes) return "target_weight_bytes_required";
   if (footprint.hasGpuDraft && !footprint.draftWeightsBytes)
     return "draft_weight_bytes_required";
-  if (!footprint.runtime.laneStatePlannedAllocatedBytes) {
+  if (!footprint.runtime.laneStatePlannedAllocatedBytes &&
+      (footprint.hasGpuDraft || footprint.targetHasRecurrentState)) {
     return "lane_state_bytes_required";
   }
   if (!footprint.runtime.sharedPrefillPlannedAllocatedBytes) {
@@ -324,7 +345,7 @@ evaluateEngineMemoryPlan(const DeviceCapabilities &device,
   breakdown.hardBudgetBytes = EngineMemoryPolicy::hardBudgetBytes(
       breakdown.recommendedWorkingSetBytes, maximumMemoryBytes);
 
-  breakdown.kvPageBytes = model.targetKvLayout.bytesPerModelPage();
+  breakdown.kvPageBytes = model.targetKvLayout.storageBytesPerPage();
   breakdown.fixedRuntimeBytes = model.fixedRuntimeBytes();
   breakdown.dynamicBudgetBytes =
       breakdown.hardBudgetBytes > breakdown.fixedRuntimeBytes

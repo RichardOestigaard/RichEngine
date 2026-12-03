@@ -299,6 +299,20 @@ void testRestoresDraftStateFlag() {
     require(!plan.restoresDraftState, "cold plan claimed a restored draft ring");
 }
 
+void testSparseRopePositionMapping() {
+  const std::vector<uint32_t> sparse{2, 5, 9};
+  require(ropePositionForSparsePositions({}, 17) == 17,
+          "exact prefill did not use identity rope positions");
+  require(ropePositionForSparsePositions(sparse, 0) == 2 &&
+              ropePositionForSparsePositions(sparse, 1) == 5 &&
+              ropePositionForSparsePositions(sparse, 2) == 9,
+          "sparse prompt rows did not use their original positions");
+  require(ropePositionForSparsePositions(sparse, 3) == 10 &&
+              ropePositionForSparsePositions(sparse, 4) == 11 &&
+              ropePositionForSparsePositions(sparse, 10) == 17,
+          "generated rows did not continue after the sparse prompt");
+}
+
 void testInvalidInputs() {
   bool threw = false;
   try {
@@ -333,6 +347,7 @@ int main() {
     testSparseCheckpointWindowsAndShortResume();
     testCheckpointWindowsAcrossSmallDispatches();
     testRestoresDraftStateFlag();
+    testSparseRopePositionMapping();
     testInvalidInputs();
     std::cout << "draft context plan tests passed\n";
     return EXIT_SUCCESS;

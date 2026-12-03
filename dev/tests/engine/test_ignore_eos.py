@@ -7,6 +7,9 @@ from server import protocol as wire
 CHAT = ("/v1/chat/completions", {"messages": [{"role": "user", "content": "Hi"}]})
 COMPLETION = ("/v1/completions", {"prompt": "Hi"})
 IGNORE_EOS = wire.RequestFlag.IGNORE_END_OF_SEQUENCE
+# Requests whose prompt repeats an earlier one arm the n-gram corpus
+# hint (backend._ngram_hint); it is orthogonal to the ignore-eos flag.
+HINTLESS = ~wire.RequestFlag.NGRAM_CORPUS_HINT
 
 
 class IgnoreEosTests(unittest.TestCase):
@@ -30,7 +33,7 @@ class IgnoreEosTests(unittest.TestCase):
                     choice = json.loads(payload)["choices"][0]
                     self.assertEqual(choice["finish_reason"], "length")
         self.assertEqual(
-            [request.frame.flags for request in runtime.requests],
+            [request.frame.flags & HINTLESS for request in runtime.requests],
             [0, 0, IGNORE_EOS] * 2,
         )
 
@@ -84,7 +87,7 @@ class IgnoreEosTests(unittest.TestCase):
                     "POST", CHAT[0], {**CHAT[1], **fields, "ignore_eos": True}
                 )
                 self.assertEqual(status, 200, payload)
-                self.assertEqual(runtime.requests[-1].frame.flags, IGNORE_EOS)
+                self.assertEqual(runtime.requests[-1].frame.flags & HINTLESS, IGNORE_EOS)
                 self.assertEqual(
                     runtime.requests[-1].frame.constraint, wire.ConstraintMode.NONE
                 )

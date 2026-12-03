@@ -103,6 +103,7 @@ FrameType write(Writer &out, const RequestFrame &request) {
   out.u32(request.flags);
   out.u32(request.sharedPrefixTokens);
   out.u32(request.branchBoundaryTokens);
+  out.u32(static_cast<uint32_t>(request.sparsePositions.size()));
   out.words(request.promptTokens);
   for (const ImageSpan &span : request.imageSpans) {
     out.u32(span.offset);
@@ -122,6 +123,7 @@ FrameType write(Writer &out, const RequestFrame &request) {
   }
   out.raw(request.imagePixels);
   out.raw(request.audioMel);
+  out.words(request.sparsePositions);
   out.words(request.scoreTokens);
   return FrameType::Request;
 }

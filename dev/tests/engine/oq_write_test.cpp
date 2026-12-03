@@ -4,6 +4,7 @@
 // token table keeps its native rows — every emitted weight dequantizing to
 // the source's. Runs without Metal: the writers work on plain memory.
 
+#include "DecodeI4b.hpp"
 #include "TestChecks.hpp"
 #include "TestFiles.hpp"
 #include "model/AffinePlan.hpp"
@@ -15,6 +16,7 @@
 #include "model/WeightLayout.hpp"
 
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -125,6 +127,14 @@ Quant makeQuant(uint32_t rows, uint32_t cols, uint32_t bits, uint32_t gs, bool f
 float quantValue(const Quant &q, uint64_t row, uint64_t col) {
   const uint64_t units = q.cols / q.gs;
   return q.scale[row * units + col / q.gs] * float(q.code[row * q.cols + col]) + q.bias[row * units + col / q.gs];
+}
+// The source affine value in real arithmetic. The oQ-i4b transformation is
+// exact when its fp32 correction represents bias + shift * scale exactly;
+// these fixture metas share nearby exponents, so fp32 holds that sum.
+double quantValueExact(const Quant &q, uint64_t row, uint64_t col) {
+  const uint64_t units = q.cols / q.gs;
+  return double(q.scale[row * units + col / q.gs]) * double(q.code[row * q.cols + col]) +
+         double(q.bias[row * units + col / q.gs]);
 }
 
 // One safetensors shard; the JSON header of the tensors added to it.
@@ -304,10 +314,26 @@ std::vector<Segment> segments(const std::vector<uint8_t> &image, const affine::S
   return result;
 }
 
-// The fp32 weight the segment's planes hold at (row, col) — the slot-order
-// bitstream of the oQ formats, AF4's pair words for the legacy one.
-float emittedValue(const std::vector<uint8_t> &image, const Segment &segment, uint32_t row, uint32_t col) {
+// The weight the segment's planes hold at (row, col) — the slot-order
+// bitstream of the oQ formats, AF4's pair words for the legacy one, or
+// RICHENGINE_OQ_I4B's K-major signed nibbles and fp32 scale/correction meta.
+double emittedValue(const std::vector<uint8_t> &image, const Segment &segment, uint32_t row, uint32_t col) {
   const GgufTensorDescriptor &d = segment.descriptor;
+  if (d.type == GGUF_PRIVATE_TYPE_AF4 && (d.reserved & richengine::kGgufDescriptorOqI4b)) {
+    const uint64_t linear = uint64_t(col) * d.outputSize + row;
+    const uint8_t byte = image[segment.plane0 + linear / 2];
+    const uint32_t nibble = linear & 1 ? byte >> 4 : byte & 15;
+    const int signedCode = int(nibble) - (nibble & 8 ? 16 : 0);
+    const uint8_t *at = image.data() + segment.meta + 4 * (uint64_t(col / 64) * d.outputSize + row);
+    uint16_t scaleBits, biasBits;
+    std::memcpy(&scaleBits, at, 2);
+    std::memcpy(&biasBits, at + 2, 2);
+    const float scale = fromBf16(scaleBits);
+    // The kernel's fp32 correction evaluation. Fixture metas make the sum
+    // exact, so this remains the source affine weight in real arithmetic.
+    const float correction = fromBf16(biasBits) + 8.0f * scale;
+    return double(signedCode) * double(scale) + double(correction);
+  }
   const uint32_t groups = d.inputSize / 32;
   const uint8_t *tile = image.data() + segment.plane0 + quant_tile_index(row, col / 32, groups) * d.p0;
   const uint32_t slot = quant_slot(col & 31);
@@ -332,11 +358,20 @@ float emittedValue(const std::vector<uint8_t> &image, const Segment &segment, ui
 
 void requireDescriptor(const Segment &segment, uint32_t format, uint32_t rows, const char *label) {
   const QuantFormat &layout = kQuantFormats[format];
+  const bool direct = format == GGUF_FMT_AF4 && (segment.descriptor.reserved & richengine::kGgufDescriptorOqI4b);
   require(segment.descriptor.type == layout.ggml_type && segment.descriptor.outputSize == rows &&
               segment.descriptor.inputSize == kColumns && segment.descriptor.p0 == layout.plane0_bytes &&
               !segment.descriptor.p1 && !segment.descriptor.plane1Bytes &&
               segment.descriptor.metaBytes == layout.meta_bytes &&
-              segment.descriptor.metaGroups == layout.meta_groups &&
+              segment.descriptor.metaGroups == layout.meta_groups,
+          label);
+  if (direct) {
+    require(segment.descriptor.plane0Bytes == uint64_t(rows) * kColumns / 2 &&
+                segment.descriptor.metaTotalBytes == uint64_t(rows) * (kColumns / 64) * 4,
+            "the oQ-i4b descriptor's plane sizes are inconsistent");
+    return;
+  }
+  require(!segment.descriptor.reserved &&
               segment.descriptor.plane0Bytes == uint64_t(rows) * (kColumns / 32) * layout.plane0_bytes &&
               segment.descriptor.metaTotalBytes == uint64_t(rows) * (kColumns / layout.block_elements) * 4,
           label);
@@ -369,9 +404,15 @@ int main() {
       const Quant *expected[3] = {&fixture.five, &fixture.four, &fixture.eight};
       for (uint32_t s = 0; s < 3; ++s)
         for (uint32_t row = 0; row < 256; ++row)
-          for (uint32_t col = 0; col < kColumns; ++col)
-            require(emittedValue(bytes, segs[s], row, col) == quantValue(*expected[s], row, col),
-                    "the emitted segment's weights differ from the source's");
+          for (uint32_t col = 0; col < kColumns; ++col) {
+            const double emitted = emittedValue(bytes, segs[s], row, col);
+            if (segs[s].descriptor.reserved & richengine::kGgufDescriptorOqI4b)
+              require(emitted == quantValueExact(*expected[s], row, col),
+                      "the oQ-i4b segment's weights differ exactly from the source's");
+            else
+              require(emitted == quantValue(*expected[s], row, col),
+                      "the emitted segment's weights differ from the source's");
+          }
     }
 
     // The 2- and 3-bit section: the oQ2e/oQ2.5e/oQ3e formats' segments.

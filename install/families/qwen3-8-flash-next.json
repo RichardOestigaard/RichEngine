@@ -20,27 +20,29 @@
     "repo": "incoai/Qwen3.8-Flash-Next-DFlash2",
     "base": "dflash2",
     "signature": {
-      "num_hidden_layers": 3,
+      "num_hidden_layers": 5,
       "hidden_size": 2560,
       "vocab_size": 248320,
-      "intermediate_size": 5120,
+      "intermediate_size": 7680,
       "num_attention_heads": 32,
       "num_key_value_heads": 8,
       "head_dim": 128,
-      "rope_parameters.rope_theta": 1000000,
+      "rope_parameters.rope_theta": 10000,
       "layer_types": [
+        "sliding_attention",
+        "sliding_attention",
         "sliding_attention",
         "sliding_attention",
         "sliding_attention"
       ],
       "dflash_config.selector_rank": 256,
       "dflash_config.mask_token_id": 248077,
-      "dflash_config.target_hidden_reduction": "stream_mean",
       "dflash_config.target_layer_ids": [
-        3,
-        17,
-        31,
-        47
+        5,
+        15,
+        25,
+        35,
+        45
       ]
     }
   },
@@ -76,10 +78,11 @@
         248046
       ],
       "capture_layers": [
-        3,
-        17,
-        31,
-        47
+        5,
+        15,
+        25,
+        35,
+        45
       ],
       "experts": 512,
       "experts_per_token": 10,
@@ -102,18 +105,18 @@
     },
     "draft_layout": {
       "kind": "dflash2",
-      "layers": 3,
+      "layers": 5,
       "hidden": 2560,
       "vocabulary": 248320,
       "dynamic": 640,
-      "intermediate": 5120,
+      "intermediate": 7680,
       "selector_rank": 256,
       "kv_heads": 8,
       "head_dim": 128,
       "query_heads": 32,
-      "rotary_theta": 1000000.0,
+      "rotary_theta": 10000.0,
       "block_size": 8,
-      "target_hidden": 10240,
+      "target_hidden": 12800,
       "sliding_window": 2048
     },
     "execution_geometry": {

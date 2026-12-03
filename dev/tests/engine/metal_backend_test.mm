@@ -788,8 +788,8 @@ void dispatchProfilingCoversEveryCommand(const std::string &metallibPath) {
         require(profile.size() == dispatches && timing.gpuSeconds == total,
                 "profiling skipped a dispatch or misreported the command");
     }
-    // A command without event steps profiles as its dispatches do; one with
-    // them is refused.
+    // Event steps profile with their dispatches: the pair below raises the
+    // signal as it runs.
     const std::vector<ComputeDispatch> pair(2, dispatch);
     auto ticket = backend.submitCommandAsync(Command{pair, {}});
     require(ticket.ready() &&
@@ -797,11 +797,15 @@ void dispatchProfilingCoversEveryCommand(const std::string &metallibPath) {
             "a command without event steps was not profiled");
     (void)ticket.wait();
     const EventStep step{1, backend.newSharedEvent(), 1, EventStep::Kind::Signal};
-    rejects([&] { (void)backend.submitCommandAsync(Command{pair, {&step, 1}}); },
-            "does not replay event steps",
-            "profiling replayed a command without its event steps");
+    std::promise<void> signaled;
+    auto signaledFuture = signaled.get_future();
+    step.event.notify(1, [&] { signaled.set_value(); });
+    auto eventful = backend.submitCommandAsync(Command{pair, {&step, 1}});
+    (void)eventful.wait();
+    require(signaledFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+            "profiling dropped a command's event step");
     BackendInstrumentation::setDispatchProfiling(backend, false);
-    require(*value == 5, "profiling did not run each dispatch exactly once");
+    require(*value == 7, "profiling did not run each dispatch exactly once");
     std::cout << "PASS dispatch profiling covers every command\n";
 }
 

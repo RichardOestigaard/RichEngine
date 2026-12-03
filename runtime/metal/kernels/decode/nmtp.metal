@@ -11,26 +11,11 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/abi/Nmtp.h"
 #include "metal/abi/Mtp.h"
+#include "metal/kernels/common/lane_bindings.h"
 
-// One lane's ring buffers (the draft runs one lane per dispatch; the
-// four-way structure stays so a future batched call site can bind them).
-struct NmtpLanes {
-  device bfloat *k0;
-  device bfloat *k1;
-  device bfloat *k2;
-  device bfloat *k3;
-  device bfloat *v0;
-  device bfloat *v1;
-  device bfloat *v2;
-  device bfloat *v3;
-};
-
-inline device bfloat *nmtp_lane_key(thread const NmtpLanes &l, uint lane) {
-  return lane == 0 ? l.k0 : lane == 1 ? l.k1 : lane == 2 ? l.k2 : l.k3;
-}
-inline device bfloat *nmtp_lane_value(thread const NmtpLanes &l, uint lane) {
-  return lane == 0 ? l.v0 : lane == 1 ? l.v1 : lane == 2 ? l.v2 : l.v3;
-}
+// The lanes' ring buffers bind one buffer per physical lane
+// (ops::appendLaneBindings) and select by lane with the width-aware
+// lane_bindings.h macros, like the maxwell MTP draft's kernels.
 
 // The 1024-thread group's sum of a per-thread partial.
 inline float nmtp_group_sum(float v, uint lane, uint sg,
@@ -56,20 +41,18 @@ inline float nmtp_group_sum(float v, uint lane, uint sg,
 kernel void nmtp_ehtoken(device const bfloat *captured [[buffer(0)]],
                          device const bfloat *embed [[buffer(1)]],
                          device const bfloat *hnorm [[buffer(2)]],
-                         device const bfloat *a0 [[buffer(3)]],
-                         device const bfloat *a1 [[buffer(4)]],
-                         device const bfloat *a2 [[buffer(5)]],
-                         device const bfloat *a3 [[buffer(6)]],
-                         device bfloat *eh [[buffer(7)]],
-                         constant NmtpEhTokenParams &p [[buffer(8)]],
+                         RICHENGINE_LANE_BUFFER_ARGS(device const bfloat *, a, 3),
+                         device bfloat *eh
+                             [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+                         constant NmtpEhTokenParams &p
+                             [[buffer(4 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
                          uint row [[threadgroup_position_in_grid]],
                          uint tid [[thread_index_in_threadgroup]],
                          uint lane [[thread_index_in_simdgroup]],
                          uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float partials[32];
   if (row >= p.rows) return;
-  device const bfloat *anchor =
-      row == 0 ? a0 : row == 1 ? a1 : row == 2 ? a2 : a3;
+  device const bfloat *anchor = RICHENGINE_LANE_SELECT(row, a);
   device const bfloat *hidden =
       (p.source ? anchor : captured + ulong(p.sourceBase + row) * p.hidden);
   float acc = 0.0f;
@@ -119,21 +102,15 @@ kernel void nmtp_kv_store(device const bfloat *keys [[buffer(0)]],
                           device const bfloat *values [[buffer(1)]],
                           device const uint *positions [[buffer(2)]],
                           device const uint *retained [[buffer(3)]],
-                          device bfloat *keys0 [[buffer(4)]],
-                          device bfloat *keys1 [[buffer(5)]],
-                          device bfloat *keys2 [[buffer(6)]],
-                          device bfloat *keys3 [[buffer(7)]],
-                          device bfloat *values0 [[buffer(8)]],
-                          device bfloat *values1 [[buffer(9)]],
-                          device bfloat *values2 [[buffer(10)]],
-                          device bfloat *values3 [[buffer(11)]],
-                          constant NmtpKvStoreParams &p [[buffer(12)]],
+                          RICHENGINE_LANE_BUFFER_ARGS(device bfloat *, keys, 4),
+                          RICHENGINE_LANE_BUFFER_ARGS(device bfloat *, values,
+                                                      4 + RICHENGINE_MAXIMUM_BATCH_WIDTH),
+                          constant NmtpKvStoreParams &p
+                              [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
                           uint2 group [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]]) {
   const uint row = group.x, kv = group.y;
   if (row >= p.rows) return;
-  const NmtpLanes rings{keys0, keys1, keys2, keys3,
-                      values0, values1, values2, values3};
   uint batch = row, position = 0;
   if (p.mode == 0) {
     position = positions[batch * p.posStride] - 1 + p.pass;
@@ -144,7 +121,7 @@ kernel void nmtp_kv_store(device const bfloat *keys [[buffer(0)]],
     position = p.startPositions[batch] + pos;
   }
   const uint slot = position % p.ring;
-  device bfloat *kd = nmtp_lane_key(rings, batch) +
+  device bfloat *kd = RICHENGINE_LANE_SELECT(batch, keys) +
                       (ulong(kv) * p.ring + slot) * p.headDim;
   device const bfloat *ks = keys + ulong(row) * p.kvHeads * p.headDim +
                             kv * p.headDim;
@@ -156,7 +133,7 @@ kernel void nmtp_kv_store(device const bfloat *keys [[buffer(0)]],
   }
   device const bfloat *vsrc =
       values + ulong(row) * p.kvHeads * p.headDim + kv * p.headDim + lane * 4;
-  device bfloat *vout = nmtp_lane_value(rings, batch) +
+  device bfloat *vout = RICHENGINE_LANE_SELECT(batch, values) +
       ulong(kv) * p.ring * p.headDim + lane * 4 * p.ring + slot;
   vout[0] = vsrc[0];
   vout[p.ring] = vsrc[1];

@@ -300,7 +300,8 @@ void DSplineDraft::addDecode(
     metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
     const ops::Projection &vocabularyProjection,
     std::span<const uint32_t> cacheLengths,
-    const metal::MetalBuffer &devicePack) const {
+    const metal::MetalBuffer &devicePack,
+    std::span<const uint32_t> /*passLimits*/) const {
   const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth ||
       buffers.persistentKeys.size() != weights_.layout.layers ||
@@ -880,10 +881,10 @@ DSplineDraftWeights loadDSplineDraftWeights(
     DFlashDraftLayout layout, const ops::Projection *vocabularyHead) {
   requireLayout(layout);
   DSplineDraftWeights result =
-      std::holds_alternative<std::reference_wrapper<DSplineCheckpointLoader>>(
+      std::holds_alternative<std::reference_wrapper<DraftCheckpointLoader>>(
           files)
           ? readDraft(backend,
-                      std::get<std::reference_wrapper<DSplineCheckpointLoader>>(
+                      std::get<std::reference_wrapper<DraftCheckpointLoader>>(
                           files)
                           .get(),
                       layout)

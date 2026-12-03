@@ -178,18 +178,18 @@ class DFlash2Layout:
     head pattern as DraftLayout's do; dynamic is hidden // 4, which
     requireLayout enforces."""
 
-    layers: int = 3
+    layers: int = 5
     hidden: int = 2560
     vocabulary: int = 248320
     dynamic: int = 640
-    intermediate: int = 5120
+    intermediate: int = 7680
     selector_rank: int = 256
     kv_heads: int = 8
     head_dim: int = 128
     query_heads: int = 32
-    rotary_theta: float = 1_000_000.0
+    rotary_theta: float = 10_000.0
     block_size: int = 8
-    target_hidden: int = 10240
+    target_hidden: int = 12800
     sliding_window: int = 2048
 
     @property
@@ -289,7 +289,7 @@ class Qwen4ExpLayout:
     full_attention_period: int = 4
     mask_token: int = 248077
     stop_tokens: tuple = (248044, 248046)
-    capture_layers: tuple = (3, 17, 31, 47)
+    capture_layers: tuple = (5, 15, 25, 35, 45)
     experts: int = 512
     experts_per_token: int = 10
     expert_intermediate_size: int = 640

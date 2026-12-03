@@ -257,6 +257,40 @@ inline void dspark_markov_edges(
   }
 }
 
+// Helper-simdgroup prefetch for the fused Markov walks. The candidate rows a
+// position scores depend only on that position's shard ids, fixed before the
+// first pick, so the walk's serial predecessor chain does not gate them. In
+// the one-simdgroup dispatch the same loads issue one position at a time deep
+// inside the dependent pick chain — the kernel's dozen-plus positions cost a
+// DRAM round trip each. When the dispatch runs wide, the simdgroups past the
+// walking one sweep every position's candidate rows in parallel instead,
+// turning the serialized latency chain into parallel streams. The touches
+// write nothing and the walking simdgroup's own loads, order and arithmetic
+// are unchanged bit for bit; volatile keeps the touch loads live.
+inline void dspark_markov_prefetch(
+    device const uint *partial_ids, device const bfloat *markov_w2,
+    constant SelectorBatchParams &params, uint batch, uint lane,
+    uint simd_group) {
+  constexpr ulong Positions = RICHENGINE_DRAFT_PROPOSAL_TOKENS;
+  constexpr uint Pool = RICHENGINE_DSPARK_POOL;
+  constexpr uint Helpers = 7 * 32;
+  const uint tid = (simd_group - 1) * 32 + lane;
+  const uint rank = params.rank;
+  for (uint position = 0; position < Positions; ++position) {
+    const uint row = batch * Positions + position;
+    for (uint slot = tid; slot < Pool; slot += Helpers) {
+      const uint candidate =
+          min(partial_ids[row * Pool + slot], params.vocabulary - 1u);
+      // One touch per 128-byte line of the candidate's row: bf16 elements,
+      // sixty-four to a line.
+      device volatile const bfloat *bias =
+          markov_w2 + ulong(candidate) * rank;
+      for (uint d = 0; d < rank; d += 64)
+        static_cast<void>(bias[d]);
+    }
+  }
+}
+
 // One simdgroup per lane walks a DSpark draft's proposal positions in order:
 // each position's score is its pool slot's shard score plus the edge the
 // parallel edge-table pass scored for the previously chosen slot — the
@@ -379,10 +413,16 @@ kernel void draft_select_dspark_markov(
     device const uint *draft_input [[buffer(8)]],
     constant SelectorBatchParams &params [[buffer(9)]],
     uint batch [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
   constexpr ulong Positions = RICHENGINE_DRAFT_PROPOSAL_TOKENS;
   constexpr uint Pool = RICHENGINE_DSPARK_POOL;
   constexpr uint Owned = Pool / 32;
+  if (simd_group) {
+    dspark_markov_prefetch(partial_ids, markov_w2, params, batch, lane,
+                           simd_group);
+    return;
+  }
   const bool sampling = (params.sampling_mask & (1u << batch)) != 0;
   const float temperature = sampling ? params.temperature[batch] : 1.0f;
   uint predecessor_index = 0;
@@ -675,10 +715,16 @@ kernel void draft_select_dspark_markov_tree(
     device const bfloat *markov_w2 [[buffer(10)]],
     constant SelectorBatchParams &params [[buffer(11)]],
     uint batch [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
   constexpr ulong Positions = RICHENGINE_DRAFT_PROPOSAL_TOKENS;
   constexpr uint Pool = RICHENGINE_DSPARK_POOL;
   constexpr uint Owned = Pool / 32;
+  if (simd_group) {
+    dspark_markov_prefetch(partial_ids, markov_w2, params, batch, lane,
+                           simd_group);
+    return;
+  }
   // The comb splits the node stride in halves: chain nodes lead it, one leaf
   // per leading position follows.
   constexpr uint ChainRows = RICHENGINE_TREE_VERIFY_NODES / 2;

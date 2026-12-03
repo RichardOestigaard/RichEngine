@@ -151,7 +151,7 @@ class BuildIdentityTests(unittest.TestCase):
         makefile = (build_identity.ROOT / "Makefile").read_text()
         test_makefile = (build_identity.ROOT / "dev/native.mk").read_text()
         self.assertIn(
-            "$(ENGINE_MAIN_OBJECT): runtime/main.mm $(BUILD_ID_HEADER)", makefile
+            "$(DISPATCH_OBJECT): runtime/dispatch.mm $(BUILD_ID_HEADER)", makefile
         )
         self.assertIn("-include $(BUILD_ID_HEADER)", makefile)
         self.assertIn("verify-build-identity", test_makefile)
@@ -159,7 +159,7 @@ class BuildIdentityTests(unittest.TestCase):
 
 class CompileConfigurationTests(unittest.TestCase):
     FLAG_SETS = (
-        ("ENGINE_CXXFLAGS", "engine/engine/wire/Status.o"),
+        ("ENGINE_CXXFLAGS", "engine/wire/Status.o"),
         ("PROD_METALFLAGS", "metal/shared/rope.air"),
         ("ENGINE_TEST_CXXFLAGS", "engine-tests/operator-tuning"),
         ("TEST_METALFLAGS", "engine-tests/metal-backend.air"),
@@ -345,7 +345,10 @@ class CompileConfigurationTests(unittest.TestCase):
                 residency_source,
                 removed_source,
                 removed_header,
-                Path("runtime/engine/wire/Status.cpp"),
+                # gpu_dispatch.metal joins the test library's inputs
+                # (dev/native.mk), so metal-backend.metallib needs it too.
+                kernel_root / "shared/gpu_dispatch.metal",
+                Path("runtime/wire/Status.cpp"),
                 Path("dev/tests/engine/metal_backend_test.metal"),
             ):
                 path = root / relative
@@ -360,7 +363,7 @@ class CompileConfigurationTests(unittest.TestCase):
             ]
             library = str(build / "richengine.metallib")
             attention = str(build / "engine-tests/q8-attention.metallib")
-            native = str(build / "engine/engine/wire/Status.o")
+            native = str(build / "engine/wire/Status.o")
             unrelated = str(build / "engine-tests/metal-backend.metallib")
             targets = (library, attention, native, unrelated)
             production_airs = {
@@ -369,7 +372,12 @@ class CompileConfigurationTests(unittest.TestCase):
                     / "metal"
                     / source.relative_to(kernel_root).with_suffix(".air")
                 )
-                for source in (*paged_sources, residency_source, removed_source)
+                for source in (
+                    *paged_sources,
+                    residency_source,
+                    removed_source,
+                    kernel_root / "shared/gpu_dispatch.metal",
+                )
             }
             test_airs = {
                 str(

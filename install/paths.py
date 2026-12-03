@@ -87,6 +87,8 @@ def models_root(override=None) -> tuple[Path, str]:
 RUNTIME = DATA / "runtime" if PACKAGED else ROOT / "build/runtime"
 PYTHON = ROOT / ("python/bin/python3" if PACKAGED else ".venv/bin/python")
 BINARY = ROOT / ("engine/richengine" if PACKAGED else "build/richengine")
+# The opt-in width-eight sibling. It is never the default binary.
+WIDTH8_BINARY = ROOT / ("engine/w8/richengine" if PACKAGED else "build-w8/richengine")
 # The autotune's kernel pass: the dev/tuning measurement harness shipped
 # beside the engine (Makefile's TUNE_TOOL).
 TUNE_BINARY = ROOT / ("engine/richengine-tune" if PACKAGED else "build/richengine-tune")

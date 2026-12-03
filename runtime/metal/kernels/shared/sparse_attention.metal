@@ -123,13 +123,13 @@ inline RichSparseList richengine_sparse_list(device const uint *lists, device co
       device bfloat *queries [[buffer(0)]],                                    \
       device bfloat *partials [[buffer(1)]],                                   \
       device float *statistics [[buffer(2)]],                                  \
-      device const RichKvPage *page_table0 [[buffer(3)]],                      \
-      device const RichKvPage *page_table1 [[buffer(4)]],                      \
-      device const RichKvPage *page_table2 [[buffer(5)]],                      \
-      device const RichKvPage *page_table3 [[buffer(6)]],                      \
-      device const uint *lists [[buffer(7)]],                                  \
-      device const uint *counts [[buffer(8)]],                                 \
-      constant RichVerifyAttentionParams *params [[buffer(9)]],                \
+      RICHENGINE_LANE_BUFFER_ARGS(device const RichKvPage *, page_table, 3),   \
+      device const uint *lists                                               \
+          [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                     \
+      device const uint *counts                                              \
+          [[buffer(4 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                     \
+      constant RichVerifyAttentionParams *params                             \
+          [[buffer(5 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                     \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     constexpr uint Rows = RichSparseTileRows;                                  \
@@ -162,8 +162,7 @@ inline RichSparseList richengine_sparse_list(device const uint *lists, device co
     richengine_sparse_attention_tile<Heads, Group, Rows, CacheElement, HeadDim,          \
                                      Accumulator>(                                      \
         queries + offset,                                                    \
-        RICHENGINE_LANE_BINDING(batch, page_table0, page_table1, page_table2,  \
-                                page_table3),                                  \
+        RICHENGINE_LANE_SELECT(batch, page_table),                                  \
         lane.kv, kv_head, first_position, active_rows, list.entries,           \
         list.count, lane.split_count, split, partials, statistics, slot,       \
         lane.score_scale, scratch, thread_index);                              \
@@ -184,6 +183,63 @@ SPARSE_VERIFY_SPLIT(verify_attention_bf16_sparse_k4q4d128_a16, 4, 4, bfloat, 128
 SPARSE_VERIFY_SPLIT(verify_attention_q8_sparse_k4q8d128_a16, 4, 8, int8_t, 128, bfloat, 1)
 SPARSE_VERIFY_SPLIT(verify_attention_bf16_sparse_k4q8d128_a16, 4, 8, bfloat, 128, bfloat, 1)
 #undef SPARSE_VERIFY_SPLIT
+
+
+// Tree-verify sparse splits: the chain tile's block lists plus the lane's
+// filtered ancestor masks. The masks disambiguate sibling rows inside a
+// speculative block, whose physical slot order differs from its path depth.
+#define SPARSE_VERIFY_TREE_SPLIT(Name, Heads, Group, CacheElement, HeadDim)   \
+  kernel void Name(                                                            \
+      device bfloat *queries [[buffer(0)]],                                    \
+      device bfloat *partials [[buffer(1)]],                                   \
+      device float *statistics [[buffer(2)]],                                  \
+      RICHENGINE_LANE_BUFFER_ARGS(device const RichKvPage *, page_table, 3),   \
+      device const uint *lists                                               \
+          [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                     \
+      device const uint *counts                                              \
+          [[buffer(4 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                     \
+      device const uint *tree_masks                                          \
+          [[buffer(5 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                     \
+      constant RichVerifyAttentionParams *params                             \
+          [[buffer(6 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                     \
+      uint3 group [[threadgroup_position_in_grid]],                            \
+      uint thread_index [[thread_index_in_threadgroup]]) {                     \
+    constexpr uint Rows = RichSparseTileRows;                                  \
+    threadgroup RichSparseScratch<CacheElement, Rows * Group, HeadDim> scratch;         \
+    const uint row_tiles = (params[0].row_capacity + Rows - 1) / Rows;         \
+    const uint batch = group.z / row_tiles, tile = group.z % row_tiles;        \
+    constant RichVerifyAttentionParams &lane = params[batch];                  \
+    const uint kv_head = group.x, split = group.y;                             \
+    const uint first_row = tile * Rows;                                        \
+    if (!richengine_verify_attention_contract_valid(lane) ||                   \
+        kv_head >= Heads || split >= lane.split_count ||                       \
+        first_row >= lane.active_rows)                                         \
+      return;                                                                  \
+    const uint active_rows = min(Rows, lane.active_rows - first_row);          \
+    const uint first_position = lane.committed_tokens + first_row;             \
+    constexpr ulong group_stride =                                             \
+        ulong(RICHENGINE_VERIFY_CHUNK_STRIDE) * Group * HeadDim;               \
+    const ulong offset =                                                       \
+        (ulong(batch) * Heads + kv_head) * group_stride +                      \
+        ulong(first_row) * Group * HeadDim;                                    \
+    const ulong slot =                                                         \
+        ((ulong(batch) * Heads + kv_head) * row_tiles + tile) *                \
+            lane.slot_splits + split;                                          \
+    const RichSparseList list = richengine_sparse_list(                        \
+        lists, counts, lane.block_stride, lane.block_list + tile,              \
+        first_position, active_rows);                                          \
+    richengine_sparse_attention_tile<Heads, Group, Rows, CacheElement,         \
+                                     HeadDim, float>(                          \
+        queries + offset, RICHENGINE_LANE_SELECT(batch, page_table),           \
+        lane.kv, kv_head, first_position, active_rows, list.entries,           \
+        list.count, lane.split_count, split, partials, statistics, slot,       \
+        lane.score_scale, scratch, thread_index,                               \
+        tree_masks + ulong(batch) * lane.row_capacity + first_row,             \
+        lane.committed_tokens);                                                \
+  }
+SPARSE_VERIFY_TREE_SPLIT(verify_tree_attention_q8_sparse_kv2_g12, 2, 12, int8_t, RICHENGINE_KV_HEAD_DIMENSION)
+SPARSE_VERIFY_TREE_SPLIT(verify_tree_attention_bf16_sparse_kv2_g12, 2, 12, bfloat, RICHENGINE_KV_HEAD_DIMENSION)
+#undef SPARSE_VERIFY_TREE_SPLIT
 
 // Combines the splits that took entries of the lane tile's list: the same
 // lane-tile decode as the split, one threadgroup per fused row. PerHead

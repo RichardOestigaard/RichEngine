@@ -68,7 +68,6 @@ class RequestContractTests(unittest.TestCase):
             ({"temperature": 5}, "temperature must be"),
             ({"seed": -1}, "seed must be"),
             ({"priority": "urgent"}, "priority must be"),
-            ({"n": 2}, "n and logprobs"),
         )
         # The valid request shows that the PDF otherwise reaches the renderer.
         for fields, message in (*invalid, ({}, rendering)):

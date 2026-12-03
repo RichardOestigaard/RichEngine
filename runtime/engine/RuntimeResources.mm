@@ -1,6 +1,7 @@
 #include "engine/RuntimeResources.hpp"
 #include "AwakeClock.hpp"
 #include "Checked.hpp"
+#include "ModelPolicy.hpp"
 #include "engine/cache/DiskLabels.hpp"
 #include "engine/Engine.hpp"
 #include "engine/StartupLog.hpp"
@@ -14,6 +15,8 @@
 
 #include <array>
 #include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <iomanip>
 #include <limits>
 #include <optional>
@@ -38,6 +41,57 @@ static_assert(model::ExecutionLimits::draftRingCapacity ==
               RICHENGINE_DRAFT_SLIDING_WINDOW);
 static_assert(model::ExecutionLimits::speculativeScratchTokens ==
               RICHENGINE_SPECULATIVE_SCRATCH_TOKENS);
+
+bool packedWindowKvEnabled() noexcept {
+  const char *value = std::getenv("RICHENGINE_PACKED_WINDOW_KV");
+  return value && *value && std::strcmp(value, "0") != 0;
+}
+
+// The serving cache's default RAM allowance for composite states. Qwen4Exp
+// states are about 116 MiB, so this keeps roughly four resumable points plus
+// their one-publication allocation runway instead of letting every unique
+// request grow the process. RICHENGINE_STATE_CACHE_BYTES is a decimal byte
+// count; zero means unlimited, and a malformed value keeps the default.
+constexpr uint64_t kDefaultStateCacheBytes = 512 * kMiB;
+
+uint64_t configuredStateCacheBytes() noexcept {
+  const char *text = std::getenv("RICHENGINE_STATE_CACHE_BYTES");
+  if (!text || !*text)
+    return kDefaultStateCacheBytes;
+  uint64_t value = 0;
+  for (const char *digit = text; *digit; ++digit) {
+    if (*digit < '0' || *digit > '9')
+      return kDefaultStateCacheBytes;
+    const uint64_t place = static_cast<uint64_t>(*digit - '0');
+    if (value > (std::numeric_limits<uint64_t>::max() - place) / 10)
+      return kDefaultStateCacheBytes;
+    value = value * 10 + place;
+  }
+  return value;
+}
+
+// The storage layout the prototype uses. The model's attention mask moves
+// sliding layers out of the base component only behind the explicit gate:
+// persistent KV slots still use the linear format, and unit eviction is not
+// complete yet.
+[[nodiscard]] kv::Layout runtimeTargetKvLayout(
+    const model::ModelDescriptor &model, kv::Format format) {
+  kv::Layout layout = model.targetKvLayout;
+  layout.format = format;
+  if (!packedWindowKvEnabled())
+    return layout;
+  layout.windowedLayers = model.target.slidingAttentionOrdinalMask();
+  if (!layout.windowedLayers)
+    return layout;
+  // TargetLayout::kvLayout deliberately leaves the pool window at zero;
+  // per-layer kernel layouts derive their masks in TargetModelGeometry.
+  // Packed storage needs the window here only for its unit geometry.
+  layout.windowTokens = model.target.slidingWindowTokens;
+  if (!layout.packedWindowGeometryValid())
+    throw std::invalid_argument(
+        "packed-window KV requires uniform unindexed sliding layers");
+  return layout;
+}
 
 std::string errorText(RuntimeResourceStage stage, std::string_view message,
                       std::string_view budgetDescription) {
@@ -399,8 +453,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     // them the plan needs at least the runtime reserves, one lane's state,
     // the KV runway and any disk tier state staging; the full plan below adds
     // the arenas.
-    kv::Layout kvLayout = config.model.targetKvLayout;
-    kvLayout.format = config.kvFormat;
+    kv::Layout kvLayout = runtimeTargetKvLayout(config.model, config.kvFormat);
     uint64_t fixedBytes = 0;
     for (const uint64_t bytes :
          {model::modelWeightBytes(config.modelRoot, config.model, config.preferBlockWeights),
@@ -459,14 +512,26 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                                 error.what(), deviceStatusJson(device));
   }
 
+  // Memory planning must size the arenas with the same merged policy the
+  // runtime later allocates with: install the loaded descriptor's maker
+  // tuning now, before ExecutionPlans or plannedRuntimeMemory consult
+  // modelPolicy(). A maker-promoted knob the env-only default slot misses
+  // (prefillFastInt8) otherwise plans small while the arena allocates large,
+  // and the startup memory audit fails. Runtime's ctor re-installs the
+  // identical resolution; a serving process binds one model either way.
+  model::installModelPolicy(package.descriptor.tuning);
+
   // One plan owner is used both before allocation and during encoding. The
   // engine lends it to model execution without inspecting its plans.
   ops::ExecutionPlans operators(device, config.moeUnionCap,
                                 package.descriptor.family,
                                 package.descriptor.name);
+  const kv::Layout targetKvLayout =
+      runtimeTargetKvLayout(package.descriptor, config.kvFormat);
   model::ModelMemoryPlan modelMemoryPlan;
   try {
-    modelMemoryPlan = model::plannedRuntimeMemory(device, package, operators, config.kvFormat);
+    modelMemoryPlan = model::plannedRuntimeMemory(device, package, operators,
+                                                  config.kvFormat, targetKvLayout);
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(
         RuntimeResourceStage::MemoryPlanning,
@@ -477,17 +542,19 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
   // FFN's Neural Engine split.
   const auto planMemory = [&](uint64_t aneFfnBytes) {
     ModelMemoryFootprint footprint{
-        package.targetActualAllocatedBytes(),
+        package.targetPlannedAllocatedBytes(),
         package.draftActualAllocatedBytes(),
         package.visionActualAllocatedBytes(),
         modelMemoryPlan,
         package.descriptor.draft.kind != model::DraftKind::Null,
         stateStagingBytes,
         aneFfnBytes,
+        package.stateLayout().target.cellBytes() > 0,
     };
     ModelMemoryProfile modelProfile{
         package.name(), package.maximumContextTokens(),
-        package.targetKvLayout(config.kvFormat), footprint};
+        targetKvLayout, footprint,
+        package.descriptor.target.slidingWindowTokens};
     return evaluateEngineMemoryPlan(device, modelProfile, config.maximumMemoryBytes);
   };
   EngineMemoryPlanResult planResult = planMemory(0);
@@ -503,7 +570,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
     cacheIdentity = makeRuntimeCacheIdentity(
         package.manifestFingerprintSha256,
         package.targetManifestFingerprint(), config.buildId,
-        package.targetKvLayout(config.kvFormat), package.weightLayout);
+        targetKvLayout, package.weightLayout);
   } catch (const std::exception &error) {
     throw RuntimeResourcesError(RuntimeResourceStage::ModelLoading,
                                 error.what(), memoryPlan.toStatusJson(),
@@ -539,9 +606,10 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
         (budget.hardBudgetBytes + budget.kvExtentBytes - 1) / budget.kvExtentBytes,
         std::numeric_limits<uint32_t>::max() / budget.kvExtentPages);
     auto kvPages = std::make_unique<kv::PageStorage>(
-        *backend, memoryGovernor->allocationAdmission(), package.targetKvLayout(config.kvFormat),
+        *backend, memoryGovernor->allocationAdmission(), targetKvLayout,
         static_cast<uint32_t>(poolExtents * budget.kvExtentPages), budget.kvExtentPages);
-    auto kvPool = std::make_unique<KvPool>(*kvPages, model::ExecutionLimits::warmupKvPages);
+    auto kvPool = std::make_unique<KvPool>(
+        *kvPages, model::ExecutionLimits::warmupKvPages * targetKvLayout.blockPages());
     // A persistent tier keeps its files in a cache directory of its own.
     // When another process holds it or it cannot be used, the tier keeps
     // temporary files, as without one.
@@ -580,7 +648,9 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
                    error.what(), dim(")."));
       }
     }
-    auto cache = std::make_unique<engine::Cache>(*kvPool, kvTier.get(), diskBudget);
+    auto cache = std::make_unique<engine::Cache>(
+        *kvPool, kvTier.get(), diskBudget, targetKvLayout.windowUnitPages(),
+        targetKvLayout.windowPages(), configuredStateCacheBytes());
 
     if (stateStorage->actualAllocatedBytes() != 0) {
       throw std::runtime_error("lane state was allocated eagerly");

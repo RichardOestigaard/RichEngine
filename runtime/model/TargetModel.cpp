@@ -3,7 +3,7 @@
 #include "model/TargetLayerEncoder.hpp"
 #include "model/ModelRegistry.hpp"
 #include "Tuning.hpp"
-#include "model/ModelPolicy.hpp"
+#include "ModelPolicy.hpp"
 
 #include "metal/abi/GDN.h"
 #include "metal/abi/Gguf.h"
@@ -80,6 +80,7 @@ TargetModelGeometry commonGeometry(const TargetLayout &layout) {
   result.attentionQkNorm = layout.attentionQkNorm;
   result.moeSharedExpert = layout.moeSharedExpert;
   result.moeUngatedExperts = layout.moeUngatedExperts;
+  result.moeSharedExpertUnitWeight = layout.moeSharedExpertUnitWeight;
   result.sharedIntermediateSize = layout.sharedIntermediateSize;
   result.moeRoutedScale = layout.moeRoutedScale ? layout.moeRoutedScale : 1.0F;
   result.moeLatentSize = layout.moeLatentSize;
@@ -565,10 +566,12 @@ std::vector<metal::MetalBuffer> TargetModel::addPrefill(
   }
   std::vector<PrefillStep> steps;
   steps.reserve(chunks.size());
+  uint32_t prefillStepIndex = 0;
   for (const TargetModelPrefillChunk &chunk : chunks) {
     PrefillStep &step =
         steps.emplace_back(PrefillStep{graph, chunk.buffers, chunk.sequences,
                                        chunk.rows, kvLayers});
+    step.stepIndex = prefillStepIndex++;
     // The pass inputs routed to the active layer encoder (the
     // DiffusionGemma encoder's per-layer scalars); its beginPrefill
     // replaces the seed with its own state record.
@@ -665,6 +668,12 @@ std::vector<metal::MetalBuffer> TargetModel::addPrefill(
       const metal::MetalBuffer output = step.buffers.hidden[(index & 1) ^ 1];
       layerOutputs[at] =
           encoder_->addPrefillLayer(step, index, input, output);
+      // qwen4exp's end hook reads the hyper-connection streams, which are
+      // encoder scratch shared by packed steps. Run it before the next
+      // step's final layer can overwrite those streams. Only qwen4exp
+      // implements this hook today, so other targets keep their no-op.
+      if (!prefillLimit && index + 1 == geometry_.layers)
+        encoder_->endPrefillStep(step);
     }
     if (layerStatsEnabled && layerStatsCapture_.buffer) {
       const uint32_t rowsCap = layerStatsCapture_.rowsCap;
@@ -707,9 +716,11 @@ std::vector<metal::MetalBuffer> TargetModel::addPrefill(
   for (PrefillStep &step : steps) {
     if (!prefillLimit)
       requireLayerPartition(geometry_, step.gdnLayer, step.attentionLayer);
-    outputs.push_back(
+    metal::MetalBuffer headInput =
         step.buffers.hidden[(prefillLimit ? prefillLimit : geometry_.layers) &
-                            1]);
+                            1];
+    if (!prefillLimit) encoder_->endPrefill(step, headInput);
+    outputs.push_back(std::move(headInput));
   }
   return outputs;
 }
@@ -759,6 +770,9 @@ metal::MetalBuffer TargetModel::addPrefillMixer(PrefillStep &step, const Attenti
     const metal::MetalBuffer attentionRows = backend_.view(b.fullAttention, sequence.queryOffset, queryBytes);
     const metal::MetalBuffer keys = backend_.view(b.chunkKeys, sequence.kvOffset, kvBytes);
     const metal::MetalBuffer values = backend_.view(b.chunkValues, sequence.kvOffset, kvBytes);
+    const metal::MetalBuffer componentTable =
+        geometry_.kvLayout.windowed(layer) ? sequence.windowPageTable
+                                           : sequence.pageTable;
     // A NoPE target's rope tensors are unallocated: the compiled core has
     // zero rotary pairs and never reads them, so any live buffer binds.
     const metal::MetalBuffer ropeCos =
@@ -770,7 +784,8 @@ metal::MetalBuffer TargetModel::addPrefillMixer(PrefillStep &step, const Attenti
     ops::PagedAttention::addPrefillProjection(
         step.graph, u16(b.fullPacked, geometry_.packedFullWidth), mixer.queryNorm, mixer.keyNorm,
         ropeCos, ropeSin, queries, keys, values,
-        sequence.rows, sequence.attentionStride, geometry_.attentionQueryHeads, geometry_.kvLayout);
+        sequence.rows, sequence.attentionStride, geometry_.attentionQueryHeads,
+        geometry_.kvLayout, geometry_.attentionQueryGate);
     if (std::getenv("RICHENGINE_VERIFY_DUMP2")) {
       auto fnv = [](const void *p, size_t n) {
         const auto *b = static_cast<const unsigned char *>(p);
@@ -785,24 +800,33 @@ metal::MetalBuffer TargetModel::addPrefillMixer(PrefillStep &step, const Attenti
               (unsigned long long)fnv(keys.contents(), keys.sizeBytes()),
               (unsigned long long)fnv(values.contents(), values.sizeBytes()));
     }
-    ops::PagedAttention::addPrefillStore(step.graph, step.kvLayers[layer], keys, values, sequence.pageTable,
+    ops::PagedAttention::addPrefillStore(step.graph, step.kvLayers[layer], keys, values, componentTable,
                                          sequence.chunk, geometry_.kvLayout);
     ops::PagedAttention::addPrefill(
         step.graph, step.kvLayers[layer], queries, attentionRows, b.attentionPartials, b.attentionStatistics,
-        sequence.pageTable, sequence.chunk, step.attention[index], {},
+        componentTable, sequence.chunk, step.attention[index], {},
         geometry_.layerDuoPolicy(layer));
     const metal::MetalBuffer hiddenRows =
         u16(b.attentionHidden, geometry_.attentionWidth);
     if (geometry_.attentionQueryGate) {
-      // The sums-emitting gate writes the out-projection's input sums beside
-      // the gated rows; the mixer output needs no sums pass of its own.
-      ops::PagedAttention::addPrefillGateSums(
-          step.graph, u16(b.fullPacked, geometry_.packedFullWidth),
-          attentionRows, hiddenRows,
-          prefillSums(backend_, b.projectionSums, sequence.rowBegin,
-                      sequence.rows, geometry_.attentionWidth),
-          sequence.rows, sequence.attentionStride,
-          geometry_.attentionQueryHeads, geometry_.kvLayout);
+      if (mixer.outputProjection.layout() == ops::WeightLayout::Affine64) {
+        // The sums-emitting gate writes the Affine64 out-projection's input
+        // sums beside the gated rows; the mixer output needs no sums pass.
+        ops::PagedAttention::addPrefillGateSums(
+            step.graph, u16(b.fullPacked, geometry_.packedFullWidth),
+            attentionRows, hiddenRows,
+            prefillSums(backend_, b.projectionSums, sequence.rowBegin,
+                        sequence.rows, geometry_.attentionWidth),
+            sequence.rows, sequence.attentionStride,
+            geometry_.attentionQueryHeads, geometry_.kvLayout);
+      } else {
+        // Block-quantized out-projections read no affine input sums.
+        ops::PagedAttention::addPrefillGate(
+            step.graph, u16(b.fullPacked, geometry_.packedFullWidth),
+            attentionRows, hiddenRows, sequence.rows,
+            sequence.attentionStride, geometry_.attentionQueryHeads,
+            geometry_.kvLayout, true);
+      }
     } else {
       // The no-gate targets gather the attention rows into the out-
       // projection's input; its affine sums are the generic pass.
@@ -912,9 +936,11 @@ void TargetModel::addVerify(
     std::span<const RichKvLayer> kvLayers,
     std::span<const kv::ChunkedPrefillParams> chunks, uint32_t lanes,
     bool tree, std::span<const uint32_t> liveRows, uint32_t liveNodes,
-    uint32_t verifyStride, const ops::GdnTapeLanes *tapeLanes) const {
+    uint32_t verifyStride, const ops::GdnTapeLanes *tapeLanes,
+    std::span<const uint64_t> requestIds) const {
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth || chunks.size() != lanes ||
       (!liveRows.empty() && liveRows.size() != lanes) ||
+      (!requestIds.empty() && requestIds.size() != lanes) ||
       !verifyStride || verifyStride > ExecutionLimits::targetVerifyRows ||
       kvLayers.size() != geometry_.kvLayout.attentionLayers ||
       buffers.gdnPacked.size() != geometry_.stateLayout.layers ||
@@ -938,7 +964,7 @@ void TargetModel::addVerify(
       tree ? uint32_t{RICHENGINE_TREE_VERIFY_NODES}
            : verifyStride;
   const uint32_t rows = lanes * rowCapacity;
-  const uint32_t planLanes = tree ? 2 * lanes : lanes;
+  const uint32_t planLanes = lanes;
   std::array<uint32_t, ExecutionLimits::maximumBatchWidth> histories{};
   for (uint32_t lane = 0; lane < lanes; ++lane)
     histories[lane] = chunks[lane].committed_tokens;
@@ -950,6 +976,7 @@ void TargetModel::addVerify(
   step.rowCapacity = rowCapacity;
   step.tree = tree;
   step.liveRows = liveRows;
+  step.requestIds = requestIds;
   step.liveNodes = liveNodes;
   if (geometry_.ffnKind == FfnKind::SparseMoe)
     step.moe = operators_.moeDecode(geometry_.moeShape(), planLanes,
@@ -984,6 +1011,7 @@ void TargetModel::addVerify(
   const metal::MetalBuffer headInput =
       layerLimit ? buffers.hidden[layerLimit & 1]
                  : buffers.hidden[geometry_.layers & 1];
+  if (!layerLimit) encoder_->endVerify(step, headInput);
   addHeadBatch(graph, headInput, buffers.finalHidden, buffers.logits, planLanes,
                buffers.linearScratch, &buffers,
                tree ? uint32_t{RICHENGINE_TREE_VERIFY_NODES} : verifyStride);
@@ -1015,7 +1043,7 @@ metal::MetalBuffer TargetModel::addVerifyMixer(VerifyStep &step, const Attention
   ops::PagedAttention::addVerifyProjection(step.graph, b.fullPacked, mixer.queryNorm, mixer.keyNorm, ropeCos,
                                            ropeSin, b.fullQueries, b.chunkKeys[layer], b.chunkValues[layer],
                                            geometry_.attentionQueryHeads, geometry_.kvLayout, step.lanes,
-                                           step.rowCapacity);
+                                           step.rowCapacity, geometry_.attentionQueryGate);
   const ops::LinearPlan outputPlan =
       linear.decodePlan(mixer.outputProjection, step.planLanes, ops::LinearEpilogue::Residual, nullptr, step.rowCapacity);
   ops::PreparedInput hidden;
@@ -1030,11 +1058,14 @@ metal::MetalBuffer TargetModel::addVerifyMixer(VerifyStep &step, const Attention
        // verify_attention_reduce_gather_* exists for hd128 and hd64 only.
        (!step.tree && (geometry_.attentionHeadDimension == 128 ||
                        geometry_.attentionHeadDimension == 64)));
+  const auto &componentTables = geometry_.kvLayout.windowed(layer)
+      ? b.windowPageTables
+      : b.pageTables;
   if (fusedReduce) {
     ops::PagedAttention::addVerify(step.graph, step.kvLayers[layer],
                                    {b.chunkKeys[layer], b.chunkValues[layer], b.fullQueries,
                                     b.attentionPartials, b.attentionStatistics, b.fullAttention,
-                                    b.pageTables, b.treeMasks},
+                                    componentTables, b.treeMasks},
                                    step.chunks, step.attention,
                                    geometry_.attentionQueryGate
                                        ? b.fullPacked
@@ -1044,7 +1075,7 @@ metal::MetalBuffer TargetModel::addVerifyMixer(VerifyStep &step, const Attention
   } else {
     ops::PagedAttention::addVerify(step.graph, step.kvLayers[layer],
                                    {b.chunkKeys[layer], b.chunkValues[layer], b.fullQueries, b.attentionPartials,
-                                    b.attentionStatistics, b.fullAttention, b.pageTables, b.treeMasks},
+                                    b.attentionStatistics, b.fullAttention, componentTables, b.treeMasks},
                                    step.chunks, step.attention, {}, {}, {}, false,
                                    geometry_.layerDuoPolicy(layer));
     hidden = ops::PagedAttention::addVerifyGate(
@@ -1153,17 +1184,21 @@ void TargetModel::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hi
   // decode_head_argmax_q4, which argmaxes its logits tiles in-kernel and
   // writes partials the sampling reduce turns into tokens — the fp32 logits
   // buffer is never touched on an all-greedy chain-verify step.
+  const bool replacedFinalNorm = encoder_->replacesFinalNorm();
   if (fused && fused->fusedHead) {
     const ops::NormWeights &norm = weightsBase_.finalNorm;
     graph.beginBakedSpan();
-    ops::Normalization::addRms(graph, std::move(hidden), norm, finalHidden,
-                               geometry_.hiddenSize,
-                               lanes * verifyStride,
-                               scratch, ops::LinearInput::Plain);
+    if (!replacedFinalNorm)
+      ops::Normalization::addRms(graph, hidden, norm, finalHidden,
+                                 geometry_.hiddenSize,
+                                 lanes * verifyStride,
+                                 scratch, ops::LinearInput::Plain);
+    const metal::MetalBuffer headInput =
+        replacedFinalNorm ? hidden : finalHidden;
     if (head.layout() == ops::WeightLayout::Block32) {
       // The GGUF head's staged decode argmaxes per 64-column tile; the
       // logits buffer is never written.
-      if (linear.addGgufHeadArgmax(graph, finalHidden, head, lanes,
+      if (linear.addGgufHeadArgmax(graph, headInput, head, lanes,
                                    fused->headArgmaxValues,
                                    fused->headArgmaxIndices, fused->headArgs,
                                    scratch, verifyStride)) {
@@ -1192,12 +1227,12 @@ void TargetModel::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hi
           fused->headArgs.output_stride % 64 == 0) {
         HeadArgmaxSplitParams params{fused->headArgs, 0, split};
         graph.add(std::string("decode_head_argmax_q4_ksplit_write"),
-                  {finalHidden, w.weights, w.scales, w.biases, logits},
+                  {headInput, w.weights, w.scales, w.biases, logits},
                   params, {head.outputSize / 64, 1, 1}, {256, 1, 1});
         params.first_group = split;
         params.end_group = groups;
         graph.add(std::string("decode_head_argmax_q4_ksplit_finish"),
-                  {finalHidden, w.weights, w.scales, w.biases, logits,
+                  {headInput, w.weights, w.scales, w.biases, logits,
                    fused->headArgmaxValues, fused->headArgmaxIndices},
                   params, {head.outputSize / 64, 1, 1}, {256, 1, 1});
         graph.endBakedSpan();
@@ -1213,7 +1248,7 @@ void TargetModel::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hi
                                : "decode_head_argmax_q4_m64h") +
           (emitLogits ? "_logits" : "");
       graph.add(std::move(kernel),
-                {finalHidden, w.weights, w.scales, w.biases,
+                {headInput, w.weights, w.scales, w.biases,
                  fused->headArgmaxValues, fused->headArgmaxIndices, logits},
                 fused->headArgs, {head.outputSize / (t256 ? 256 : 128), 1, 1},
                 {256, 1, 1});
@@ -1225,13 +1260,21 @@ void TargetModel::addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hi
   const ops::LinearPlan logitsPlan = linear.decodePlan(
       vocabularyProjection(), lanes, ops::LinearEpilogue::None, nullptr,
       verifyStride);
-  // The final norm and vocabulary projection replay from a baked span.
+  // The final norm and vocabulary projection replay from a baked span. An
+  // architecture with a final hyper-connection mix has already written the
+  // head's rows into `hidden`; GGUF heads consume them plain.
   graph.beginBakedSpan();
-  const ops::PreparedInput normalized = ops::Normalization::addRms(
-      graph, std::move(hidden), weightsBase_.finalNorm, finalHidden, geometry_.hiddenSize,
-      lanes * verifyStride, scratch, logitsPlan.input(), false);
+  ops::PreparedInput normalized;
+  metal::MetalBuffer headInput = hidden;
+  if (!replacedFinalNorm) {
+    normalized = ops::Normalization::addRms(
+        graph, std::move(hidden), weightsBase_.finalNorm, finalHidden,
+        geometry_.hiddenSize, lanes * verifyStride, scratch, logitsPlan.input(),
+        false);
+    headInput = finalHidden;
+  }
   linear.add(graph,
-             {.input = std::move(finalHidden), .output = logits, .scratch = scratch,
+             {.input = std::move(headInput), .output = logits, .scratch = scratch,
               .prepared = normalized},
              vocabularyProjection(), logitsPlan);
   // Gemma's final softcap runs on the materialized logits only — the map is
@@ -1255,7 +1298,8 @@ bool TargetModel::addScoreHeadColumns(
   // rotated head's input pass this path does not encode, and a softcap maps
   // the materialized logits, which no uncovered column run would apply.
   if (head.layout() != ops::WeightLayout::Block32 || head.rotation ||
-      geometry_.logitSoftcap > 0.0F || quantTiles.empty())
+      geometry_.logitSoftcap > 0.0F || quantTiles.empty() ||
+      encoder_->replacesFinalNorm())
     return false;
   const ops::LinearPlan logitsPlan = linear.decodePlan(
       head, lanes, ops::LinearEpilogue::None, nullptr,
@@ -1286,7 +1330,7 @@ bool TargetModel::addScoreHeadGather(
   const ops::NormWeights &norm = weightsBase_.finalNorm;
   if (head.layout() != ops::WeightLayout::Block32 || head.rotation ||
       geometry_.logitSoftcap > 0.0F || !columnCount ||
-      (fused && !norm.buffer))
+      (fused && !norm.buffer) || encoder_->replacesFinalNorm())
     return false;
   graph.beginBakedSpan();
   // The fused kernel norms `hidden` in-dispatch; the unfused one takes the
@@ -1302,6 +1346,35 @@ bool TargetModel::addScoreHeadGather(
       lanes, ExecutionLimits::targetVerifyRows, fused);
   graph.endBakedSpan();
   return done;
+}
+
+void TargetModel::addDmtpPrefillAnchors(
+    metal::CommandGraph &graph, std::span<const uint32_t> stateLanes,
+    std::span<const uint32_t> anchorTokens, bool tree) const {
+  encoder_->encodeDmtpPrefillAnchors(graph, stateLanes, anchorTokens, tree);
+}
+
+bool TargetModel::dmtpActive() const { return encoder_->dmtpActive(); }
+
+metal::MetalBuffer TargetModel::dmtpT1Tokens() const {
+  return encoder_->dmtpT1Tokens();
+}
+
+metal::MetalBuffer TargetModel::dmtpHmtpStash() const {
+  return encoder_->dmtpHmtpStash();
+}
+
+void TargetModel::addDmtpCommit(
+    metal::CommandGraph &graph, metal::MetalBuffer outputTokens,
+    metal::MetalBuffer retainedCounts, uint32_t lanes, uint32_t outputStride,
+    std::span<const uint64_t> firstPositions,
+    std::span<const uint32_t> stateLanes,
+    std::span<const uint32_t> anchorTokens,
+    ops::LinearScratch linearScratch) const {
+  encoder_->encodeDmtpCommit(graph, std::move(outputTokens),
+                             std::move(retainedCounts), lanes, outputStride,
+                             firstPositions, stateLanes, anchorTokens,
+                             std::move(linearScratch));
 }
 
 void TargetModel::addVerifyInput(metal::CommandGraph &graph,
@@ -1332,13 +1405,23 @@ void TargetModel::addVerifyTreeInput(metal::CommandGraph &graph,
                                     metal::MetalBuffer verifyInput,
                                     metal::MetalBuffer positions,
                                     metal::MetalBuffer masks,
+                                    metal::MetalBuffer plePriorTokens,
                                     const uint32_t base[][3],
                                     uint32_t lanes) const {
+  const metal::MetalBuffer tokens = verifyInput;
+  const metal::MetalBuffer sourceTokens = treeTokens;
+  const metal::MetalBuffer nodes = treeNodes;
+  const metal::MetalBuffer counts = treeCounts;
+  const metal::MetalBuffer ancestorMasks = masks;
   ops::Embedding::addVerifyTreeInput(
       graph, std::move(treeTokens), std::move(treeNodes),
       std::move(treeCounts), std::move(verifyInput), std::move(positions),
       std::move(masks), base, geometry_.vocabularySize, geometry_.maskToken,
       lanes);
+  encoder_->onVerifyTreeInput(graph, std::move(tokens),
+                              std::move(sourceTokens), std::move(nodes),
+                              std::move(counts), std::move(ancestorMasks),
+                              std::move(plePriorTokens), lanes);
 }
 
 void TargetModel::addEmbedding(metal::CommandGraph &graph,

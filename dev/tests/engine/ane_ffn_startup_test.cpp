@@ -1,12 +1,12 @@
 // What a start and the set-up it leaves pending make of the prefill FFN's Neural Engine split
-// (engine/AneFfnStartup.cpp) on a model the test plays: each outcome, the memory plan it adopts, the automatic
+// (assembly/AneFfnStartup.cpp) on a model the test plays: each outcome, the memory plan it adopts, the automatic
 // context, the calibration it remembers or takes again and the line it logs.
 
 #include "TestChecks.hpp"
 #include "TestModel.hpp"
 #include "TestStderr.hpp"
 #include "ane/Program.hpp"
-#include "engine/AneFfnStartup.hpp"
+#include "assembly/AneFfnStartup.hpp"
 
 #include <array>
 #include <cstdint>

@@ -15,9 +15,9 @@ from dataclasses import dataclass, fields
 from enum import IntEnum, IntFlag
 from typing import TypeAlias
 
-PROTOCOL_VERSION = 10
+PROTOCOL_VERSION = 11
 FRAME_HEADER_BYTES = 24
-STATUS_SCHEMA_VERSION = 8
+STATUS_SCHEMA_VERSION = 10
 # Score-only requests carry 2..255 distinct option token ids and produce no
 # generated tokens; a successful score DoneEvent returns one raw
 # final-position logit per requested token, in request order.
@@ -56,7 +56,7 @@ _MAGIC = b"RICH"
 _HEADER = struct.Struct("<4sHHHHQI")
 # Replay can update the integer deadlines without decoding sampling floats.
 _REQUEST_HEAD = struct.Struct("<QBBQQ")
-_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIIffIffffQBIIIII")
+_REQUEST = struct.Struct(_REQUEST_HEAD.format + "IIIIffIffffQBIIIIII")
 _IMAGE_SPAN = struct.Struct("<IIIIQQI")
 _AUDIO_SPAN = struct.Struct("<IIIQQ")
 _CANCEL = struct.Struct("<Q")
@@ -84,7 +84,7 @@ assert (
     and sys.byteorder == "little"
 )
 assert _HEADER.size == FRAME_HEADER_BYTES
-assert _REQUEST.size == 99
+assert _REQUEST.size == 103
 assert _IMAGE_SPAN.size == 36
 assert _AUDIO_SPAN.size == 28
 assert _READY.size == 12
@@ -298,6 +298,56 @@ class AudioSpan:
         return self.mel_frames * 128 * 4
 
 
+class ByteSegments:
+    """Immutable byte chunks carried without joining them first."""
+
+    __slots__ = ("_parts", "_size")
+
+    def __init__(self, parts):
+        chunks = []
+        for part in parts:
+            if type(part) is not bytes:
+                raise ValueError("byte segments must contain bytes")
+            if part:
+                chunks.append(part)
+        self._parts = tuple(chunks)
+        self._size = sum(len(part) for part in chunks)
+
+    @property
+    def parts(self):
+        return self._parts
+
+    @property
+    def size(self):
+        return self._size
+
+    def __len__(self):
+        return self.size
+
+    def __bool__(self):
+        return bool(self.size)
+
+    def tobytes(self):
+        if not self.parts:
+            return b""
+        if len(self.parts) == 1:
+            return self.parts[0]
+        return b"".join(self.parts)
+
+    def __bytes__(self):
+        return self.tobytes()
+
+    def __eq__(self, other):
+        if type(other) is bytes:
+            return self.tobytes() == other
+        if type(other) is ByteSegments:
+            return self.parts == other.parts or self.tobytes() == other.tobytes()
+        return NotImplemented
+
+    def __repr__(self):
+        return f"ByteSegments(parts={len(self.parts)}, bytes={self.size})"
+
+
 @dataclass(slots=True, frozen=True)
 class RequestFrame:
     request_id: int
@@ -312,11 +362,11 @@ class RequestFrame:
     # Sorted, non-overlapping image spans and their resized uint8 RGB pixels
     # concatenated in span order; both empty for text-only requests.
     image_spans: tuple[ImageSpan, ...]
-    image_pixels: bytes
+    image_pixels: bytes | ByteSegments
     # Sorted, non-overlapping audio spans and their float32 [128, T] mels
     # concatenated in span order; both empty without audio input.
     audio_spans: tuple[AudioSpan, ...]
-    audio_mel: bytes
+    audio_mel: bytes | ByteSegments
     return_progress: bool
     # Option token ids for score-only requests; empty means ordinary
     # generation. Score tokens serialize after the image pixel bytes.
@@ -335,6 +385,9 @@ class RequestFrame:
     # A shared prefix held outside prompt_tokens so batch jobs never copy it
     # per request; the serialized prompt is prefix_tokens + prompt_tokens.
     prefix_tokens: tuple = ()
+    # Experimental sparse-prefill positions: empty, or one strictly increasing
+    # original prompt position per reduced prompt token.
+    sparse_positions: tuple[int, ...] = ()
 
 
 @dataclass(slots=True, frozen=True)
@@ -669,6 +722,20 @@ def _bytes(value: object, label: str) -> bytes:
     return value
 
 
+def _media_parts(value: object, label: str) -> tuple[bytes, ...]:
+    if type(value) is bytes:
+        return (value,)
+    if type(value) is ByteSegments:
+        if any(type(part) is not bytes for part in value.parts):
+            raise ValueError(f"{label} must be bytes")
+        return value.parts
+    raise ValueError(f"{label} must be bytes")
+
+
+def _media_len(value: object, label: str) -> int:
+    return sum(len(part) for part in _media_parts(value, label))
+
+
 def _words(values: object, label: str) -> array.array:
     """A tuple of uint32 words, packed as the frame carries them."""
     if type(values) is not tuple:
@@ -801,7 +868,7 @@ def _image_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
             )
         previous_end = offset + tokens
         pixel_bytes += span.pixel_bytes
-    if len(_bytes(request.image_pixels, "image pixels")) != pixel_bytes:
+    if _media_len(request.image_pixels, "image pixels") != pixel_bytes:
         raise ValueError("image pixels do not match the image grids")
 
 
@@ -824,13 +891,13 @@ def _audio_spans_check(request: RequestFrame, prompt_tokens: int) -> None:
             )
         previous_end = offset + tokens
         mel_bytes += span.mel_bytes
-    if len(_bytes(request.audio_mel, "audio mel")) != mel_bytes:
+    if _media_len(request.audio_mel, "audio mel") != mel_bytes:
         raise ValueError("audio mel payload does not match the audio spans")
 
 
 def _validated_request(
     request: RequestFrame,
-) -> tuple[array.array, array.array, tuple]:
+) -> tuple[array.array, array.array, array.array, tuple]:
     """The request's prompt and score words as uint32 arrays and its float32
     sampling block, each checked once; raises a ProtocolError with the first
     rule the request breaks."""
@@ -889,6 +956,7 @@ def _validated_request(
             "prompt tokens",
         )
         scores = _words(request.score_tokens, "score tokens")
+        sparse = _words(request.sparse_positions, "sparse positions")
         if scores:
             if output_tokens:
                 _fail(
@@ -928,6 +996,15 @@ def _validated_request(
             request.image_spans or request.image_pixels or request.audio_spans
         ):
             raise ValueError("score requests are text-only")
+        if sparse:
+            if len(sparse) != len(prompt):
+                raise ValueError("sparse positions must cover every prompt token")
+            if any(b <= a for a, b in zip(sparse, sparse[1:])):
+                raise ValueError("sparse positions must strictly increase")
+            if sparse[-1] + 1 < len(prompt):
+                raise ValueError("sparse positions end before the prompt")
+            if scores or request.image_spans or request.image_pixels or request.audio_spans:
+                raise ValueError("sparse prefill requests are text-only generation")
         if scores and (
             len(scores) < MIN_SCORE_TOKENS
             or len(scores) > MAX_SCORE_TOKENS
@@ -1002,7 +1079,7 @@ def _validated_request(
             str(error),
             request_id,
         )
-    return prompt, scores, sampling
+    return prompt, scores, sparse, sampling
 
 
 def _mask_payload(values):
@@ -1033,13 +1110,14 @@ def _frame(frame_type: FrameType, payload_bytes: int) -> bytearray:
 def _request_frame(request: RequestFrame) -> bytearray:
     """The whole request frame, header included, in one buffer that each part
     is copied into once: image pixels run to hundreds of MiB."""
-    prompt, scores, sampling = _validated_request(request)
+    prompt, scores, sparse, sampling = _validated_request(request)
     prompt_offset = FRAME_HEADER_BYTES + _REQUEST.size
     spans_offset = prompt_offset + 4 * len(prompt)
     audio_offset = spans_offset + _IMAGE_SPAN.size * len(request.image_spans)
     pixels_offset = audio_offset + _AUDIO_SPAN.size * len(request.audio_spans)
     mel_offset = pixels_offset + len(request.image_pixels)
-    scores_offset = mel_offset + len(request.audio_mel)
+    sparse_offset = mel_offset + len(request.audio_mel)
+    scores_offset = sparse_offset + 4 * len(sparse)
     payload_bytes = scores_offset + 4 * len(scores) - FRAME_HEADER_BYTES
     if issue := _payload_length_issue(FrameType.REQUEST, payload_bytes):
         _fail(FailureClass.REQUEST_ERROR, issue.code, issue.message, request.request_id)
@@ -1064,6 +1142,7 @@ def _request_frame(request: RequestFrame) -> bytearray:
         request.flags,
         request.shared_prefix_tokens,
         request.branch_boundary_tokens,
+        len(sparse),
     )
     for index, span in enumerate(request.image_spans):
         _IMAGE_SPAN.pack_into(
@@ -1090,10 +1169,108 @@ def _request_frame(request: RequestFrame) -> bytearray:
     # A bytearray copies a slice assignment's source first; its view does not.
     with memoryview(frame) as view:
         view[prompt_offset:spans_offset] = memoryview(prompt).cast("B")
-        view[pixels_offset:mel_offset] = request.image_pixels
-        view[mel_offset:scores_offset] = request.audio_mel
+        offset = pixels_offset
+        for part in _media_parts(request.image_pixels, "image pixels"):
+            view[offset : offset + len(part)] = part
+            offset += len(part)
+        offset = mel_offset
+        for part in _media_parts(request.audio_mel, "audio mel"):
+            view[offset : offset + len(part)] = part
+            offset += len(part)
+        view[sparse_offset:scores_offset] = memoryview(sparse).cast("B")
         view[scores_offset:] = memoryview(scores).cast("B")
     return frame
+
+
+def _request_segments(request: RequestFrame) -> tuple[memoryview, ...]:
+    """A request frame as vectored parts, byte-identical to _request_frame."""
+    prompt, scores, sparse, sampling = _validated_request(request)
+    image_parts = _media_parts(request.image_pixels, "image pixels")
+    audio_parts = _media_parts(request.audio_mel, "audio mel")
+    image_bytes = sum(len(part) for part in image_parts)
+    audio_bytes = sum(len(part) for part in audio_parts)
+    fixed_bytes = FRAME_HEADER_BYTES + _REQUEST.size
+    span_bytes = _IMAGE_SPAN.size * len(request.image_spans)
+    audio_span_bytes = _AUDIO_SPAN.size * len(request.audio_spans)
+    payload_bytes = (
+        _REQUEST.size
+        + 4 * len(prompt)
+        + span_bytes
+        + audio_span_bytes
+        + image_bytes
+        + audio_bytes
+        + 4 * len(sparse)
+        + 4 * len(scores)
+    )
+    if issue := _payload_length_issue(FrameType.REQUEST, payload_bytes):
+        _fail(FailureClass.REQUEST_ERROR, issue.code, issue.message, request.request_id)
+    head = bytearray(fixed_bytes)
+    _HEADER.pack_into(
+        head,
+        0,
+        _MAGIC,
+        PROTOCOL_VERSION,
+        FRAME_HEADER_BYTES,
+        int(FrameType.REQUEST),
+        0,
+        payload_bytes,
+        0,
+    )
+    _REQUEST.pack_into(
+        head,
+        FRAME_HEADER_BYTES,
+        request.request_id,
+        int(request.priority),
+        int(request.constraint),
+        request.absolute_deadline_unix_micros,
+        request.remaining_deadline_micros,
+        request.logical_max_output_tokens,
+        len(request.prompt_tokens),
+        len(request.image_spans),
+        len(request.audio_spans),
+        *sampling,
+        request.seed,
+        request.return_progress,
+        len(request.score_tokens),
+        request.generation_prompt_tokens,
+        request.flags,
+        request.shared_prefix_tokens,
+        request.branch_boundary_tokens,
+        len(sparse),
+    )
+    tables = bytearray(span_bytes + audio_span_bytes)
+    for index, span in enumerate(request.image_spans):
+        _IMAGE_SPAN.pack_into(
+            tables,
+            index * _IMAGE_SPAN.size,
+            span.offset,
+            span.tokens,
+            span.grid_height,
+            span.grid_width,
+            span.digest_lo,
+            span.digest_hi,
+            span.frames,
+        )
+    for index, span in enumerate(request.audio_spans):
+        _AUDIO_SPAN.pack_into(
+            tables,
+            span_bytes + index * _AUDIO_SPAN.size,
+            span.offset,
+            span.tokens,
+            span.mel_frames,
+            span.digest_lo,
+            span.digest_hi,
+        )
+    parts = [memoryview(head), memoryview(prompt).cast("B")]
+    if tables:
+        parts.append(memoryview(tables))
+    parts.extend(memoryview(part) for part in image_parts if part)
+    parts.extend(memoryview(part) for part in audio_parts if part)
+    if sparse:
+        parts.append(memoryview(sparse).cast("B"))
+    if scores:
+        parts.append(memoryview(scores).cast("B"))
+    return tuple(parts)
 
 
 def _cancel_frame(cancel: CancelFrame) -> bytearray:
@@ -1437,6 +1614,19 @@ def serialize_message(message: ClientMessage) -> bytearray:
     )
 
 
+def serialize_message_segments(message: ClientMessage) -> tuple[memoryview, ...]:
+    """Validate and serialize one message as writeable vectored parts."""
+    try:
+        if isinstance(message, RequestFrame):
+            return _request_segments(message)
+        encoded = serialize_message(message)
+        return (memoryview(encoded),)
+    except MemoryError as error:
+        raise ProtocolError(
+            _allocation_issue("allocation failed while serializing a client frame")
+        ) from error
+
+
 def _checked_frame(frame: Frame) -> tuple[FrameType, bytes]:
     try:
         frame_type = FrameType(frame.type)
@@ -1566,15 +1756,18 @@ def _decode_event(frame: Frame) -> EngineEvent:
         return TokensEvent(request_id, offset, tokens)
     if frame_type is FrameType.AUDIO_PCM:
         request_id, frame_index, count = _AUDIO_PCM.unpack_from(payload)
-        pcm = _tail(payload, _AUDIO_PCM.size, count, "f", "pcm sample", request_id)
+        if len(payload) - _AUDIO_PCM.size != count * 4:
+            _fatal(
+                IssueCode.INVALID_PAYLOAD_LENGTH,
+                "pcm sample count does not match the binary event payload",
+                request_id,
+            )
         if not request_id:
             _fatal(
                 IssueCode.INVALID_REQUEST_ID,
                 "audio event request id must be non-zero",
             )
-        return AudioPcmEvent(
-            request_id, frame_index, array.array("f", pcm).tobytes()
-        )
+        return AudioPcmEvent(request_id, frame_index, payload[_AUDIO_PCM.size :])
     if frame_type is FrameType.MASK_REQUEST:
         request_id, mask_request_id, words_per_mask, count = _MASK_REQUEST.unpack_from(
             payload
@@ -1799,7 +1992,22 @@ class FrameParser:
                     return ParseStep(consumed, frame)
 
             needed = self._expected_payload_bytes - len(self._payload)
-            count = min(needed, len(view) - consumed)
+            available = len(view) - consumed
+            if not self._payload and needed <= available:
+                end = consumed + needed
+                try:
+                    payload = bytes(view[consumed:end])
+                except MemoryError:
+                    return self._fail(
+                        end,
+                        _allocation_issue(
+                            "allocation failed while publishing frame payload"
+                        ),
+                    )
+                frame = Frame(self._current_type, payload)
+                self._reset_current_frame()
+                return ParseStep(end, frame)
+            count = min(needed, available)
             try:
                 self._payload.extend(view[consumed : consumed + count])
             except MemoryError:

@@ -69,7 +69,7 @@ VERIFY_ATTENTION_QKV(verify_attention_qkv_kv2_g12_f32, 24, 2, float)
 // partial rotary) and per-head norms of epsilon `Eps` (LFM2's 1e-5; the
 // dense target runs none).
 template <uint QHeads, uint KHeads, uint HeadDim, bool Norms, class W,
-          uint RotaryPairs = HeadDim / 2>
+          uint RotaryPairs = HeadDim / 2, bool QueryGate = false>
 inline void full_qkv_decode_phase_hd(
     device const bfloat *qkv, device const W *q_norm,
     device const W *k_norm, device const float *rope_cos,
@@ -78,13 +78,15 @@ inline void full_qkv_decode_phase_hd(
     threadgroup bfloat *normalized, constant FullDecodeBatchParams &params,
     uint2 group, uint thread_index, uint lane,
     uint simd_group, float eps) {
-  constexpr uint PackedStride = QHeads * HeadDim + 2 * KHeads * HeadDim;
+  constexpr uint QStride = QueryGate ? 2 * HeadDim : HeadDim;
+  constexpr uint PackedStride = QHeads * QStride + 2 * KHeads * HeadDim;
   constexpr uint Stride = RICHENGINE_VERIFY_CHUNK_STRIDE;
   const uint rows = params.rows;
   uint batch = group.y;
   const ulong kv_lane_stride = ulong(KHeads) * Stride * HeadDim;
   FullPrefillParams lane_params{rows, Stride};
-  full_qkv_storage_phase<QHeads, KHeads, HeadDim, RotaryPairs, false, Norms>(
+  full_qkv_storage_phase<QHeads, KHeads, HeadDim, RotaryPairs, QueryGate,
+                         Norms>(
       qkv + ulong(batch) * rows * PackedStride, q_norm, k_norm,
       rope_cos + ulong(batch) * params.rope_stride * RotaryPairs,
       rope_sin + ulong(batch) * params.rope_stride * RotaryPairs,
@@ -145,6 +147,31 @@ kernel void verify_attention_qkv_k2q16d128(
   threadgroup float reductions[128 / 32];
   threadgroup bfloat normalized[128];
   full_qkv_decode_phase_hd<32, 2, 128, false, bfloat, 0>(
+      qkv, q_norm, k_norm, rope_cos, rope_sin, queries, keys, values,
+      reductions, normalized, params, group, thread_index, lane,
+      simd_group, 1e-6f);
+}
+
+
+// MiniCPM5-MoE's gated KV2 group-16 core of 128: the same 32 query heads
+// over 2 KV heads, but each query head packs [query|gate] and the full head
+// rotates (64 NeoX pairs). No per-head norms.
+kernel void verify_attention_qkv_gate_k2q16d128(
+    device const bfloat *qkv [[buffer(0)]],
+    device const bfloat *q_norm [[buffer(1)]],
+    device const bfloat *k_norm [[buffer(2)]],
+    device const float *rope_cos [[buffer(3)]],
+    device const float *rope_sin [[buffer(4)]],
+    device bfloat *queries [[buffer(5)]], device bfloat *keys [[buffer(6)]],
+    device bfloat *values [[buffer(7)]],
+    constant FullDecodeBatchParams &params [[buffer(8)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float reductions[128 / 32];
+  threadgroup bfloat normalized[128];
+  full_qkv_decode_phase_hd<32, 2, 128, false, bfloat, 64, true>(
       qkv, q_norm, k_norm, rope_cos, rope_sin, queries, keys, values,
       reductions, normalized, params, group, thread_index, lane,
       simd_group, 1e-6f);
@@ -278,6 +305,17 @@ kernel void verify_attention_gate_kv2_g12(
       packed_qkv, attention, hidden, params, index, grid_size);
 }
 
+kernel void verify_attention_gate_k2q16d128(
+    device const bfloat *packed_qkv [[buffer(0)]],
+    device const bfloat *attention [[buffer(1)]],
+    device bfloat *hidden [[buffer(2)]],
+    constant FullDecodeBatchParams &params [[buffer(3)]],
+    uint index [[thread_position_in_grid]],
+    uint grid_size [[threads_per_grid]]) {
+  full_attention_gate_decode_phase<32, 2, 128, true>(
+      packed_qkv, attention, hidden, params, index, grid_size);
+}
+
 #define ATTENTION_GATE_TABLE(Name, QHeads, KHeads, Layout, HeadDim, Gate) \
   kernel void Name( \
       device const bfloat *packed [[buffer(0)]], \
@@ -320,6 +358,9 @@ ATTENTION_GATE_TABLE(verify_attention_gather_table16_k4q8d128, 32, 4, gguf_sg::T
 // Nemotron's KV2 layout: 32 query heads (group 16) of 128, no gate.
 ATTENTION_GATE_TABLE(verify_attention_gather_table64_k2q16d128, 32, 2, q4sg::Table64, 128, false)
 ATTENTION_GATE_TABLE(verify_attention_gather_table16_k2q16d128, 32, 2, gguf_sg::Table16, 128, false)
+// MiniCPM5-MoE's gated form of the same core.
+ATTENTION_GATE_TABLE(verify_attention_gate_table64_k2q16d128, 32, 2, q4sg::Table64, 128, true)
+ATTENTION_GATE_TABLE(verify_attention_gate_table16_k2q16d128, 32, 2, gguf_sg::Table16, 128, true)
 // Gemma 4's no-gate shapes: the sliding layers' 16x8 of 256 and the global
 // layers' 16x2 of 512.
 ATTENTION_GATE_TABLE(verify_attention_gather_table64_gemma_h256, 16, 8, q4sg::Table64, 256, false)
@@ -360,6 +401,7 @@ ATTENTION_GATE_PACKED(verify_attention_gather_packed_k8q5d64, 40, 8, 64, false)
 ATTENTION_GATE_PACKED(verify_attention_gather_packed_k8q4d128, 32, 8, 128, false)
 ATTENTION_GATE_PACKED(verify_attention_gather_packed_k4q8d128, 32, 4, 128, false)
 ATTENTION_GATE_PACKED(verify_attention_gather_packed_k2q16d128, 32, 2, 128, false)
+ATTENTION_GATE_PACKED(verify_attention_gate_packed_k2q16d128, 32, 2, 128, true)
 #undef ATTENTION_GATE_PACKED
 
 // The no-gate gather of a Plain-input out-projection: attention rows as

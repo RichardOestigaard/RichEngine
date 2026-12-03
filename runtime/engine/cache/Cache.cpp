@@ -30,114 +30,21 @@ bool older(const std::optional<CacheEvictionCandidate> &left,
 } // namespace
 
 Cache::Cache(KvPool &pool, KvTier *kvTier,
-             std::shared_ptr<const model::DiskBudget> diskBudget)
+             std::shared_ptr<const model::DiskBudget> diskBudget,
+             uint32_t windowUnitPages, uint32_t windowPages,
+             uint64_t stateResidentByteCap)
     : pool_(pool), tier_(kvTier), persistent_(kvTier && kvTier->persistent()),
-      diskBudget_(std::move(diskBudget)), kv_(pool, recency_),
-      states_(kv_, recency_, [this](bool inUse) { return freeDiskSpace(inUse); }, persistent_) {}
-
-CacheAdoption Cache::adopt(std::vector<PersistedKv> blocks, std::vector<PersistedState> states) {
-  if (!persistent_)
-    throw std::logic_error("a cache takes back copies only from a persistent tier");
-  if (!requests_.empty() || kv_.diskBlocks() || states_.snapshot().entries)
-    throw std::logic_error("a cache takes back copies only before anything else is in it");
-  CacheAdoption result;
-  // Every block's label by id. A parent's id is lower than its children's,
-  // so a chain resolves in id order and a cycle cannot form.
-  struct Recorded final {
-    KvBlockLabel label;
-    size_t index = 0;
-    // Tokens up to and including the block; zero while its chain is broken.
-    uint32_t tokens = 0;
-    bool needed = false;
-  };
-  std::map<uint64_t, Recorded> recorded;
-  // New ids continue after every id a record names, taken back or not: a
-  // record whose clearing a crash lost must never name a block of this
-  // process.
-  uint64_t highestId = 0;
-  for (size_t index = 0; index < blocks.size(); ++index) {
-    const auto label = decodeLabel<KvBlockLabel>(blocks[index].label);
-    if (label)
-      highestId = std::max(highestId, label->id);
-    if (!label || !label->id || label->parent >= label->id ||
-        !recorded.emplace(label->id, Recorded{*label, index}).second)
-      ++result.dropped;
-  }
-  for (auto &[id, block] : recorded) {
-    if (!block.label.parent) {
-      block.tokens = KvCache::pageTokens;
-    } else if (auto parent = recorded.find(block.label.parent);
-               parent != recorded.end() && parent->second.tokens) {
-      block.tokens = parent->second.tokens + KvCache::pageTokens;
-    }
-  }
-  // A state comes back with its whole chain; a block only for a state.
-  std::vector<std::pair<StateLabel, size_t>> kept;
-  for (size_t index = 0; index < states.size(); ++index) {
-    const auto label = decodeLabel<StateLabel>(states[index].label);
-    if (label)
-      highestId = std::max(highestId, label->block);
-    const auto block = label ? recorded.find(label->block) : recorded.end();
-    if (block == recorded.end() || !block->second.tokens ||
-        block->second.tokens != label->tokens) {
-      ++result.dropped;
-      continue;
-    }
-    kept.emplace_back(*label, index);
-    for (auto above = block; above != recorded.end() && !above->second.needed;
-         above = recorded.find(above->second.label.parent))
-      above->second.needed = true;
-  }
-  // A record its file refuses, or whose key another block took, stays
-  // behind like a damaged one, and so does everything below it.
-  uint64_t lastUsed = 0;
-  std::unordered_set<uint64_t> adopted;
-  for (auto &[id, block] : recorded) {
-    std::shared_ptr<KvDiskSlot> slot;
-    if (block.needed && (!block.label.parent || adopted.contains(block.label.parent))) {
-      try {
-        slot = blocks[block.index].adopt();
-      } catch (const std::invalid_argument &) {
-      }
-    }
-    if (!slot || !kv_.adoptDiskBlock(id, block.label.parent, block.label.tokens,
-                                     {block.label.imagesLo, block.label.imagesHi},
-                                     std::move(slot), block.label.lastUsed)) {
-      ++result.dropped;
-      continue;
-    }
-    adopted.insert(id);
-    lastUsed = std::max(lastUsed, block.label.lastUsed);
-  }
-  // A block holds one state; a second record for it is a stale one.
-  std::unordered_set<uint64_t> stated;
-  for (const auto &[label, index] : kept) {
-    std::shared_ptr<const CompositeState> state;
-    if (adopted.contains(label.block) && stated.insert(label.block).second) {
-      try {
-        state = states[index].adopt(label.tokens);
-      } catch (const std::invalid_argument &) {
-      }
-    }
-    if (!state) {
-      ++result.dropped;
-      continue;
-    }
-    states_.adoptDisk(label.block, std::move(state), label.lastUsed, label.checkpoint != 0);
-    lastUsed = std::max(lastUsed, label.lastUsed);
-  }
-  recency_.continueAfter(lastUsed);
-  kv_.continueIdsAfter(highestId);
-  // A lower quota than the earlier process had takes the oldest copies.
-  while (diskBudget_ && diskBudget_->usedBytes() > diskBudget_->capacityBytes() &&
-         freeDiskSpace(true))
-    ++result.dropped;
-  const StateCacheSnapshot held = states_.snapshot();
-  result.states = held.entries;
-  result.blocks = kv_.diskBlocks();
-  result.bytes = held.diskBytes + uint64_t{result.blocks} * tier_->slotBytes();
-  adoption_ = result;
-  return result;
+      diskBudget_(std::move(diskBudget)),
+      kv_(pool, recency_, windowUnitPages, windowPages),
+      states_(kv_, recency_, [this](bool inUse) { return freeDiskSpace(inUse); }, persistent_,
+              stateResidentByteCap),
+      windowUnitPages_(windowUnitPages), windowPages_(windowPages) {
+  if (windowUnitPages_ > 1)
+    throw std::invalid_argument("the first packed-window cache holds one unit page");
+  // Disk slots still hold one linear base page. Window component copies are a
+  // later format step, so the packed prototype starts as a memory-only cache.
+  if (windowUnitPages_ && tier_)
+    throw std::invalid_argument("packed-window KV does not use the linear disk tier");
 }
 
 void Cache::beginRequest(uint64_t requestId) {
@@ -155,6 +62,9 @@ void Cache::endRequest(uint64_t requestId) {
   Request &active = found->second;
   for (uint32_t page : active.pages)
     pool_.releasePage(page, false);
+  for (uint32_t page : active.windowPages)
+    if (page != KvCache::noPage)
+      pool_.releasePage(page, false);
   if (!active.cachedBlocks.empty())
     kv_.releaseActive(active.cachedBlocks.back());
   if (active.pendingRestores) {
@@ -175,104 +85,10 @@ void Cache::endRequest(uint64_t requestId) {
     }
   }
   requests_.erase(found);
+  // Inactive cached chains keep only the window units pinned by state
+  // tails. Recompute adopts a missing unit back from its writer.
+  kv_.releaseInactiveWindowUnits();
   dropPoisoned();
-}
-
-size_t Cache::extendMatch(std::vector<uint64_t> &blocks, std::span<const uint32_t> prompt,
-                          std::span<const ImageSpan> images) const {
-  if (prompt.empty())
-    return 0;
-  // Leave one real input token to regenerate request-specific anchor logits.
-  const size_t maximumBlocks = (prompt.size() - 1) / KvCache::pageTokens;
-  blocks.reserve(maximumBlocks);
-  size_t hashed = 0;
-  for (size_t index = blocks.size(); index < maximumBlocks; ++index) {
-    const size_t begin = index * KvCache::pageTokens;
-    const uint64_t parent = blocks.empty() ? 0 : blocks.back();
-    images = spansFrom(images, begin);
-    ++hashed;
-    auto match = kv_.find(parent, prompt.subspan(begin, KvCache::pageTokens),
-                          blockImageIdentity(begin, KvCache::pageTokens, images));
-    if (!match)
-      break;
-    blocks.push_back(match->id);
-  }
-  return hashed;
-}
-
-uint32_t Cache::stateTokens(std::span<const uint64_t> blocks) const {
-  for (size_t i = blocks.size(); i > 0; --i) {
-    if (states_.contains(blocks[i - 1]))
-      return static_cast<uint32_t>(i * KvCache::pageTokens);
-  }
-  return 0;
-}
-
-CacheProbe Cache::probe(std::span<const uint32_t> prompt,
-                        std::span<const ImageSpan> images) {
-  CacheProbe result;
-  result.owner_ = this;
-  result.kvGeneration_ = kv_.generation();
-  lookup_.probeHashedBlocks += extendMatch(result.blocks_, prompt, images);
-  result.cachedTokens_ = stateTokens(result.blocks_);
-  return result;
-}
-
-void Cache::refresh(CacheProbe &probe, std::span<const uint32_t> prompt,
-                    std::span<const ImageSpan> images) {
-  if (probe.owner_ != this)
-    throw std::logic_error("a scheduling probe belongs to another cache");
-  if (probe.kvGeneration_ != kv_.generation()) {
-    // See KvCache's generation: the chain holds up to its first block that
-    // no longer matches.
-    probe.blocks_.erase(std::find_if(probe.blocks_.begin(), probe.blocks_.end(),
-                                     [&](uint64_t block) { return !kv_.matchable(block); }),
-                        probe.blocks_.end());
-    lookup_.probeHashedBlocks += extendMatch(probe.blocks_, prompt, images);
-    probe.kvGeneration_ = kv_.generation();
-  }
-  // States come and go without a change of the KV graph.
-  probe.cachedTokens_ = stateTokens(probe.blocks_);
-}
-
-CacheLookup Cache::lookup(std::span<const uint32_t> prompt,
-                          std::span<const ImageSpan> images,
-                          const CacheProbe *probe) {
-  CacheLookup result;
-  std::vector<uint64_t> fallback;
-  std::span<const uint64_t> blocks;
-  if (probe && probe->owner_ == this && probe->kvGeneration_ == kv_.generation()) {
-    blocks = probe->blocks_;
-  } else {
-    extendMatch(fallback, prompt, images);
-    blocks = fallback;
-  }
-  if (!blocks.empty()) {
-    kv_.touch(blocks.back());
-    // A chain with a disk suffix keeps its resident boundary as warm as its
-    // tip: a restore adopts the disk blocks below it.
-    const auto resident =
-        std::find_if(blocks.rbegin(), blocks.rend(), [&](uint64_t block) {
-          return kv_.page(block) != KvCache::noPage;
-        });
-    if (resident != blocks.rbegin() && resident != blocks.rend())
-      kv_.touch(*resident);
-    result.kvBoundary = static_cast<uint32_t>(blocks.size() * KvCache::pageTokens);
-    result.state = states_.acquireDeepest(blocks, &result.lostState);
-    if (result.kvBoundary > result.resumeBoundary() && kv_.stateBelow(blocks.back()))
-      result.junctionBoundary = result.kvBoundary;
-  }
-  return result;
-}
-
-void Cache::recordLookup(const CacheLookup &result) {
-  lookup_.kvHitTokens += result.kvBoundary;
-  if (result.state && !result.state->state()->residentBytes())
-    ++lookup_.stateDiskHits;
-  if (result.junctionBoundary)
-    ++lookup_.lazyJunctions;
-  if (result.lostState)
-    ++lookup_.lostStateMisses;
 }
 
 PageTableView Cache::pageTable(uint64_t requestId) const {
@@ -280,15 +96,20 @@ PageTableView Cache::pageTable(uint64_t requestId) const {
   if (!active.pagesSnapshot)
     active.pagesSnapshot =
         std::make_shared<const std::vector<uint32_t>>(active.pages);
+  if (!active.windowSnapshot)
+    active.windowSnapshot =
+        std::make_shared<const std::vector<uint32_t>>(active.windowPages);
   return {std::span<const uint32_t>(*active.pagesSnapshot),
-          active.pagesSnapshot, active.pageTableRevision,
-          active.firstChangedPage};
+          std::span<const uint32_t>(*active.windowSnapshot),
+          active.pagesSnapshot, active.windowSnapshot,
+          active.pageTableRevision, active.firstChangedPage};
 }
 
 void Cache::pagesChanged(Request &active, uint32_t first) noexcept {
   ++active.pageTableRevision;
   active.firstChangedPage = first;
   active.pagesSnapshot.reset();
+  active.windowSnapshot.reset();
 }
 
 void Cache::publishCommittedBlocks(uint64_t requestId,
@@ -302,7 +123,8 @@ void Cache::publishCommittedBlocks(uint64_t requestId,
   const uint32_t fullBlocks = committedTokens / KvCache::pageTokens;
   const uint64_t requiredPages =
       (uint64_t{committedTokens} + KvCache::pageTokens - 1) / KvCache::pageTokens;
-  if (requiredPages > active.pages.size()) {
+  if (requiredPages > active.pages.size() ||
+      (windowUnitPages_ && requiredPages > active.windowPages.size())) {
     throw std::logic_error("committed KV has no physical request page");
   }
   if (fullBlocks < active.cachedBlocks.size())
@@ -312,24 +134,73 @@ void Cache::publishCommittedBlocks(uint64_t requestId,
     const uint64_t parent = logical ? active.cachedBlocks.back() : 0;
     const uint32_t begin = logical * KvCache::pageTokens;
     images = spansFrom(images, begin);
+    const std::span<const uint32_t> writerWindow =
+        windowUnitPages_
+            ? std::span<const uint32_t>(&active.windowPages[logical], 1)
+            : std::span<const uint32_t>();
     auto inserted =
         kv_.insert(parent, exactTokens.subspan(begin, KvCache::pageTokens),
-                   active.pages[logical],
+                   active.pages[logical], writerWindow,
                    blockImageIdentity(begin, KvCache::pageTokens, images));
     const uint32_t writerPage = active.pages[logical];
-    const bool replacePage = inserted.physicalPage != writerPage;
-    if (replacePage)
+    const uint32_t writerUnit = windowUnitPages_ ? active.windowPages[logical] : 0;
+    const bool windowDiffers =
+        windowUnitPages_ &&
+        (inserted.window.size() != 1 || inserted.window[0] != writerUnit);
+    const bool replacePage =
+        inserted.physicalPage != writerPage || windowDiffers;
+    if (replacePage) {
       pool_.retainPage(inserted.physicalPage, false);
+      if (windowUnitPages_) {
+        if (inserted.window.size() != 1)
+          throw std::logic_error("packed-window KV block has the wrong unit size");
+        pool_.retainPage(inserted.window[0], false);
+      }
+    }
     kv_.retainActive(inserted.id);
     active.cachedBlocks.push_back(inserted.id);
     if (replacePage) {
       active.pages[logical] = inserted.physicalPage;
+      if (windowUnitPages_)
+        active.windowPages[logical] = inserted.window[0];
       pagesChanged(active, logical);
+      if (windowUnitPages_)
+        pool_.releasePage(writerUnit, false);
       pool_.releasePage(writerPage, false);
     }
     if (parent)
       kv_.releaseActive(parent);
   }
+
+}
+
+void Cache::releaseColdWindowUnits(uint64_t requestId) {
+  if (!windowUnitPages_)
+    return;
+  Request &active = request(requestId);
+  const uint32_t margin = windowPages_ + 2;
+  const uint32_t published = static_cast<uint32_t>(active.cachedBlocks.size());
+  const uint32_t coldEnd = published > margin ? published - margin : 0;
+  uint32_t firstCleared = std::numeric_limits<uint32_t>::max();
+  // The cold boundary only moves forward, so each block is offered once.
+  // A unit pinned or shared then stays resident; that leak is conservative.
+  // This must run only once the GPU work committed so far has completed —
+  // after a batch ticket's wait() — and after the step's state publications,
+  // so a state tail is always pinned before its units can be offered.
+  while (active.windowReleaseScanned < coldEnd) {
+    const uint32_t index = active.windowReleaseScanned++;
+    if (index >= active.windowPages.size())
+      break;
+    if (active.windowPages[index] == KvCache::noPage)
+      continue;
+    if (!kv_.releaseColdWindowUnit(active.cachedBlocks[index], margin))
+      continue;
+    pool_.releasePage(active.windowPages[index], false);
+    active.windowPages[index] = KvCache::noPage;
+    firstCleared = std::min(firstCleared, index);
+  }
+  if (firstCleared != std::numeric_limits<uint32_t>::max())
+    pagesChanged(active, firstCleared);
 }
 
 uint64_t Cache::blockAt(uint64_t requestId, uint32_t boundary) const {
@@ -342,49 +213,6 @@ uint64_t Cache::blockAt(uint64_t requestId, uint32_t boundary) const {
     throw std::out_of_range("state boundary KV block is not published");
   }
   return active.cachedBlocks[index];
-}
-
-bool Cache::reuseCompositeState(uint64_t kvBlock, bool checkpoint) {
-  return states_.reuseCompositeState(kvBlock, checkpoint);
-}
-
-bool Cache::reuseStoredState(uint64_t kvBlock, bool checkpoint) {
-  return states_.reuseStoredState(kvBlock, checkpoint);
-}
-
-void Cache::publishCompositeState(uint64_t kvBlock,
-                                  std::shared_ptr<const CompositeState> state,
-                                  bool checkpoint) {
-  states_.publishCompositeState(kvBlock, std::move(state), checkpoint);
-}
-
-void Cache::publishBranchCompositeState(
-    uint64_t kvBlock, std::shared_ptr<const CompositeState> state) {
-  states_.publishCompositeState(kvBlock, std::move(state), true);
-  states_.markBranch(kvBlock);
-}
-
-bool Cache::publishStateToDisk(uint64_t kvBlock, const StateWriter &write, bool checkpoint) {
-  return states_.publishStateToDisk(kvBlock, write, checkpoint);
-}
-
-bool Cache::publishBranchStateToDisk(uint64_t kvBlock, const StateWriter &write) {
-  if (!states_.publishStateToDisk(kvBlock, write, true))
-    return false;
-  states_.markBranch(kvBlock);
-  return true;
-}
-
-StateCheckpoint Cache::checkpointState(uint64_t kvBlock) const noexcept {
-  return states_.checkpointState(kvBlock);
-}
-
-bool Cache::stateResident(uint64_t kvBlock) const noexcept {
-  return states_.stateResident(kvBlock);
-}
-
-bool Cache::retireCheckpointState(StateCheckpoint checkpoint) noexcept {
-  return states_.retireCheckpointState(checkpoint);
 }
 
 // Page admission: pages come from the pool, which grows by an extent when
@@ -401,11 +229,20 @@ TokenAdmission Cache::ensureTokens(uint64_t requestId, uint64_t tokenCount) {
   const auto previousSize = static_cast<uint32_t>(active.pages.size());
   if (needed <= previousSize)
     return {};
+  const uint32_t physicalPerBlock = 1 + windowUnitPages_;
   std::vector<uint32_t> acquired;
-  if (const TokenAdmission admission = admitPages(needed - previousSize, acquired);
+  if (const TokenAdmission admission =
+          admitPages((needed - previousSize) * physicalPerBlock, acquired);
       !admission.granted())
     return admission;
-  active.pages.insert(active.pages.end(), acquired.begin(), acquired.end());
+  if (acquired.size() != size_t{needed - previousSize} * physicalPerBlock)
+    throw std::logic_error("KV admission returned the wrong page count");
+  for (uint32_t block = 0; block < needed - previousSize; ++block) {
+    const size_t first = size_t{block} * physicalPerBlock;
+    active.pages.push_back(acquired[first]);
+    for (uint32_t unit = 0; unit < windowUnitPages_; ++unit)
+      active.windowPages.push_back(acquired[first + 1 + unit]);
+  }
   pagesChanged(active, previousSize);
   return {};
 }
@@ -514,7 +351,7 @@ uint32_t Cache::reusablePages(ReclaimClass upTo) const {
   const uint32_t unheld = pool_.reusablePages();
   if (upTo == ReclaimClass::InUse)
     return unheld;
-  return unheld - kv_.idlePagesOnChains(states_.usedStates());
+  return unheld - kv_.idlePagesOnChains(states_.usedStatesView());
 }
 
 std::optional<Cache::Victim> Cache::reclaimOldest(const VictimScan &scan) {
@@ -522,8 +359,11 @@ std::optional<Cache::Victim> Cache::reclaimOldest(const VictimScan &scan) {
   // stays, and the next goes.
   if (!scan.inUse) {
     for (auto leaf = oldestDeadKvLeaf(0); leaf; leaf = oldestDeadKvLeaf(leaf->id))
-      if (reclaimKvLeaf(leaf->id, scan.timing) == LeafReclaim::Started)
+      if (reclaimKvLeaf(leaf->id, scan.timing) == LeafReclaim::Started) {
+        ++victim_.ordinaryKvVictims;
+        victim_.kvVictimBytes += pool_.bytesPerPage();
         return Victim{true};
+      }
   }
   std::optional<CacheEvictionCandidate> state;
   if (!scan.pagesOnly)
@@ -548,6 +388,11 @@ std::optional<Cache::Victim> Cache::reclaimOldest(const VictimScan &scan) {
     }
     switch (reclaimKvLeaf(kv->id, timing)) {
     case LeafReclaim::Started:
+      if (scan.inUse)
+        ++victim_.inUseKvVictims;
+      else
+        ++victim_.ordinaryKvVictims;
+      victim_.kvVictimBytes += pool_.bytesPerPage();
       return Victim{true};
     case LeafReclaim::Pending:
       // The tier takes no demotion until a transfer lands: the leaves that
@@ -678,6 +523,12 @@ Cache::LeafReclaim Cache::reclaimKvLeaf(uint64_t block, ReclaimTiming timing) {
   return LeafReclaim::Started;
 }
 
+void Cache::countDiskCopyVictim(bool kv) {
+  ++victim_.diskCopyVictims;
+  if (kv && tier_)
+    victim_.kvDiskCopyVictimBytes += tier_->slotBytes();
+}
+
 bool Cache::dropDiskSubtree(uint64_t block) {
   if (states_.writing())
     return false;
@@ -687,6 +538,7 @@ bool Cache::dropDiskSubtree(uint64_t block) {
   for (uint64_t below : subtree) {
     states_.evict(below);
     kv_.erase(below);
+    countDiskCopyVictim(true);
   }
   return true;
 }
@@ -737,10 +589,18 @@ bool Cache::compactExtent() {
     for (size_t index = 0; index < pages; ++index) {
       uint32_t &page = active.pages[index];
       const uint32_t destination = moves.follow(page);
-      if (destination == page)
-        continue;
-      page = destination;
-      first = std::min(first, index);
+      if (destination != page) {
+        page = destination;
+        first = std::min(first, index);
+      }
+      if (index < active.windowPages.size()) {
+        uint32_t &windowPage = active.windowPages[index];
+        const uint32_t windowDestination = moves.follow(windowPage);
+        if (windowDestination != windowPage) {
+          windowPage = windowDestination;
+          first = std::min(first, index);
+        }
+      }
     }
     if (first < pages)
       pagesChanged(active, static_cast<uint32_t>(first));
@@ -764,7 +624,8 @@ uint64_t Cache::pendingBytes() const noexcept {
 
 TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &lookup) {
   Request &active = request(requestId);
-  if (!active.pages.empty() || !active.cachedBlocks.empty()) {
+  if (!active.pages.empty() || !active.windowPages.empty() ||
+      !active.cachedBlocks.empty()) {
     throw std::logic_error("restore target already owns KV pages");
   }
   if (!lookup.state)
@@ -773,6 +634,8 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
   // Resident blocks are a rooted prefix of the chain.
   const auto firstOnDisk = std::find(chain.pages.begin(), chain.pages.end(), KvCache::noPage);
   const auto missing = static_cast<uint32_t>(chain.pages.end() - firstOnDisk);
+  if (missing && windowUnitPages_)
+    throw std::logic_error("packed-window KV cannot restore a linear disk copy");
   std::vector<uint32_t> fresh;
   if (missing) {
     if (!tier_)
@@ -781,6 +644,9 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
     if (!admission.granted())
       return admission;
   }
+  if (windowUnitPages_ &&
+      chain.window.size() != chain.pages.size() * windowUnitPages_)
+    throw std::logic_error("packed-window KV chain has the wrong unit count");
   kv_.retainActive(chain.blocks.back());
   size_t next = 0;
   for (size_t index = 0; index < chain.blocks.size(); ++index) {
@@ -792,6 +658,11 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
       startRestore(block);
     } else {
       pool_.retainPage(chain.pages[index], false);
+      if (windowUnitPages_) {
+        const uint32_t unit = chain.window[index * windowUnitPages_];
+        if (unit != KvCache::noPage)
+          pool_.retainPage(unit, false);
+      }
     }
     if (auto restore = restores_.find(block); restore != restores_.end()) {
       restore->second.waiters.push_back(requestId);
@@ -799,6 +670,7 @@ TokenAdmission Cache::restoreRequest(uint64_t requestId, const CacheLookup &look
     }
   }
   active.pages = std::move(chain.pages);
+  active.windowPages = std::move(chain.window);
   active.cachedBlocks = std::move(chain.blocks);
   pagesChanged(active, 0);
   return {};
@@ -867,6 +739,7 @@ Cache::LeafReclaim Cache::demoteKv(uint64_t block) {
   kv_.setSlot(block, std::move(slot));
   kv_.setTransferring(block, true);
   demotions_.push_back({block, std::move(transfer)});
+  victim_.kvVictimWriteBytes += tier_->slotBytes();
   return LeafReclaim::Started;
 }
 
@@ -895,10 +768,13 @@ bool Cache::freeDiskSpace(bool inUse) {
   const auto kvDuplicate = kv_.diskCandidate(true);
   const auto stateDuplicate = states_.diskCandidate(true);
   if (kvDuplicate || stateDuplicate) {
-    if (older(stateDuplicate, kvDuplicate))
+    if (older(stateDuplicate, kvDuplicate)) {
       states_.dropDisk(stateDuplicate->id);
-    else
+      countDiskCopyVictim(false);
+    } else {
       kv_.setSlot(kvDuplicate->id, nullptr);
+      countDiskCopyVictim(true);
+    }
     return true;
   }
   // A leaf holding a state in use stays with that state.
@@ -913,14 +789,17 @@ bool Cache::freeDiskSpace(bool inUse) {
     if (!used)
       return false;
     states_.evict(used->id);
+    countDiskCopyVictim(false);
     return true;
   }
   if (older(stateOnly, kvLeaf)) {
     states_.evict(stateOnly->id);
+    countDiskCopyVictim(false);
     return true;
   }
   states_.evict(kvLeaf->id);
   kv_.erase(kvLeaf->id);
+  countDiskCopyVictim(true);
   return true;
 }
 
@@ -936,6 +815,7 @@ bool Cache::dropOldestPoint(bool inUse) {
     states_.dropDisk(victim->id);
   else
     states_.evict(victim->id);
+  countDiskCopyVictim(false);
   return true;
 }
 
@@ -947,6 +827,7 @@ bool Cache::dropUnneededCopy() {
     kv_.setSlot(unneeded->id, nullptr);
   else
     kv_.erase(unneeded->id);
+  countDiskCopyVictim(true);
   return true;
 }
 
@@ -1040,78 +921,6 @@ bool Cache::pollTransfers() {
   return progressed;
 }
 
-PersistStatus Cache::persist(uint64_t block) {
-  if (!persistent_)
-    throw std::logic_error("only a persistent tier keeps restore points");
-  if (!kv_.contains(block) || !states_.ordinary(block) || superseded(block))
-    return PersistStatus::Unneeded;
-  if (!kvTierWritable())
-    return PersistStatus::Refused;
-  const KvCache::Chain chain = kv_.chain(block);
-  // A point larger than the whole quota is never kept: making room for it
-  // would give up every other copy first.
-  if (diskBudget_ && uint64_t{chain.blocks.size()} * tier_->slotBytes() + states_.bytes(block) >
-                         diskBudget_->capacityBytes())
-    return PersistStatus::Refused;
-  bool inFlight = false;
-  for (size_t index = 0; index < chain.blocks.size(); ++index) {
-    const uint64_t id = chain.blocks[index];
-    if (kv_.slot(id)) {
-      inFlight = inFlight || kv_.transferring(id);
-      continue;
-    }
-    // Only a resident block lacks a disk copy.
-    if (!restores_.empty() || copies_.size() >= kCopies || !tier_->canDemote())
-      return inFlight ? PersistStatus::Started : PersistStatus::Busy;
-    std::shared_ptr<KvDiskSlot> slot = acquireDiskSlot(false);
-    // Making room gives up the oldest point, which may be this one: it does
-    // not fit then. Otherwise its chain stays whole, as a state needs it.
-    if (!slot || !states_.ordinary(block))
-      return PersistStatus::Refused;
-    auto transfer = tier_->demote(chain.pages[index], slot, completionNotifier_);
-    if (!transfer)
-      return inFlight ? PersistStatus::Started : PersistStatus::Busy;
-    labelKv(id, slot);
-    kv_.setSlot(id, std::move(slot));
-    kv_.setTransferring(id, true);
-    copies_.push_back({id, std::move(transfer)});
-    inFlight = true;
-  }
-  const PersistStatus state = states_.persist(block);
-  if (state == PersistStatus::Durable || state == PersistStatus::Busy)
-    return inFlight ? PersistStatus::Started : state;
-  return state;
-}
-
-void Cache::relabelStates() const { states_.relabel(); }
-
-bool Cache::superseded(uint64_t block) const {
-  if (!kv_.stateBelow(block))
-    return false;
-  uint32_t branches = 0;
-  for (const uint64_t child : kv_.children(block)) {
-    if (holdsOrdinaryState(child) && ++branches > 1)
-      return false;
-  }
-  return branches == 1;
-}
-
-bool Cache::holdsOrdinaryState(uint64_t block) const {
-  std::vector<uint64_t> pending{block};
-  while (!pending.empty()) {
-    const uint64_t id = pending.back();
-    pending.pop_back();
-    if (states_.ordinary(id))
-      return true;
-    // Only where a state lies below is there anything to find.
-    if (kv_.stateBelow(id)) {
-      const std::vector<uint64_t> children = kv_.children(id);
-      pending.insert(pending.end(), children.begin(), children.end());
-    }
-  }
-  return false;
-}
-
 CacheSnapshot Cache::snapshot() const {
   KvTierSnapshot tier = kvTier_;
   tier.pendingPages = pendingPages();
@@ -1122,6 +931,7 @@ CacheSnapshot Cache::snapshot() const {
     tier.fileBytes = diskBudget_->fileBytes();
     tier.readBytes = diskBudget_->readBytes();
     tier.writtenBytes = diskBudget_->writtenBytes();
+    tier.unlinkFailures = diskBudget_->punchFailures();
   }
   if (tier_)
     tier.diskBytes = uint64_t{tier.diskBlocks} * tier_->slotBytes();
@@ -1129,6 +939,7 @@ CacheSnapshot Cache::snapshot() const {
           states_.snapshot(),
           tier,
           lookup_,
+          victim_,
           static_cast<uint32_t>(requests_.size()),
           extentCompactMaxMilliseconds_,
           persistent_,

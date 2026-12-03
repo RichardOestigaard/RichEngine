@@ -12,6 +12,15 @@ bool SsdReaders::Batch::claim(size_t &index) noexcept {
   return index < count_;
 }
 
+bool SsdReaders::Batch::resume() noexcept {
+  const size_t limit = limit_.load(std::memory_order_acquire);
+  if (limit >= count_ || next_.load(std::memory_order_acquire) != count_)
+    return false;
+  next_.store(limit, std::memory_order_release);
+  limit_.store(count_, std::memory_order_release);
+  return true;
+}
+
 void SsdReaders::Batch::end(size_t index, std::exception_ptr failure) {
   if (failure) {
     const std::lock_guard lock(mutex_);
@@ -37,6 +46,14 @@ void SsdReaders::Batch::wait() {
   changed_.wait(lock, [this] {
     const size_t limit = limit_.load(std::memory_order_acquire);
     return done_.load(std::memory_order_acquire) == limit && (limit < count_ || !ended_ || endedReturned_);
+  });
+}
+
+void SsdReaders::Batch::waitEnded(size_t index) {
+  if (index >= count_) throw std::out_of_range("an SSD read task is past its batch");
+  std::unique_lock lock(mutex_);
+  changed_.wait(lock, [this, index] {
+    return ends_[index].load(std::memory_order_acquire);
   });
 }
 
@@ -66,7 +83,7 @@ SsdReaders::SsdReaders(unsigned readers) {
       stopping_ = true;
     }
     wake_.notify_all();
-    for (std::thread &thread : threads_) thread.join();
+    for (std::jthread &thread : threads_) thread.join();
     throw;
   }
 }
@@ -77,7 +94,7 @@ SsdReaders::~SsdReaders() {
     stopping_ = true;
   }
   wake_.notify_all();
-  for (std::thread &thread : threads_) thread.join();
+  for (std::jthread &thread : threads_) thread.join();
 }
 
 void SsdReaders::run(size_t count, const Task &task, Tally *tally) {
@@ -114,6 +131,17 @@ void SsdReaders::halt(Batch &batch) {
   const size_t taken = batch.next_.exchange(batch.count_, std::memory_order_acq_rel);
   batch.limit_.store(std::min({taken, batch.count_, batch.limit_.load(std::memory_order_acquire)}),
                      std::memory_order_release);
+}
+
+void SsdReaders::resume(const std::shared_ptr<Batch> &batch) {
+  if (!batch || !batch->resume()) return;
+  {
+    const std::lock_guard lock(mutex_);
+    const bool queued = std::ranges::any_of(
+        background_, [&](const std::shared_ptr<Batch> &each) { return each == batch; });
+    if (!queued) background_.push_back(batch);
+  }
+  wakeReaders(batch->readers_);
 }
 
 void SsdReaders::stop(Batch &batch) {

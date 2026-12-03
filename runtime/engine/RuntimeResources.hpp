@@ -1,7 +1,7 @@
 #pragma once
 
 #include "ops/Vision.hpp"
-#include "engine/AneFfnStartup.hpp"
+#include "assembly/AneFfnStartup.hpp"
 #include "engine/memory/MemoryPlan.hpp"
 #include "engine/cache/Cache.hpp"
 #include "engine/cache/CacheDirectory.hpp"
@@ -12,7 +12,7 @@
 #include "model/CompositeStateStorage.hpp"
 #include "engine/memory/MemoryAudit.hpp"
 #include "engine/ReleasableMemory.hpp"
-#include "engine/wire/Status.hpp"
+#include "wire/Status.hpp"
 #include "ops/ExecutionPlans.hpp"
 
 #include <array>

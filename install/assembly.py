@@ -344,17 +344,15 @@ def _engine_fingerprint_text() -> str | None:
     return f"{fingerprint['size']}:{fingerprint['mtime_ns']}:{metal}"
 
 
-def _thin_cache_entries(assembly: Path):
-    """The complete packed-cache entries validated for assembly by this engine."""
+def _thin_cache_marked_entries(assembly: Path):
+    """The complete packed-cache entries carrying assembly's validation marker,
+    as (entry, engine fingerprint), whichever engine wrote the fingerprint."""
     root = _packed_cache_root()
     if root is None or not root.is_dir():
         return []
     try:
         owner = assembly.resolve().name
     except OSError:
-        return []
-    fingerprint = _engine_fingerprint_text()
-    if fingerprint is None:
         return []
     entries = []
     for entry in root.iterdir():
@@ -365,9 +363,41 @@ def _thin_cache_entries(assembly: Path):
             lines = marker.read_text().splitlines()
         except OSError:
             continue
-        if len(lines) >= 2 and lines[1] == fingerprint and packed_cache_entry_valid(entry):
-            entries.append((entry, fingerprint))
+        if len(lines) >= 2 and lines[1] and packed_cache_entry_valid(entry):
+            entries.append((entry, lines[1]))
     return entries
+
+
+def _thin_cache_entries(assembly: Path):
+    """The complete packed-cache entries validated for assembly by this engine."""
+    fingerprint = _engine_fingerprint_text()
+    if fingerprint is None:
+        return []
+    return [
+        (entry, fingerprint)
+        for entry, marker in _thin_cache_marked_entries(assembly)
+        if marker == fingerprint
+    ]
+
+
+def thin_cache_revalidatable(assembly: Path) -> bool:
+    """Whether a complete packed cache waits on the native loader's revalidation.
+
+    The marker's engine fingerprint is binary/metallib size and mtime: a
+    provenance nonce, not a kernel or weight-format ABI key. The cache's own
+    key is the native loader's source-plus-image-plan stamp (source digests,
+    image magics, types, sizes and section kinds), so an incidental rebuild
+    does not make its bytes incompatible. Only a native read can decide whether
+    the current plan still selects the entry; a successful read refreshes this
+    marker. Format-changing work must change that plan stamp — the marker must
+    stay a nonce rather than become the compatibility key.
+    """
+    fingerprint = _engine_fingerprint_text()
+    if fingerprint is None:
+        return False
+    return any(
+        marker != fingerprint for _entry, marker in _thin_cache_marked_entries(assembly)
+    )
 
 
 def thin_cache_valid(assembly: Path) -> bool:
@@ -886,7 +916,16 @@ def derived_metadata(models_root: Path, files):
     key = _metadata_key(sources)
 
     def write(stage):
-        contents = gguf.derived_files(*inputs)
+        # Split target shards all enter `inputs` (and therefore the metadata
+        # key), but only part zero carries general/tokenizer metadata. The
+        # optional vision projector follows the target shard list.
+        target_count = sum(
+            1
+            for name in _metadata_inputs(files)
+            if name.startswith(layout.TARGET + "/")
+        )
+        vision = inputs[target_count] if len(inputs) > target_count else None
+        contents = gguf.derived_files(inputs[0], vision)
         if [file_record(path) for path in inputs] != sources:
             raise models.ModelError("GGUF source changed while reading metadata")
         for name, data in contents.items():

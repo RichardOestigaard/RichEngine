@@ -379,7 +379,7 @@ class ServerRecoveryTests(unittest.TestCase):
                             json.loads(response.read())["error"]["type"],
                             "overloaded_error"
                             if path.startswith("/v1/messages")
-                            else "server_error",
+                            else "service_unavailable",
                         )
                     finally:
                         connection.close()

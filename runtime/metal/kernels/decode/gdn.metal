@@ -1,5 +1,6 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/gdn_primitives.h"
+#include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/rms_inverse.h"
 
@@ -411,22 +412,14 @@ template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
 inline void gdn_commit_prefix_batch_phase(
     device const bfloat *packed, device const bfloat *mixed_qkv,
     device const float *decay, device const bfloat *beta,
-    device const uchar *current_0, device const uchar *current_1,
-    device const uchar *current_2, device const uchar *current_3,
-    device uchar *next_0, device uchar *next_1, device uchar *next_2,
-    device uchar *next_3, device const uint *retained,
+    RICHENGINE_LANE_PARAMS(device const uchar *, current),
+    RICHENGINE_LANE_PARAMS(device uchar *, next), device const uint *retained,
     constant GDNBatchCommitParams &params, uint3 group, uint thread_index,
     uint simd_lane, uint simd_group) {
   uint batch = group.z;
   uint layer = group.y;
-  device const uchar *current = batch == 0   ? current_0
-                                : batch == 1 ? current_1
-                                : batch == 2 ? current_2
-                                             : current_3;
-  device uchar *next = batch == 0   ? next_0
-                       : batch == 1 ? next_1
-                       : batch == 2 ? next_2
-                                    : next_3;
+  device const uchar *current = RICHENGINE_LANE_SELECT(batch, current);
+  device uchar *next = RICHENGINE_LANE_SELECT(batch, next);
   const ulong rows = (ulong(layer) * RICHENGINE_MAXIMUM_BATCH_WIDTH + batch) * params.verify_stride;
   packed += rows * PackedWidth;
   mixed_qkv += rows * ConvDim;
@@ -455,23 +448,18 @@ inline void gdn_commit_prefix_batch_phase(
       device const bfloat *mixed_qkv [[buffer(1)]],                           \
       device const float *decay [[buffer(2)]],                                \
       device const bfloat *beta [[buffer(3)]],                                \
-      device const uchar *current_0 [[buffer(4)]],                            \
-      device const uchar *current_1 [[buffer(5)]],                            \
-      device const uchar *current_2 [[buffer(6)]],                            \
-      device const uchar *current_3 [[buffer(7)]],                            \
-      device uchar *next_0 [[buffer(8)]], device uchar *next_1 [[buffer(9)]], \
-      device uchar *next_2 [[buffer(10)]],                                    \
-      device uchar *next_3 [[buffer(11)]],                                    \
-      device const uint *retained [[buffer(12)]],                             \
-      constant GDNBatchCommitParams &params [[buffer(13)]],                   \
+      RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, current, 4), \
+      RICHENGINE_LANE_BUFFER_ARGS(device uchar *, next, 4 + RICHENGINE_MAXIMUM_BATCH_WIDTH), \
+      device const uint *retained [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                             \
+      constant GDNBatchCommitParams &params [[buffer(5 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                   \
       uint3 group [[threadgroup_position_in_grid]],                           \
       uint thread_index [[thread_index_in_threadgroup]],                      \
       uint simd_lane [[thread_index_in_simdgroup]],                           \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                   \
     gdn_commit_prefix_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim,     \
                                   PackedWidth>(                               \
-        packed, mixed_qkv, decay, beta, current_0, current_1, current_2,       \
-        current_3, next_0, next_1, next_2, next_3, retained, params, group,    \
+        packed, mixed_qkv, decay, beta, RICHENGINE_LANE_VALUES(current),                        \
+        RICHENGINE_LANE_VALUES(next), retained, params, group,    \
         thread_index, simd_lane, simd_group);                                 \
   }
 
@@ -560,23 +548,15 @@ template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
 inline void gdn_commit_tree_batch_phase(
     device const bfloat *packed, device const bfloat *mixed_qkv,
     device const float *decay, device const bfloat *beta,
-    device const uchar *current_0, device const uchar *current_1,
-    device const uchar *current_2, device const uchar *current_3,
-    device uchar *next_0, device uchar *next_1, device uchar *next_2,
-    device uchar *next_3, device const uint *retained,
+    RICHENGINE_LANE_PARAMS(device const uchar *, current),
+    RICHENGINE_LANE_PARAMS(device uchar *, next), device const uint *retained,
     device const uint *retained_path,
     constant GDNBatchCommitParams &params, uint3 group, uint thread_index,
     uint simd_lane, uint simd_group) {
   uint batch = group.z;
   uint layer = group.y;
-  device const uchar *current = batch == 0   ? current_0
-                                : batch == 1 ? current_1
-                                : batch == 2 ? current_2
-                                             : current_3;
-  device uchar *next = batch == 0   ? next_0
-                       : batch == 1 ? next_1
-                       : batch == 2 ? next_2
-                                    : next_3;
+  device const uchar *current = RICHENGINE_LANE_SELECT(batch, current);
+  device uchar *next = RICHENGINE_LANE_SELECT(batch, next);
   // The arena's GDN tensors hold verify_stride-row units per lane slot; a
   // tree lane's Nodes rows occupy Nodes/Verify units of the sixteen-row
   // stride a tree batch carries.
@@ -611,24 +591,19 @@ inline void gdn_commit_tree_batch_phase(
       device const bfloat *mixed_qkv [[buffer(1)]],                           \
       device const float *decay [[buffer(2)]],                                \
       device const bfloat *beta [[buffer(3)]],                                \
-      device const uchar *current_0 [[buffer(4)]],                            \
-      device const uchar *current_1 [[buffer(5)]],                            \
-      device const uchar *current_2 [[buffer(6)]],                            \
-      device const uchar *current_3 [[buffer(7)]],                            \
-      device uchar *next_0 [[buffer(8)]], device uchar *next_1 [[buffer(9)]], \
-      device uchar *next_2 [[buffer(10)]],                                    \
-      device uchar *next_3 [[buffer(11)]],                                    \
-      device const uint *retained [[buffer(12)]],                             \
-      device const uint *retained_path [[buffer(13)]],                        \
-      constant GDNBatchCommitParams &params [[buffer(14)]],                   \
+      RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, current, 4), \
+      RICHENGINE_LANE_BUFFER_ARGS(device uchar *, next, 4 + RICHENGINE_MAXIMUM_BATCH_WIDTH), \
+      device const uint *retained [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                             \
+      device const uint *retained_path [[buffer(5 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                        \
+      constant GDNBatchCommitParams &params [[buffer(6 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                   \
       uint3 group [[threadgroup_position_in_grid]],                           \
       uint thread_index [[thread_index_in_threadgroup]],                      \
       uint simd_lane [[thread_index_in_simdgroup]],                           \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                   \
     gdn_commit_tree_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim,       \
                                 PackedWidth>(                                 \
-        packed, mixed_qkv, decay, beta, current_0, current_1, current_2,       \
-        current_3, next_0, next_1, next_2, next_3, retained, retained_path,    \
+        packed, mixed_qkv, decay, beta, RICHENGINE_LANE_VALUES(current),                        \
+        RICHENGINE_LANE_VALUES(next), retained, retained_path,    \
         params, group, thread_index, simd_lane, simd_group);                  \
   }
 
@@ -645,10 +620,8 @@ template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
           class TP, class SP>
 inline void gdn_decode_batch_phase(
     device const bfloat *packed, device const bfloat *conv_weights,
-    device const uchar *current0, device const uchar *current1,
-    device const uchar *current2, device const uchar *current3,
-    device uchar *next0, device uchar *next1, device uchar *next2,
-    device uchar *next3, device bfloat *mixed, device const float *a_scale,
+    RICHENGINE_LANE_PARAMS(device const uchar *, current),
+    RICHENGINE_LANE_PARAMS(device uchar *, next), device bfloat *mixed, device const float *a_scale,
     device const bfloat *dt_bias, device float *decay, device bfloat *beta,
     device const W *gdn_norm_weight, device bfloat *gdn_hidden,
     constant GDNDecodeBatchParams &params,
@@ -657,12 +630,8 @@ inline void gdn_decode_batch_phase(
     TP *table, SP *sums, device uchar *tape_out) {
   constexpr uint ValueWidth = ValueHeads * HeadDim;
   uint batch = group.y;
-  device const uchar *current = batch == 0
-      ? current0
-      : (batch == 1 ? current1 : (batch == 2 ? current2 : current3));
-  device uchar *next = batch == 0
-      ? next0
-      : (batch == 1 ? next1 : (batch == 2 ? next2 : next3));
+  device const uchar *current = RICHENGINE_LANE_SELECT(batch, current);
+  device uchar *next = RICHENGINE_LANE_SELECT(batch, next);
   const uint stride = params.verify_stride;
   packed += ulong(batch) * stride * PackedWidth;
   mixed += ulong(batch) * stride * ConvDim;
@@ -769,30 +738,28 @@ inline void gdn_decode_batch_phase(
 #define GDN_DECODE_BUFFERS(W) \
     device const bfloat *packed [[buffer(0)]], \
     device const bfloat *conv_weights [[buffer(1)]], \
-    device const uchar *current0 [[buffer(2)]], device const uchar *current1 [[buffer(3)]], \
-    device const uchar *current2 [[buffer(4)]], device const uchar *current3 [[buffer(5)]], \
-    device uchar *next0 [[buffer(6)]], device uchar *next1 [[buffer(7)]], \
-    device uchar *next2 [[buffer(8)]], device uchar *next3 [[buffer(9)]], \
-    device bfloat *mixed [[buffer(10)]], device const float *a_scale [[buffer(11)]], \
-    device const bfloat *dt_bias [[buffer(12)]], device float *decay [[buffer(13)]], \
-    device bfloat *beta [[buffer(14)]], device const W *gdn_norm_weight [[buffer(15)]], \
-    device bfloat *gdn_hidden [[buffer(16)]]
+    RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, current, 2), \
+    RICHENGINE_LANE_BUFFER_ARGS(device uchar *, next, 2 + RICHENGINE_MAXIMUM_BATCH_WIDTH), \
+    device bfloat *mixed [[buffer(2 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device const float *a_scale [[buffer(3 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+    device const bfloat *dt_bias [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device float *decay [[buffer(5 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+    device bfloat *beta [[buffer(6 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device const W *gdn_norm_weight [[buffer(7 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+    device bfloat *gdn_hidden [[buffer(8 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]]
 #define GDN_DECODE_THREADS \
     uint2 group [[threadgroup_position_in_grid]], \
     uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 #define GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, table, sums, Layout) \
     threadgroup GdnDecodeShared<HeadDim> shared; \
     gdn_decode_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, 2, Layout>( \
-        packed, conv_weights, current0, current1, current2, current3, next0, \
-        next1, next2, next3, mixed, a_scale, dt_bias, decay, beta, \
+        packed, conv_weights, RICHENGINE_LANE_VALUES(current), \
+        RICHENGINE_LANE_VALUES(next), mixed, a_scale, dt_bias, decay, beta, \
         gdn_norm_weight, gdn_hidden, params, group, lane, simd_group, shared, \
         table, sums, tape);
 // Entries without a table pass null pointers, which skip the write; their Layout only completes the template.
 #define GDN_DECODE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) \
   [[max_total_threads_per_threadgroup(256)]] \
   kernel void Name(GDN_DECODE_BUFFERS(W), \
-      constant GDNDecodeBatchParams &params [[buffer(17)]], \
-      device uchar *tape [[buffer(20)]], GDN_DECODE_THREADS) { \
+      constant GDNDecodeBatchParams &params [[buffer(9 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+      device uchar *tape [[buffer(12 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], GDN_DECODE_THREADS) { \
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, \
                     (device bfloat *)nullptr, (device float *)nullptr, q4sg::Table64) \
   }
@@ -800,9 +767,9 @@ inline void gdn_decode_batch_phase(
 #define GDN_DECODE_TABLE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Layout, W) \
   [[max_total_threads_per_threadgroup(256)]] \
   kernel void Name(GDN_DECODE_BUFFERS(W), \
-      device bfloat *table [[buffer(17)]], device float *sums [[buffer(18)]], \
-      constant GDNDecodeBatchParams &params [[buffer(19)]], \
-      device uchar *tape [[buffer(20)]], GDN_DECODE_THREADS) { \
+      device bfloat *table [[buffer(9 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device float *sums [[buffer(10 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+      constant GDNDecodeBatchParams &params [[buffer(11 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+      device uchar *tape [[buffer(12 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], GDN_DECODE_THREADS) { \
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, table, sums, Layout) \
   }
 
@@ -826,9 +793,9 @@ GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16_vh32, 16, 32, 128, 8192, 12544, 
 #define GDN_DECODE_PACKED_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) \
   [[max_total_threads_per_threadgroup(256)]] \
   kernel void Name(GDN_DECODE_BUFFERS(W), \
-      device half *plane [[buffer(17)]], device uchar *exponents [[buffer(18)]], \
-      constant GDNDecodeBatchParams &params [[buffer(19)]], \
-      device uchar *tape [[buffer(20)]], GDN_DECODE_THREADS) { \
+      device half *plane [[buffer(9 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device uchar *exponents [[buffer(10 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+      constant GDNDecodeBatchParams &params [[buffer(11 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+      device uchar *tape [[buffer(12 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], GDN_DECODE_THREADS) { \
     GDN_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, plane, exponents, gguf_sg::Packed) \
   }
 GDN_DECODE_PACKED_ENTRY(verify_gdn_fused_packed_f32, 16, 48, 128, 10240, 16640, float)
@@ -1023,10 +990,8 @@ template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
           class TP, class SP>
 inline void gdn_decode_tree_batch_phase(
     device const bfloat *packed, device const bfloat *conv_weights,
-    device const uchar *current0, device const uchar *current1,
-    device const uchar *current2, device const uchar *current3,
-    device uchar *next0, device uchar *next1, device uchar *next2,
-    device uchar *next3, device bfloat *mixed, device const float *a_scale,
+    RICHENGINE_LANE_PARAMS(device const uchar *, current),
+    RICHENGINE_LANE_PARAMS(device uchar *, next), device bfloat *mixed, device const float *a_scale,
     device const bfloat *dt_bias, device float *decay, device bfloat *beta,
     device const W *gdn_norm_weight, device bfloat *gdn_hidden,
     device const uint *tree_nodes, device const uint *tree_counts,
@@ -1037,12 +1002,8 @@ inline void gdn_decode_tree_batch_phase(
   constexpr uint Rows = RICHENGINE_TREE_VERIFY_NODES;
   constexpr uint ValueWidth = ValueHeads * HeadDim;
   uint batch = group.y;
-  device const uchar *current = batch == 0
-      ? current0
-      : (batch == 1 ? current1 : (batch == 2 ? current2 : current3));
-  device uchar *next = batch == 0
-      ? next0
-      : (batch == 1 ? next1 : (batch == 2 ? next2 : next3));
+  device const uchar *current = RICHENGINE_LANE_SELECT(batch, current);
+  device uchar *next = RICHENGINE_LANE_SELECT(batch, next);
   packed += ulong(batch) * Rows * PackedWidth;
   mixed += ulong(batch) * Rows * ConvDim;
   decay += ulong(batch) * Rows * ValueHeads;
@@ -1099,42 +1060,40 @@ inline void gdn_decode_tree_batch_phase(
 #define GDN_TREE_DECODE_BUFFERS(W) \
     device const bfloat *packed [[buffer(0)]], \
     device const bfloat *conv_weights [[buffer(1)]], \
-    device const uchar *current0 [[buffer(2)]], device const uchar *current1 [[buffer(3)]], \
-    device const uchar *current2 [[buffer(4)]], device const uchar *current3 [[buffer(5)]], \
-    device uchar *next0 [[buffer(6)]], device uchar *next1 [[buffer(7)]], \
-    device uchar *next2 [[buffer(8)]], device uchar *next3 [[buffer(9)]], \
-    device bfloat *mixed [[buffer(10)]], device const float *a_scale [[buffer(11)]], \
-    device const bfloat *dt_bias [[buffer(12)]], device float *decay [[buffer(13)]], \
-    device bfloat *beta [[buffer(14)]], device const W *gdn_norm_weight [[buffer(15)]], \
-    device bfloat *gdn_hidden [[buffer(16)]], \
-    device const uint *tree_nodes [[buffer(17)]], \
-    device const uint *tree_counts [[buffer(18)]]
+    RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, current, 2), \
+    RICHENGINE_LANE_BUFFER_ARGS(device uchar *, next, 2 + RICHENGINE_MAXIMUM_BATCH_WIDTH), \
+    device bfloat *mixed [[buffer(2 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device const float *a_scale [[buffer(3 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+    device const bfloat *dt_bias [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device float *decay [[buffer(5 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+    device bfloat *beta [[buffer(6 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device const W *gdn_norm_weight [[buffer(7 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+    device bfloat *gdn_hidden [[buffer(8 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+    device const uint *tree_nodes [[buffer(9 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+    device const uint *tree_counts [[buffer(10 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]]
 #define GDN_TREE_DECODE_THREADS \
     uint2 group [[threadgroup_position_in_grid]], \
     uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 #define GDN_TREE_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, table, sums, Layout) \
     threadgroup GdnDecodeShared<HeadDim, RICHENGINE_TREE_VERIFY_NODES> shared; \
     gdn_decode_tree_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, 2, Layout>( \
-        packed, conv_weights, current0, current1, current2, current3, next0, \
-        next1, next2, next3, mixed, a_scale, dt_bias, decay, beta, \
+        packed, conv_weights, RICHENGINE_LANE_VALUES(current), \
+        RICHENGINE_LANE_VALUES(next), mixed, a_scale, dt_bias, decay, beta, \
         gdn_norm_weight, gdn_hidden, tree_nodes, tree_counts, params, group, \
         lane, simd_group, shared, table, sums);
 #define GDN_TREE_DECODE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) \
   kernel void Name(GDN_TREE_DECODE_BUFFERS(W), \
-      constant GDNDecodeBatchParams &params [[buffer(19)]], GDN_TREE_DECODE_THREADS) { \
+      constant GDNDecodeBatchParams &params [[buffer(11 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], GDN_TREE_DECODE_THREADS) { \
     GDN_TREE_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, \
                          (device bfloat *)nullptr, (device float *)nullptr, q4sg::Table64) \
   }
 #define GDN_TREE_DECODE_TABLE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Layout, W) \
   kernel void Name(GDN_TREE_DECODE_BUFFERS(W), \
-      device bfloat *table [[buffer(19)]], device float *sums [[buffer(20)]], \
-      constant GDNDecodeBatchParams &params [[buffer(21)]], GDN_TREE_DECODE_THREADS) { \
+      device bfloat *table [[buffer(11 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device float *sums [[buffer(12 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+      constant GDNDecodeBatchParams &params [[buffer(13 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], GDN_TREE_DECODE_THREADS) { \
     GDN_TREE_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, table, sums, Layout) \
   }
 #define GDN_TREE_DECODE_PACKED_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) \
   kernel void Name(GDN_TREE_DECODE_BUFFERS(W), \
-      device half *plane [[buffer(19)]], device uchar *exponents [[buffer(20)]], \
-      constant GDNDecodeBatchParams &params [[buffer(21)]], GDN_TREE_DECODE_THREADS) { \
+      device half *plane [[buffer(11 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device uchar *exponents [[buffer(12 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+      constant GDNDecodeBatchParams &params [[buffer(13 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], GDN_TREE_DECODE_THREADS) { \
     GDN_TREE_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, plane, exponents, gguf_sg::Packed) \
   }
 
@@ -1310,10 +1269,8 @@ template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
 inline void gdn_decode_split_phase(
     device const bfloat *conv, device const bfloat *tail,
     device const bfloat *conv_weights,
-    device const uchar *current0, device const uchar *current1,
-    device const uchar *current2, device const uchar *current3,
-    device uchar *next0, device uchar *next1, device uchar *next2,
-    device uchar *next3, device bfloat *mixed, device const float *a_scale,
+    RICHENGINE_LANE_PARAMS(device const uchar *, current),
+    RICHENGINE_LANE_PARAMS(device uchar *, next), device bfloat *mixed, device const float *a_scale,
     device const bfloat *dt_bias, device float *decay, device bfloat *beta,
     device bfloat *gdn_hidden,
     constant GDNDecodeBatchParams &params,
@@ -1323,12 +1280,8 @@ inline void gdn_decode_split_phase(
   constexpr uint ValueWidth = ValueHeads * HeadDim;
   constexpr uint TailWidth = PackedWidth - ConvDim - ValueWidth;
   uint batch = group.y;
-  device const uchar *current = batch == 0
-      ? current0
-      : (batch == 1 ? current1 : (batch == 2 ? current2 : current3));
-  device uchar *next = batch == 0
-      ? next0
-      : (batch == 1 ? next1 : (batch == 2 ? next2 : next3));
+  device const uchar *current = RICHENGINE_LANE_SELECT(batch, current);
+  device uchar *next = RICHENGINE_LANE_SELECT(batch, next);
   const uint stride = params.verify_stride;
   conv += ulong(batch) * stride * ConvDim;
   tail += ulong(batch) * stride * TailWidth;
@@ -1550,22 +1503,14 @@ template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
 inline void gdn_commit_split_batch_phase(
     device const bfloat *packed, device const bfloat *mixed_qkv,
     device const float *decay, device const bfloat *beta,
-    device const uchar *current_0, device const uchar *current_1,
-    device const uchar *current_2, device const uchar *current_3,
-    device uchar *next_0, device uchar *next_1, device uchar *next_2,
-    device uchar *next_3, device const uint *retained,
+    RICHENGINE_LANE_PARAMS(device const uchar *, current),
+    RICHENGINE_LANE_PARAMS(device uchar *, next), device const uint *retained,
     constant GDNBatchCommitParams &params, uint3 group, uint thread_index,
     uint simd_lane, uint simd_group) {
   uint batch = group.z;
   uint layer = group.y;
-  device const uchar *current = batch == 0   ? current_0
-                                : batch == 1 ? current_1
-                                : batch == 2 ? current_2
-                                             : current_3;
-  device uchar *next = batch == 0   ? next_0
-                       : batch == 1 ? next_1
-                       : batch == 2 ? next_2
-                                    : next_3;
+  device const uchar *current = RICHENGINE_LANE_SELECT(batch, current);
+  device uchar *next = RICHENGINE_LANE_SELECT(batch, next);
   const ulong rows = (ulong(layer) * RICHENGINE_MAXIMUM_BATCH_WIDTH + batch) * params.verify_stride;
   // The layer's packed region is a flat run of lanes * verify_stride rows
   // carved [conv | z | tail]: the lane's conv columns of flat row
@@ -1600,27 +1545,25 @@ inline void gdn_commit_split_batch_phase(
     device const bfloat *conv [[buffer(0)]], \
     device const bfloat *tail [[buffer(1)]], \
     device const bfloat *conv_weights [[buffer(2)]], \
-    device const uchar *current0 [[buffer(3)]], device const uchar *current1 [[buffer(4)]], \
-    device const uchar *current2 [[buffer(5)]], device const uchar *current3 [[buffer(6)]], \
-    device uchar *next0 [[buffer(7)]], device uchar *next1 [[buffer(8)]], \
-    device uchar *next2 [[buffer(9)]], device uchar *next3 [[buffer(10)]], \
-    device bfloat *mixed [[buffer(11)]], device const float *a_scale [[buffer(12)]], \
-    device const bfloat *dt_bias [[buffer(13)]], device float *decay [[buffer(14)]], \
-    device bfloat *beta [[buffer(15)]], device bfloat *gdn_hidden [[buffer(16)]]
+    RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, current, 3), \
+    RICHENGINE_LANE_BUFFER_ARGS(device uchar *, next, 3 + RICHENGINE_MAXIMUM_BATCH_WIDTH), \
+    device bfloat *mixed [[buffer(3 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device const float *a_scale [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+    device const bfloat *dt_bias [[buffer(5 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device float *decay [[buffer(6 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+    device bfloat *beta [[buffer(7 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], device bfloat *gdn_hidden [[buffer(8 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]]
 #define GDN_SPLIT_THREADS \
     uint2 group [[threadgroup_position_in_grid]], \
     uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]
 #define GDN_SPLIT_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth) \
     threadgroup GdnDecodeShared<HeadDim> shared; \
     gdn_decode_split_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, 2>( \
-        conv, tail, conv_weights, current0, current1, current2, current3, \
-        next0, next1, next2, next3, mixed, a_scale, dt_bias, decay, beta, \
+        conv, tail, conv_weights, RICHENGINE_LANE_VALUES(current), \
+        RICHENGINE_LANE_VALUES(next), mixed, a_scale, dt_bias, decay, beta, \
         gdn_hidden, params, group, lane, simd_group, shared, tape);
 #define GDN_SPLIT_DECODE_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth) \
   [[max_total_threads_per_threadgroup(256)]] \
   kernel void Name(GDN_SPLIT_DECODE_BUFFERS, \
-      constant GDNDecodeBatchParams &params [[buffer(17)]], \
-      device uchar *tape [[buffer(18)]], GDN_SPLIT_THREADS) { \
+      constant GDNDecodeBatchParams &params [[buffer(9 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], \
+      device uchar *tape [[buffer(10 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]], GDN_SPLIT_THREADS) { \
     GDN_SPLIT_DECODE_BODY(KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth) \
   }
 
@@ -1703,23 +1646,18 @@ GDN_GATE_APPLY_PACKED_ENTRY(gdn_gate_apply_packed_vh32, 16, 32, 128, 8192, 12544
       device const bfloat *mixed_qkv [[buffer(1)]],                           \
       device const float *decay [[buffer(2)]],                                \
       device const bfloat *beta [[buffer(3)]],                                \
-      device const uchar *current_0 [[buffer(4)]],                            \
-      device const uchar *current_1 [[buffer(5)]],                            \
-      device const uchar *current_2 [[buffer(6)]],                            \
-      device const uchar *current_3 [[buffer(7)]],                            \
-      device uchar *next_0 [[buffer(8)]], device uchar *next_1 [[buffer(9)]], \
-      device uchar *next_2 [[buffer(10)]],                                    \
-      device uchar *next_3 [[buffer(11)]],                                    \
-      device const uint *retained [[buffer(12)]],                             \
-      constant GDNBatchCommitParams &params [[buffer(13)]],                   \
+      RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, current, 4), \
+      RICHENGINE_LANE_BUFFER_ARGS(device uchar *, next, 4 + RICHENGINE_MAXIMUM_BATCH_WIDTH), \
+      device const uint *retained [[buffer(4 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                             \
+      constant GDNBatchCommitParams &params [[buffer(5 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                   \
       uint3 group [[threadgroup_position_in_grid]],                           \
       uint thread_index [[thread_index_in_threadgroup]],                      \
       uint simd_lane [[thread_index_in_simdgroup]],                           \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                   \
     gdn_commit_split_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim,      \
                                   PackedWidth>(                               \
-        packed, mixed_qkv, decay, beta, current_0, current_1, current_2,      \
-        current_3, next_0, next_1, next_2, next_3, retained, params, group,    \
+        packed, mixed_qkv, decay, beta, RICHENGINE_LANE_VALUES(current),                       \
+        RICHENGINE_LANE_VALUES(next), retained, params, group,    \
         thread_index, simd_lane, simd_group);                                 \
   }
 

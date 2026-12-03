@@ -41,7 +41,7 @@
 #define BLOCK_INDEXER_SCORE_BLOCKS 32u
 #define BLOCK_INDEXER_SCORE_THREADS 256u
 // The select kernel's threads, a threadgroup per row.
-#define BLOCK_INDEXER_SELECT_THREADS 1024u
+#define BLOCK_INDEXER_SELECT_THREADS 256u
 // How far past a row's own tail block the block lists of the tile that holds
 // it read its bitmap (attention_block_lists, metal/abi/PagedAttention.h): a
 // tile of at most RICHENGINE_ATTENTION_BLOCK_ROW_BITS rows lists up to its last
@@ -93,6 +93,20 @@ struct BlockIndexerPendingParams {
 
 static_assert(sizeof(BlockIndexerPendingParams) == 12 + 8 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
               "block indexer pending parameters are the same size on both sides");
+
+// block_indexer_commit_tree's parameters: the lane geometry of a tree verify
+// commit plus the byte distance between two attention layers' pooled-key
+// planes inside every index-table entry.
+struct BlockIndexerTreeCommitParams {
+  uint32_t lanes;
+  uint32_t rows;
+  uint32_t layer_rows;
+  uint32_t index_layer_bytes;
+  uint32_t first_position[RICHENGINE_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(BlockIndexerTreeCommitParams) == 16 + 4 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
+              "block indexer tree commit parameters are the same size on both sides");
 
 // One block to pool: its first token's logical position and RoPE position
 // (t, h, w; text repeats one), to which its pooled key is rotated.

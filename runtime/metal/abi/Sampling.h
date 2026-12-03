@@ -213,10 +213,13 @@ struct SelectorBatchParams {
   // stride): RICHENGINE_DRAFT_SELECTOR_RANK or wider, at most
   // RICHENGINE_DRAFT_SELECTOR_RANK_MAXIMUM. Unused by the other selectors.
   uint32_t rank;
+  // DMTP greedy chain mode: proposal 0 is the native row-1 token, and tail
+  // positions 1..Positions-1 consume candidate rows 0..Positions-2.
+  uint32_t dmtp;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 24 + 8 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
-              "Draft selector parameters are 56 bytes on both sides");
+static_assert(sizeof(SelectorBatchParams) == 28 + 8 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
+              "Draft selector parameters match on host and shader sides");
 
 // The rows of its block each lane of a decode cycle verifies (its verify
 // rows, draft_verify_rows), chosen for the whole batch by expected accepted

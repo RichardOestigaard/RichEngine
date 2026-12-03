@@ -2,6 +2,7 @@
 #include "metal/abi/LfmConv.h"
 #include "metal/abi/Sampling.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
+#include "metal/kernels/common/lane_bindings.h"
 
 // LFM2's short convolution mixer. The packed in_proj row is [B | C | x];
 // the layer computes bx = B*x, runs the causal depthwise convolution over
@@ -152,13 +153,11 @@ kernel void prefill_lfm_conv_v4(
 kernel void verify_lfm_conv(
     device const bfloat *packed [[buffer(0)]],
     device const bfloat *weights [[buffer(1)]],
-    device const bfloat *state0 [[buffer(2)]],
-    device const bfloat *state1 [[buffer(3)]],
-    device const bfloat *state2 [[buffer(4)]],
-    device const bfloat *state3 [[buffer(5)]],
-    device bfloat *mixed [[buffer(6)]],
-    device bfloat *output [[buffer(7)]],
-    constant RichLfmConvParams &params [[buffer(8)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const bfloat *, state, 2),
+    device bfloat *mixed [[buffer(2 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device bfloat *output [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    constant RichLfmConvParams &params
+        [[buffer(4 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
     uint task [[thread_position_in_grid]]) {
   const uint dimension = params.dimension;
   const uint rows = params.rows;
@@ -168,8 +167,7 @@ kernel void verify_lfm_conv(
   const uint lane = task / (rows * dimension);
   const uint row = (task % (rows * dimension)) / dimension;
   const uint channel = task % dimension;
-  device const bfloat *state =
-      lane == 0 ? state0 : lane == 1 ? state1 : lane == 2 ? state2 : state3;
+  device const bfloat *state = RICHENGINE_LANE_SELECT(lane, state);
   const ulong layer_base =
       uint64_t(params.layer) * params.state_layer_bytes / 2;
   const ulong lane_base = ulong(lane) * rows;
@@ -211,8 +209,7 @@ constant uint kLfmVerifyStage = 1024;          // rows*kLfmVerifyVecColumns max
 template <bool Table16>
 static inline void verify_v4_impl(
     device const bfloat *packed, device const bfloat *weights,
-    device const bfloat *state0, device const bfloat *state1,
-    device const bfloat *state2, device const bfloat *state3,
+    RICHENGINE_LANE_PARAMS(device const bfloat *, state),
     device bfloat *mixed, device bfloat *output,
     device bfloat *table, device float *sums,
     threadgroup bfloat4 *staged,
@@ -227,8 +224,7 @@ static inline void verify_v4_impl(
   const uint row = tid / kLfmVerifyVecColumns;
   const uint column = block * kLfmVerifyVecColumns + (tid % kLfmVerifyVecColumns);
   const uint channel = column * 4;
-  device const bfloat *state =
-      lane == 0 ? state0 : lane == 1 ? state1 : lane == 2 ? state2 : state3;
+  device const bfloat *state = RICHENGINE_LANE_SELECT(lane, state);
   const ulong layer_base =
       uint64_t(params.layer) * params.state_layer_bytes / 2;
   const ulong lane_base = ulong(lane) * rows;
@@ -312,17 +308,15 @@ static inline void verify_v4_impl(
 kernel void verify_lfm_conv_v4(
     device const bfloat *packed [[buffer(0)]],
     device const bfloat *weights [[buffer(1)]],
-    device const bfloat *state0 [[buffer(2)]],
-    device const bfloat *state1 [[buffer(3)]],
-    device const bfloat *state2 [[buffer(4)]],
-    device const bfloat *state3 [[buffer(5)]],
-    device bfloat *mixed [[buffer(6)]],
-    device bfloat *output [[buffer(7)]],
-    constant RichLfmConvParams &params [[buffer(8)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const bfloat *, state, 2),
+    device bfloat *mixed [[buffer(2 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device bfloat *output [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    constant RichLfmConvParams &params
+        [[buffer(4 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
     uint group [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]) {
   threadgroup bfloat4 staged[kLfmVerifyStage];
-  verify_v4_impl<false>(packed, weights, state0, state1, state2, state3,
+  verify_v4_impl<false>(packed, weights, RICHENGINE_LANE_VALUES(state),
                         mixed, output, nullptr, nullptr, staged, params,
                         group, tid);
 }
@@ -333,19 +327,17 @@ kernel void verify_lfm_conv_v4(
 kernel void verify_lfm_conv_v4_table16(
     device const bfloat *packed [[buffer(0)]],
     device const bfloat *weights [[buffer(1)]],
-    device const bfloat *state0 [[buffer(2)]],
-    device const bfloat *state1 [[buffer(3)]],
-    device const bfloat *state2 [[buffer(4)]],
-    device const bfloat *state3 [[buffer(5)]],
-    device bfloat *mixed [[buffer(6)]],
-    device bfloat *output [[buffer(7)]],
-    device bfloat *table [[buffer(8)]],
-    device float *sums [[buffer(9)]],
-    constant RichLfmConvParams &params [[buffer(10)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const bfloat *, state, 2),
+    device bfloat *mixed [[buffer(2 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device bfloat *output [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device bfloat *table [[buffer(4 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device float *sums [[buffer(5 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    constant RichLfmConvParams &params
+        [[buffer(6 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
     uint group [[threadgroup_position_in_grid]],
     uint tid [[thread_position_in_threadgroup]]) {
   threadgroup bfloat4 staged[kLfmVerifyStage];
-  verify_v4_impl<true>(packed, weights, state0, state1, state2, state3,
+  verify_v4_impl<true>(packed, weights, RICHENGINE_LANE_VALUES(state),
                        mixed, output, table, sums, staged, params, group,
                        tid);
 }
@@ -359,10 +351,8 @@ kernel void verify_lfm_conv_v4_table16(
 template <uint Vec>
 static inline void commit_impl(
     device const bfloat *mixed, device const uint *retained,
-    device const bfloat *state0_in, device const bfloat *state1_in,
-    device const bfloat *state2_in, device const bfloat *state3_in,
-    device bfloat *state0_out, device bfloat *state1_out,
-    device bfloat *state2_out, device bfloat *state3_out,
+    RICHENGINE_LANE_PARAMS(device const bfloat *, state_in),
+    RICHENGINE_LANE_PARAMS(device bfloat *, state_out),
     constant RichLfmConvParams &params, uint task) {
   using V = LfmVec<Vec>;
   const uint dimension = params.dimension;
@@ -378,10 +368,8 @@ static inline void commit_impl(
   const uint w = (task % lane_tasks) / channels;
   const uint channel = (task % channels) * Vec;
   const uint rows = params.rows;
-  device const bfloat *state_in =
-      lane == 0 ? state0_in : lane == 1 ? state1_in : lane == 2 ? state2_in : state3_in;
-  device bfloat *state_out =
-      lane == 0 ? state0_out : lane == 1 ? state1_out : lane == 2 ? state2_out : state3_out;
+  device const bfloat *state_in = RICHENGINE_LANE_SELECT(lane, state_in);
+  device bfloat *state_out = RICHENGINE_LANE_SELECT(lane, state_out);
   const uint kept = retained[lane];
   if (kept > rows)
     return;
@@ -406,35 +394,27 @@ static inline void commit_impl(
 kernel void commit_lfm_conv(
     device const bfloat *mixed [[buffer(0)]],
     device const uint *retained [[buffer(1)]],
-    device const bfloat *state0_in [[buffer(2)]],
-    device const bfloat *state1_in [[buffer(3)]],
-    device const bfloat *state2_in [[buffer(4)]],
-    device const bfloat *state3_in [[buffer(5)]],
-    device bfloat *state0_out [[buffer(6)]],
-    device bfloat *state1_out [[buffer(7)]],
-    device bfloat *state2_out [[buffer(8)]],
-    device bfloat *state3_out [[buffer(9)]],
-    constant RichLfmConvParams &params [[buffer(10)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const bfloat *, state_in, 2),
+    RICHENGINE_LANE_BUFFER_ARGS(device bfloat *, state_out,
+                                2 + RICHENGINE_MAXIMUM_BATCH_WIDTH),
+    constant RichLfmConvParams &params
+        [[buffer(2 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
     uint task [[thread_position_in_grid]]) {
-  commit_impl<1>(mixed, retained, state0_in, state1_in, state2_in, state3_in,
-                 state0_out, state1_out, state2_out, state3_out, params, task);
+  commit_impl<1>(mixed, retained, RICHENGINE_LANE_VALUES(state_in),
+                 RICHENGINE_LANE_VALUES(state_out), params, task);
 }
 
 kernel void commit_lfm_conv_v4(
     device const bfloat *mixed [[buffer(0)]],
     device const uint *retained [[buffer(1)]],
-    device const bfloat *state0_in [[buffer(2)]],
-    device const bfloat *state1_in [[buffer(3)]],
-    device const bfloat *state2_in [[buffer(4)]],
-    device const bfloat *state3_in [[buffer(5)]],
-    device bfloat *state0_out [[buffer(6)]],
-    device bfloat *state1_out [[buffer(7)]],
-    device bfloat *state2_out [[buffer(8)]],
-    device bfloat *state3_out [[buffer(9)]],
-    constant RichLfmConvParams &params [[buffer(10)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const bfloat *, state_in, 2),
+    RICHENGINE_LANE_BUFFER_ARGS(device bfloat *, state_out,
+                                2 + RICHENGINE_MAXIMUM_BATCH_WIDTH),
+    constant RichLfmConvParams &params
+        [[buffer(2 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
     uint task [[thread_position_in_grid]]) {
-  commit_impl<4>(mixed, retained, state0_in, state1_in, state2_in, state3_in,
-                 state0_out, state1_out, state2_out, state3_out, params, task);
+  commit_impl<4>(mixed, retained, RICHENGINE_LANE_VALUES(state_in),
+                 RICHENGINE_LANE_VALUES(state_out), params, task);
 }
 
 // The comb-tree verify (docs/TREE_VERIFY_DESIGN.md): `params.rows` is the
@@ -446,15 +426,15 @@ kernel void commit_lfm_conv_v4(
 kernel void verify_lfm_conv_tree(
     device const bfloat *packed [[buffer(0)]],
     device const bfloat *weights [[buffer(1)]],
-    device const bfloat *state0 [[buffer(2)]],
-    device const bfloat *state1 [[buffer(3)]],
-    device const bfloat *state2 [[buffer(4)]],
-    device const bfloat *state3 [[buffer(5)]],
-    device bfloat *mixed [[buffer(6)]],
-    device bfloat *output [[buffer(7)]],
-    device const uint *tree_nodes [[buffer(8)]],
-    device const uint *tree_counts [[buffer(9)]],
-    constant RichLfmConvParams &params [[buffer(10)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const bfloat *, state, 2),
+    device bfloat *mixed [[buffer(2 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device bfloat *output [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const uint *tree_nodes
+        [[buffer(4 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const uint *tree_counts
+        [[buffer(5 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    constant RichLfmConvParams &params
+        [[buffer(6 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
     uint task [[thread_position_in_grid]]) {
   const uint dimension = params.dimension;
   const uint rows = params.rows;
@@ -472,8 +452,7 @@ kernel void verify_lfm_conv_tree(
   }
   device const uint *nodes =
       tree_nodes + lane * RICHENGINE_TREE_VERIFY_NODES;
-  device const bfloat *state =
-      lane == 0 ? state0 : lane == 1 ? state1 : lane == 2 ? state2 : state3;
+  device const bfloat *state = RICHENGINE_LANE_SELECT(lane, state);
   const ulong layer_base =
       uint64_t(params.layer) * params.state_layer_bytes / 2;
   const ulong lane_base = ulong(lane) * rows;
@@ -520,15 +499,11 @@ kernel void commit_lfm_conv_tree(
     device const bfloat *mixed [[buffer(0)]],
     device const uint *retained [[buffer(1)]],
     device const uint *retained_path [[buffer(2)]],
-    device const bfloat *state0_in [[buffer(3)]],
-    device const bfloat *state1_in [[buffer(4)]],
-    device const bfloat *state2_in [[buffer(5)]],
-    device const bfloat *state3_in [[buffer(6)]],
-    device bfloat *state0_out [[buffer(7)]],
-    device bfloat *state1_out [[buffer(8)]],
-    device bfloat *state2_out [[buffer(9)]],
-    device bfloat *state3_out [[buffer(10)]],
-    constant RichLfmConvParams &params [[buffer(11)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const bfloat *, state_in, 3),
+    RICHENGINE_LANE_BUFFER_ARGS(device bfloat *, state_out,
+                                3 + RICHENGINE_MAXIMUM_BATCH_WIDTH),
+    constant RichLfmConvParams &params
+        [[buffer(3 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
     uint task [[thread_position_in_grid]]) {
   const uint dimension = params.dimension;
   const uint depth = params.taps - 1;
@@ -541,10 +516,8 @@ kernel void commit_lfm_conv_tree(
   const uint w = (task % lane_tasks) / dimension;
   const uint channel = task % dimension;
   const uint rows = params.rows;
-  device const bfloat *state_in =
-      lane == 0 ? state0_in : lane == 1 ? state1_in : lane == 2 ? state2_in : state3_in;
-  device bfloat *state_out =
-      lane == 0 ? state0_out : lane == 1 ? state1_out : lane == 2 ? state2_out : state3_out;
+  device const bfloat *state_in = RICHENGINE_LANE_SELECT(lane, state_in);
+  device bfloat *state_out = RICHENGINE_LANE_SELECT(lane, state_out);
   const uint kept = retained[lane];
   if (kept > RICHENGINE_TARGET_VERIFY_ROWS)
     return;

@@ -74,3 +74,47 @@ struct DraftContextBatchParams {
 
 static_assert(sizeof(DraftContextBatchParams) == 4 + 4 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
               "Draft context commit parameters are 20 bytes on both sides");
+
+struct DraftAneShadowPrefillParams {
+  uint32_t tokens;
+  uint32_t start_position;
+  // Artifact shadow-ring slots per KV head. The source remains the runtime's
+  // wider physical ring; positions are modulo each width independently.
+  uint32_t shadow_modulus;
+};
+
+static_assert(sizeof(DraftAneShadowPrefillParams) == 12,
+              "Draft ANE shadow prefill parameters are 12 bytes on both sides");
+
+struct DraftAneShadowCommitParams {
+  uint32_t start_position[RICHENGINE_MAXIMUM_BATCH_WIDTH];
+  uint32_t query_rows;
+  uint32_t shadow_modulus;
+};
+
+static_assert(sizeof(DraftAneShadowCommitParams) == 8 + 4 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
+              "Draft ANE shadow commit parameters are 24 bytes on both sides");
+
+struct DraftAneMaskParams {
+  // Physical ring slots per KV head, the effective attention window and the
+  // batch width. cache_length is the next query row's logical position: the
+  // committed context occupies [length - (window - 1), length).
+  uint32_t ring_modulus;
+  uint32_t window;
+  uint32_t lanes;
+  // Nonzero reads cache_length from the bound DecodeStepPackLane block.
+  uint32_t device_pack;
+  uint32_t cache_length[RICHENGINE_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(DraftAneMaskParams) == 16 + 4 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
+              "Draft ANE mask parameters are 32 bytes on both sides");
+
+struct DraftAneShadowRebuildParams {
+  // Elements of one lane's K or V ring of one layer.
+  uint32_t elements_per_lane;
+  uint32_t lanes;
+};
+
+static_assert(sizeof(DraftAneShadowRebuildParams) == 8,
+              "Draft ANE shadow rebuild parameters are 8 bytes on both sides");

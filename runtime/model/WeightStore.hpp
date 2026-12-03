@@ -97,6 +97,11 @@ readAffineProjection(WeightFile &file, uint32_t outputSize, uint32_t inputSize,
 // model/GgufImageLayout.hpp).
 [[nodiscard]] ops::QuantizedSegment readQuantizedSegment(WeightFile &file,
                                                    std::string_view label);
+// The metadata-only routed-expert section of a streamExperts GGUF image:
+// consume and validate its descriptor, but return no resident planes. The
+// result is only valid on the streamed expert execution path.
+[[nodiscard]] ops::QuantizedSegment readStreamedQuantizedSegment(
+    WeightFile &file, std::string_view label);
 // A single-tensor projection; its descriptor must hold the layout's sizes.
 [[nodiscard]] ops::Projection readBlockProjection(WeightFile &file, uint32_t outputSize,
                                                   uint32_t inputSize, std::string_view label);

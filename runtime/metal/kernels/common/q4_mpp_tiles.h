@@ -11,6 +11,14 @@
 // Packed Q4 stores 256-column tiles.
 constant constexpr ushort kQ4StorageColumns = 256;
 
+// Opt-in experiment: double-buffer each 256-input block's scale/bias vectors
+// in threadgroup memory instead of reading them per element from device
+// memory. The staging stores bit-identical bf16 values; only their access
+// path moves.
+#ifndef RICHENGINE_Q4_STAGE_EPILOGUE
+#define RICHENGINE_Q4_STAGE_EPILOGUE 0
+#endif
+
 // Resolve cooperative fragment traversal once, outside the quant-group loop.
 // The compact path is used only after every validity bit matches; a different
 // compiler/device layout retains the intrinsic-checked traversal.
@@ -90,6 +98,54 @@ inline void q4_store_input_sums(device const bfloat *input, uint input_size,
   }
 }
 
+// One 256-input block's scale/bias vectors for the tile's columns, copied
+// into the block parity's slot. Each quant group holds scale then bias;
+// GateUp stages its up stream after the gate's four groups. The flattened
+// walk gives adjacent threads adjacent device addresses. Staging shares the
+// input-sum block's existing end-of-block barrier, so the opt-in path adds no
+// threadgroup synchronization to the direct tile.
+template <ushort TileN, bool GateUp, ushort Simdgroups>
+__attribute__((always_inline)) inline void q4_stage_epilogue_block(
+    device bfloat *scales_0, device bfloat *biases_0, device bfloat *scales_1,
+    device bfloat *biases_1, threadgroup bfloat *epilogue_stage, uint tile,
+    uint quant_groups, uint tile_offset, uint first_group, uint end_group,
+    uint thread_index) {
+  constexpr ushort stream_values = 2 * TileN;
+  constexpr ushort block_stream_values = 4 * stream_values;
+  constexpr ushort slot_values =
+      GateUp ? 2 * block_stream_values : block_stream_values;
+  threadgroup bfloat *slot =
+      epilogue_stage + ((first_group >> 2) & 1) * slot_values;
+  constexpr uint threads = uint(Simdgroups) * 32;
+  constexpr uint vector_chunks = TileN / 8;
+  constexpr uint group_chunks = 2 * vector_chunks;
+  constexpr uint block_chunks = 4 * group_chunks;
+  constexpr uint streams = GateUp ? 2 : 1;
+  static_assert(TileN % 8 == 0, "scale vectors copy as uint4 chunks");
+  for (uint e = thread_index; e < streams * block_chunks; e += threads) {
+    const uint stream = e / block_chunks;
+    const uint block_chunk = e - stream * block_chunks;
+    const uint group = block_chunk / group_chunks;
+    const uint quant_group = first_group + group;
+    if (quant_group >= end_group)
+      continue;
+    const uint r = block_chunk - group * group_chunks;
+    const bool scale = r < vector_chunks;
+    const uint chunk = scale ? r : r - vector_chunks;
+    const ulong base =
+        (ulong(tile) * quant_groups + quant_group) * kQ4StorageColumns +
+        tile_offset;
+    device bfloat *source = stream == 0
+        ? (scale ? scales_0 : biases_0)
+        : (scale ? scales_1 : biases_1);
+    threadgroup bfloat *dst_base =
+        slot + stream * block_stream_values + group * stream_values +
+        (scale ? 0 : TileN);
+    reinterpret_cast<threadgroup uint4 *>(dst_base)[chunk] =
+        reinterpret_cast<device uint4 *>(source + base)[chunk];
+  }
+}
+
 // The output at `index` of element i of a tile's fp32 sums, sums_0 the
 // projection's (the gate's for GateUp) and sums_1 GateUp's up projection's.
 // The projection rounds once to bf16, except into an fp32 destination (a
@@ -144,7 +200,11 @@ __attribute__((always_inline)) inline void q4_mpp_tile_sums(
     device bfloat *biases_0, device uchar *weights_1, device bfloat *scales_1,
     device bfloat *biases_1, uint input_size, threadgroup float *input_sums,
     uint output_origin, uint first_group, uint end_group, uint simd_lane,
-    uint simd_group, const thread Store &store) {
+    uint simd_group, const thread Store &store,
+    threadgroup bfloat *epilogue_stage = nullptr) {
+#if !RICHENGINE_Q4_STAGE_EPILOGUE
+  (void)epilogue_stage;
+#endif
   auto a = tensor(input, dextents<int, 2>{int(input_size), Rows},
                   array<int, 2>{1, int(input_size)});
   constexpr auto descriptor =
@@ -187,6 +247,13 @@ __attribute__((always_inline)) inline void q4_mpp_tile_sums(
                                         input_sums,
                                         ((first_group >> 2) & 1) * (4 * Rows),
                                         simd_lane, simd_group);
+#if RICHENGINE_Q4_STAGE_EPILOGUE
+  const uint thread_index = simd_group * 32 + simd_lane;
+  if (epilogue_stage != nullptr)
+    q4_stage_epilogue_block<TileN, GateUp, Simdgroups>(
+        scales_0, biases_0, scales_1, biases_1, epilogue_stage, tile,
+        quant_groups, tile_offset, first_group & ~3u, end_group, thread_index);
+#endif
   threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
   // Both steps are inlined so the loop is one body in the AIR; left as calls,
   // the 16- to 32-row tiles measured 1-3% slower.
@@ -220,18 +287,43 @@ __attribute__((always_inline)) inline void q4_mpp_tile_sums(
              [&](ushort i) __attribute__((always_inline)) {
       auto index = accumulated_0.get_multidimensional_index(i);
       uint row = index[1];
-      ulong parameter =
-          (ulong(tile) * quant_groups + quant_group) * kQ4StorageColumns +
-          tile_offset + index[0];
       uint sum_offset =
           ((quant_group >> 2) & 1) * (4 * Rows) + (quant_group & 3) * Rows;
-      accumulated_0[i] +=
-          partial_0[i] * float(scales_0[parameter]) +
-          input_sums[sum_offset + row] * float(biases_0[parameter]);
-      if constexpr (GateUp) {
-        accumulated_1[i] +=
-            partial_1[i] * float(scales_1[parameter]) +
-            input_sums[sum_offset + row] * float(biases_1[parameter]);
+#if RICHENGINE_Q4_STAGE_EPILOGUE
+      if (epilogue_stage != nullptr) {
+        constexpr ushort stream_values = 2 * TileN;
+        constexpr ushort block_stream_values = 4 * stream_values;
+        constexpr ushort slot_values =
+            GateUp ? 2 * block_stream_values : block_stream_values;
+        threadgroup const bfloat *block =
+            epilogue_stage + ((quant_group >> 2) & 1) * slot_values;
+        threadgroup const bfloat *slot =
+            block + (quant_group & 3) * stream_values;
+        const uint column = index[0];
+        accumulated_0[i] +=
+            partial_0[i] * float(slot[column]) +
+            input_sums[sum_offset + row] * float(slot[TileN + column]);
+        if constexpr (GateUp) {
+          threadgroup const bfloat *up =
+              slot + block_stream_values;
+          accumulated_1[i] +=
+              partial_1[i] * float(up[column]) +
+              input_sums[sum_offset + row] * float(up[TileN + column]);
+        }
+      } else
+#endif
+      {
+        ulong parameter =
+            (ulong(tile) * quant_groups + quant_group) * kQ4StorageColumns +
+            tile_offset + index[0];
+        accumulated_0[i] +=
+            partial_0[i] * float(scales_0[parameter]) +
+            input_sums[sum_offset + row] * float(biases_0[parameter]);
+        if constexpr (GateUp) {
+          accumulated_1[i] +=
+              partial_1[i] * float(scales_1[parameter]) +
+              input_sums[sum_offset + row] * float(biases_1[parameter]);
+        }
       }
     });
     if ((quant_group & 3) == 3 && quant_group + 1 < end_group) {
@@ -239,6 +331,13 @@ __attribute__((always_inline)) inline void q4_mpp_tile_sums(
       q4_store_input_sums<Rows, Simdgroups>(
           input, input_size, quant_group * 64 + 64, input_sums,
           (next_group & 1) * (4 * Rows), simd_lane, simd_group);
+#if RICHENGINE_Q4_STAGE_EPILOGUE
+      if (epilogue_stage != nullptr)
+        q4_stage_epilogue_block<TileN, GateUp, Simdgroups>(
+            scales_0, biases_0, scales_1, biases_1, epilogue_stage, tile,
+            quant_groups, tile_offset, quant_group + 1, end_group,
+            thread_index);
+#endif
       threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
     }
   };
@@ -444,7 +543,8 @@ inline void q4_mpp_tile(
     device bfloat *biases_0, device Out *output_0, device uchar *weights_1,
     device bfloat *scales_1, device bfloat *biases_1, device bfloat *residual,
     uint output_size, uint input_size, threadgroup float *input_sums,
-    uint output_origin, uint simd_lane, uint simd_group) {
+    uint output_origin, uint simd_lane, uint simd_group,
+    threadgroup bfloat *epilogue_stage = nullptr) {
   q4_mpp_tile_sums<Rows, TileN, GateUp, Simdgroups, Pipelined>(
       input, weights_0, scales_0, biases_0, weights_1, scales_1, biases_1,
       input_size, input_sums, output_origin, 0, input_size / 64, simd_lane,
@@ -457,7 +557,7 @@ inline void q4_mpp_tile(
       q4_store_output<GateUp, AddResidual, MultiplySiluGate>(
           accumulated_0, accumulated_1, i, residual, output_0, output_index);
     });
-  });
+  }, epilogue_stage);
   // Persistent callers run the next tile on the same scratch straight away,
   // and its prologue rewrites input-sum region 0 while a straggling simdgroup
   // may still read that region in the last quant-group block's epilogue (the

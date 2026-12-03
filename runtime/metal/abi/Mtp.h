@@ -4,6 +4,8 @@
 // (kernels/decode/mtp.metal). All are packed u32 records the encode fills
 // by value; nothing here exceeds 48 bytes.
 
+#include "metal/abi/ExecutionGeometry.h"
+
 #ifdef __METAL__
 #include <metal_stdlib>
 using namespace metal;
@@ -67,7 +69,7 @@ struct MtpKvStoreParams {
   float rmsEps;
   // Mode 1's per-lane first committed slot (the host span, which has no
   // device row; RICHENGINE_MAXIMUM_BATCH_WIDTH entries).
-  uint32_t startPositions[4];
+  uint32_t startPositions[RICHENGINE_MAXIMUM_BATCH_WIDTH];
 };
 
 // mtp_kv_store_prefill: one prefill span's keys and values into the span's

@@ -102,6 +102,9 @@ enum class DecodeTensor : uint32_t {
   GemmaResidual,
   ZeroResidual,
   PageTable,
+  // Parallel packed sliding-window unit table, indexed by state lane like
+  // PageTable. Empty for linear KV storage.
+  WindowPageTable,
   // Indexed by state lane, like PageTable: a penalized request's penalty
   // words (ops::Sampling::rebuildPenaltyWords).
   PenaltyState,
@@ -253,6 +256,10 @@ public:
           tensors_[lane][tensor] = backend_.view(
               base_, cursor + uint64_t{lane} * stride, sizes[tensor]);
         }
+        for (uint32_t lanes = 1; lanes <= kLaneCount; ++lanes) {
+          slices_[lanes - 1][tensor] = backend_.view(
+              base_, cursor, uint64_t{lanes} * stride);
+        }
       }
       cursor +=
           alignUp(checkedMultiply(stride, kLaneCount, "decode tensor"));
@@ -314,21 +321,16 @@ public:
     return tensors_[lane][static_cast<uint32_t>(tensor)];
   }
 
-  [[nodiscard]] metal::MetalBuffer packed(DecodeTensor tensor, uint32_t lanes) const {
+  // The first `lanes` lanes of `tensor`, a view built with the arena:
+  // decode binds dozens of these, so none allocates or copies a view here.
+  [[nodiscard]] const metal::MetalBuffer &packed(DecodeTensor tensor, uint32_t lanes) const {
     if (!lanes || lanes > kLaneCount)
       throw std::out_of_range("invalid packed decode width");
     if (isLayerMajorTensor(tensor)) {
       throw std::logic_error(
           "layer-major decode scratch requires a layer view");
     }
-    const uint32_t index = static_cast<uint32_t>(tensor);
-    // Model-specific scratch is represented by an empty buffer.  The
-    // selected target graph consumes either dense-FFN or MoE tensors, never
-    // both, so no dummy allocation is needed for the inactive operator.
-    if (!sizes_[index])
-      return {};
-    return backend_.view(base_, offsets_[index],
-                         uint64_t{lanes} * sizes_[index]);
+    return slices_[lanes - 1][static_cast<uint32_t>(tensor)];
   }
 
   [[nodiscard]] ops::MoeScratch moeScratch(uint32_t lanes) const {
@@ -432,6 +434,9 @@ private:
   RuntimeGeometry geometry_;
   metal::MetalBuffer base_;
   std::array<std::array<metal::MetalBuffer, decodeTensorCount>, kLaneCount> tensors_{};
+  // slices_[lanes - 1][tensor]: packed()'s prebuilt width views, empty for
+  // an unused tensor.
+  std::array<std::array<metal::MetalBuffer, decodeTensorCount>, kLaneCount> slices_{};
   std::array<uint64_t, decodeTensorCount> offsets_{};
   std::array<uint64_t, decodeTensorCount> sizes_{};
   metal::MetalBuffer gateScratch_;

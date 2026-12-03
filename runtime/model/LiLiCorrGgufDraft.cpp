@@ -7,6 +7,8 @@
 #include "model/GgufPreparation.hpp"
 #include "model/WeightLayout.hpp"
 
+#include <bit>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -139,6 +141,9 @@ public:
                                 {reinterpret_cast<uint8_t *>(&scale), sizeof(scale)});
         repack.scale = scale;
       }
+      const uint32_t bits = std::bit_cast<uint32_t>(repack.scale);
+      std::memcpy(image_.fills.back().bytes.data() + offsetof(GgufTensorDescriptor, reserved),
+                  &bits, sizeof(bits));
     }
     repack.sources.push_back(tensorRows(
         tensor, rows, ggufRowBytes(kQuantFormats[format], columns)));

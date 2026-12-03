@@ -7,11 +7,14 @@
 #include "metal/abi/MoE.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace richengine::ops {
@@ -23,6 +26,114 @@ static_assert(offsetof(MoeExpertParams, expert_stride_bytes_0) == 24);
 // calls this per step).
 bool packedDisabled() {
   return tuning().moePackedOff;
+}
+
+// The formats an expert pass decodes, its pipeline's function constants:
+// each once in ascending order, the last repeated past them (upstream's
+// passFormats), so passes of one format set share a pipeline.
+template <size_t Count>
+std::array<uint32_t, Count> passFormats(std::array<uint32_t, Count> formats) {
+  std::sort(formats.begin(), formats.end());
+  const auto distinct = std::unique(formats.begin(), formats.end());
+  std::fill(distinct, formats.end(), distinct[-1]);
+  return formats;
+}
+
+bool ggufFormatSpecializationEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("RICHENGINE_MOE_GGUF_FORMAT_SPECIALIZE");
+    return !value || *value == '\0' || std::string_view(value) != "0";
+  }();
+  return enabled;
+}
+
+bool ggufStreamFusedEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("RICHENGINE_MOE_GGUF_STREAM_FUSED");
+    return !value || *value == '\0' || std::string_view(value) != "0";
+  }();
+  return enabled;
+}
+
+bool ggufForceStagedEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("RICHENGINE_MOE_GGUF_FORCE_STAGED");
+    return value && *value && std::string_view(value) != "0";
+  }();
+  return enabled;
+}
+
+bool ggufStreamK2Enabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("RICHENGINE_MOE_GGUF_STREAM_K2");
+    return value && *value && std::string_view(value) != "0";
+  }();
+  return enabled;
+}
+
+// Experimental 64-column fused gate/up ownership. Two independent 32-column
+// halves share one wider threadgroup; every output column keeps the same
+// one-partition arithmetic chain. Off by default until sustained measurement.
+bool ggufStreamGu64Enabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("RICHENGINE_MOE_GGUF_STREAM_GU64");
+    return value && *value && std::string_view(value) != "0";
+  }();
+  return enabled;
+}
+
+bool ggufColumnAllEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("RICHENGINE_MOE_GGUF_COLUMN_ALL");
+    return value && *value && std::string_view(value) != "0";
+  }();
+  return enabled;
+}
+
+// Experimental slot-aware register-matrix down projection for qwen4exp's
+// compact streamed hit/miss passes. Off means bit-for-bit the existing
+// staged/column streamed down dispatch, including the workspace footprint.
+bool qwen4ExpertSgDownEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_SG_DOWN");
+    return value && *value && std::string_view(value) != "0";
+  }();
+  return enabled;
+}
+
+// Experimental slot-aware register-matrix gate/up projections for qwen4exp's
+// compact streamed hit/miss passes. Off means bit-for-bit the existing fused
+// staged/column streamed gate/up dispatch, including the workspace footprint.
+bool qwen4ExpertSgGateUpEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_SG_GATEUP");
+    return value && *value && std::string_view(value) != "0";
+  }();
+  return enabled;
+}
+
+// NVIDIA Nemotron's ungated latent experts decode faster in tile-major
+// order on their captured low-occupancy routes; other GGUF blocks keep the
+// opt-in flag alone.
+bool ggufTileMajorDecode(const MoeShape &shape, const MoePlan &plan) {
+  return plan.phase() == MoePhase::Decode && !tuning().moeTileMajorOff &&
+         (tuning().moeTileMajor || (shape.ungatedExperts && shape.latentSize));
+}
+
+// The pipeline name of a format-specialized GGUF expert pass. `fc` values
+// are parsed by MetalEncode.mm into function constants 1..4; the plain name
+// remains the run-time-format diagnostic path.
+template <size_t Count>
+std::string specializedGgufKernel(std::string base,
+                                  std::array<uint32_t, Count> formats) {
+  if (!ggufFormatSpecializationEnabled()) return base;
+  formats = passFormats(formats);
+  base += "|fc=";
+  for (size_t index = 0; index < Count; ++index) {
+    if (index) base += '+';
+    base += std::to_string(formats[index]);
+  }
+  return base;
 }
 
 // RICHENGINE_MOE_STATS=1 logs each MoE dispatch's routed-expert union: the
@@ -74,22 +185,39 @@ bool matches(const ExpertProjection &projection, uint32_t experts,
   return uint64_t{experts - 1} <= (available - payloadBytes) / stride;
 }
 
-// A float segment holds [output][input] floats in plane0; a quantized one
-// its planes in a GGUF_FMT_* format.
+// A float segment holds [output][input] values of its float element type in
+// plane0; a quantized one its planes in a GGUF_FMT_* format.
 bool matches(const QuantizedSegment &segment, uint32_t output, uint32_t input,
              bool floatWeights) noexcept {
   if (!segment.plane0 || segment.isFloat() != floatWeights ||
       segment.outputSize != output || segment.inputSize != input)
     return false;
   return floatWeights
-             ? segment.plane0.sizeBytes() >= uint64_t{output} * input * sizeof(float)
+             ? segment.plane0.sizeBytes() >= uint64_t{output} * input * segment.floatElementBytes()
              : segment.formatId < GGUF_FMT_COUNT && segment.meta;
+}
+
+// A metadata-only routed segment has no planes to size, but its shape and
+// quantized format still participate in the same validation. The streamed
+// expert passes validate the arena's exact per-expert slices separately.
+bool matchesStreamed(const QuantizedSegment &segment, uint32_t output,
+                     uint32_t input) noexcept {
+  return segment.isStreamed() && segment.outputSize == output &&
+         segment.inputSize == input && segment.formatId < GGUF_FMT_COUNT;
+}
+
+bool hasStreamedRoutedExperts(const BlockMoeWeights &weights) noexcept {
+  return weights.gate.routed.isStreamed() || weights.up.routed.isStreamed() ||
+         weights.down.routed.isStreamed();
 }
 
 bool matches(const BlockExpertProjection &projection, uint32_t experts,
              uint32_t output, uint32_t input, uint32_t sharedOutput,
              uint32_t sharedInput, bool sharedExpert) noexcept {
-  return matches(projection.routed, experts * output, input, false) &&
+  const uint32_t routedOutput = experts * output;
+  const bool routed = matches(projection.routed, routedOutput, input, false) ||
+                      matchesStreamed(projection.routed, routedOutput, input);
+  return routed &&
          (!sharedExpert ||
           matches(projection.shared, sharedOutput, sharedInput, false));
 }
@@ -195,6 +323,9 @@ void validate(const MoeWeights &weights, MoeShape shape) {
         !matches(blocks.down, geometry.experts, geometry.outputSize,
                  geometry.intermediate, hidden, sharedInter, shared))
       throw std::invalid_argument("block MoE weights do not match execution shape");
+    if (shared && !shape.sharedExpertUnitWeight &&
+        blocks.sharedScalarGate.formatId != QuantizedSegment::kFloat32)
+      throw std::invalid_argument("the MoE shared scalar gate is not F32");
     return;
   }
   const AffineMoeWeights &affine = weights.affine();
@@ -253,7 +384,7 @@ MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows,
   // slot the shared routes aim at strides the routed width, so the rows
   // keep a region of their own instead).
   const uint64_t sharedInterBytes =
-      shape.sharedExpertUnitWeight
+      shape.usesDenseSharedExpert()
           ? uint64_t{rows} * shape.sharedIntermediate() * sizeof(uint16_t)
           : 0;
   const uint32_t outputWidth = splitExperts ? widest : width;
@@ -272,8 +403,19 @@ MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows,
   // of the intermediates), each indexed by its own row stride.
   const uint64_t packedBytes = packedPlane ? groupedRows * widest * sizeof(uint16_t) : 0;
   const uint64_t exponentBytes = packedPlane ? groupedRows * (widest / 32) : 0;
+  // Streamed qwen4exp plans stay Staged while the experimental register
+  // down pass reads Table16. Reserve the sums of the down width even though
+  // the plan itself is not Register; shape.expertIntermediateSize is the
+  // model-wide padded bound, so compact 640-wide layers fit inside it.
+  const uint64_t registerSums =
+      table16 ? tableSumsBytes(LinearInput::Table16, widest, groupedRows) : 0;
+  const uint64_t streamedSgDownSums =
+      !table16 && shape.weightLayout == WeightLayout::Block32 &&
+              (qwen4ExpertSgDownEnabled() || qwen4ExpertSgGateUpEnabled())
+          ? tableSumsBytes(LinearInput::Table16, widest, groupedRows)
+          : 0;
   const uint64_t sumsBytes =
-      std::max(table16 ? tableSumsBytes(LinearInput::Table16, widest, groupedRows) : 0, exponentBytes);
+      std::max({registerSums, streamedSgDownSums, exponentBytes});
   // K-split packed expert tiles, decode plans only (kMoeExpertSplits; the
   // prefill tiles' grid already saturates): fp32 partials per tile and
   // split, one arrival counter per 64-column segment of a tile.
@@ -291,7 +433,7 @@ MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows,
   const uint64_t i8codes = int8Passes ? int8TableBytes(shape.hiddenSize, rows) : 0;
   const uint64_t i8scales = int8Passes ? int8ScaleBytes(shape.hiddenSize, rows) : 0;
   const uint64_t sharedInputBytes =
-      shape.sharedExpertUnitWeight && shape.weightLayout == WeightLayout::Block32
+      shape.usesDenseSharedExpert() && shape.weightLayout == WeightLayout::Block32
           ? uint64_t{tileRows} * std::max(shape.hiddenSize, shape.sharedIntermediate()) *
                 sizeof(uint16_t)
           : 0;
@@ -303,6 +445,9 @@ MoeWorkspace workspaceFor(MoeShape shape, uint32_t rows, uint32_t tileRows,
                                              : sizeof(uint32_t)),
           groupedRows * sizeof(uint32_t), routes * sizeof(uint32_t),
           std::max(tableBytes(table16 ? widest : width, groupedRows), scoreBytes),
+          shape.weightLayout == WeightLayout::Block32
+              ? groupedRows * shape.expertIntermediateSize * sizeof(uint16_t)
+              : 0,
           groupedRows * shape.expertIntermediateSize * sizeof(uint16_t) +
               sharedInterBytes,
           groupedRows * outputWidth * sizeof(uint16_t), sumsBytes, packedBytes,
@@ -355,8 +500,9 @@ void addAffineExperts(metal::CommandGraph &graph, const MoeBuffers &buffers,
   // grouped tile at one column — same-expert row-tiles read identical
   // weight slices back-to-back. The kernels remap group through
   // params.tile_major.
-  const uint32_t expertTileMajor =
-      tuning().moeTileMajor && plan.phase() == MoePhase::Decode ? 1u : 0u;
+  const bool tileMajor = tuning().moeTileMajor && !tuning().moeTileMajorOff &&
+                         plan.phase() == MoePhase::Decode;
+  const uint32_t expertTileMajor = tileMajor ? 1u : 0u;
   const MoeExpertParams gateUp{shape.hiddenSize, shape.expertIntermediateSize,
                                shape.experts, routesPerRow, expertTileMajor,
                                weights.expertGate.expertStrideBytes,
@@ -467,14 +613,13 @@ void addGgufExperts(metal::CommandGraph &graph, const MoeBuffers &buffers,
   // threadgroups sweep a tile's column blocks for every grouped tile at one
   // column, so same-expert row-tiles re-read identical weight slices while
   // they are still cache-resident.
-  const uint32_t ggufTileMajor =
-      tuning().moeTileMajor && plan.phase() == MoePhase::Decode ? 1u : 0u;
+  const uint32_t ggufTileMajor = ggufTileMajorDecode(shape, plan) ? 1u : 0u;
   // RICHENGINE_MOE_INDIRECT_DISPATCH: the grouping kernel writes the expert
   // passes' grids after the live tile count (kMoeGateUpGridOffset /
   // kMoeDownGridOffset in the tile-count scratch), and each pass launches
   // indirectly on them — `groups` stays the recorded bound the snapshots
   // compare. Off, the pass adds directly as before.
-  const auto dispatch = [&](std::string kernel, std::vector<metal::MetalBuffer> bindings,
+  const auto dispatch = [&](std::string kernel, metal::BufferList bindings,
                             const auto &params, metal::DispatchSize groups,
                             metal::DispatchSize threads, uint32_t gridOffset) {
     if (indirectDispatch)
@@ -493,7 +638,7 @@ void addGgufExperts(metal::CommandGraph &graph, const MoeBuffers &buffers,
     // shared-segment slots bind the routed segment.
     const QuantizedSegment &shared =
         shape.sharedExpert ? projection.shared : projection.routed;
-    std::vector<metal::MetalBuffer> bindings{input};
+    metal::BufferList bindings{input};
     if (table16) bindings.push_back(scratch.groupedSums);
     // The packed kernels take the fp16 plane and the exponent bytes ahead of
     // the tile descriptors; their MXFP4 segments read them, the rest stage
@@ -534,7 +679,7 @@ void addGgufExperts(metal::CommandGraph &graph, const MoeBuffers &buffers,
     dispatch(kernel + epilogue + suffix + precision, std::move(bindings),
              MoeGgufExpertParams{k, n, geometry.experts, projection.routed.formatId,
                                  shared.formatId, splits, ggufTileMajor,
-                                 invariantPrefill(plan) ? 1u : 0u},
+                                 (invariantPrefill(plan) || ggufForceStagedEnabled()) ? 1u : 0u},
              ggufTileMajor ? metal::DispatchSize{tiles * splits, columns, 1}
                            : metal::DispatchSize{columns, tiles * splits, 1},
              {table16 ? GGUF_REGISTER_THREADS : GGUF_STAGED_THREADS, 1, 1},
@@ -619,7 +764,7 @@ void addGgufExperts(metal::CommandGraph &graph, const MoeBuffers &buffers,
         shape.sharedExpert ? weights.gate.shared : weights.gate.routed;
     const QuantizedSegment &upShared =
         shape.sharedExpert ? weights.up.shared : weights.up.routed;
-    std::vector<metal::MetalBuffer> bindings{
+    metal::BufferList bindings{
         scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount,
         weights.gate.routed.plane0, weights.gate.routed.plane1Slot(),
         weights.gate.routed.meta, gateShared.plane0,
@@ -632,7 +777,7 @@ void addGgufExperts(metal::CommandGraph &graph, const MoeBuffers &buffers,
         inputWidth, intermediate, geometry.experts,
         weights.gate.routed.formatId, gateShared.formatId,
         weights.up.routed.formatId, upShared.formatId,
-        ggufTileMajor, invariantPrefill(plan) ? 1u : 0u,
+        ggufTileMajor, (invariantPrefill(plan) || ggufForceStagedEnabled()) ? 1u : 0u,
         shape.routesPerToken()};
     const metal::DispatchSize grid =
         ggufTileMajor ? metal::DispatchSize{tiles, intermediate / GGUF_TILE_COLUMNS, 1}
@@ -778,39 +923,314 @@ void addStreamedGgufExperts(metal::CommandGraph &graph,
   if (!deriveBlockGeometry(weights, geometry))
     throw std::invalid_argument("block MoE weights have inconsistent expert geometry");
   const uint32_t tiles = plan.maximumTiles();
-  const auto pass = [&](const BlockExpertProjection &projection, bool up,
+  if (!streamed.slotTable ||
+      streamed.slotTable.sizeBytes() < uint64_t{geometry.experts} * sizeof(uint32_t) ||
+      !streamed.chunkAddresses || !streamed.floorSlots || !streamed.chunkSlots)
+    throw std::invalid_argument("streamed MoE binding is smaller than execution shape");
+  const bool compactLaunch = streamed.compactTileIndices &&
+                             streamed.compactTileCount &&
+                             streamed.compactGateUpGrid &&
+                             streamed.compactDownGrid;
+  const uint32_t geometryInputWidth = geometry.inputSize;
+  const uint32_t geometryOutputWidth = geometry.outputSize;
+  const uint32_t geometryIntermediate = geometry.intermediate;
+  // The experiment is deliberately compact-indexed only: ordinary streamed
+  // rounds keep the validated staged/column down pass. The register tile is
+  // an 8-row tile and needs whole 64-column spans in K and whole 64-column
+  // output tiles in N.
+  const bool sgRegisterStream = compactLaunch && plan.phase() == MoePhase::Decode &&
+                                !shape.ungatedExperts && plan.tileRows() == 8 &&
+                                scratch.groupedInput && scratch.groupedSums;
+  const bool sgDown = qwen4ExpertSgDownEnabled() && sgRegisterStream &&
+                      geometryIntermediate % GGUF_TABLE16_SPAN_INPUTS == 0 &&
+                      geometryOutputWidth % GGUF_TILE_COLUMNS == 0;
+  const bool sgGateUp = qwen4ExpertSgGateUpEnabled() && sgRegisterStream &&
+                        geometryInputWidth % GGUF_TABLE16_SPAN_INPUTS == 0 &&
+                        geometryIntermediate % GGUF_TILE_COLUMNS == 0 &&
+                        (!streamed.validRows ||
+                         streamed.validRows % GGUF_TILE_COLUMNS == 0);
+  const auto pass = [&](const BlockExpertProjection &projection,
+                        std::string_view epilogue,
                         const metal::MetalBuffer &input,
-                        const metal::MetalBuffer &output, uint32_t n,
+                        const metal::MetalBuffer &output,
+                        const metal::MetalBuffer &auxiliary, uint32_t n,
                         uint32_t k, uint32_t projectionIndex) {
-    // A shared-expert-free block's tiles never carry its id; the unused
-    // shared-segment slots bind the routed segment's planes, which stay
-    // resident and valid even though the streamed kernels never read them
-    // for routed experts.
-    const QuantizedSegment &shared =
+    // A shared-expert-free block's tiles never carry its id. Its unused
+    // shared-segment slots still need valid device buffers; bind the arena
+    // tables as inert placeholders there. A latent ungated block has no
+    // resident routed planes, unlike the dense gated blocks.
+    const QuantizedSegment &sharedSegment =
         shape.sharedExpert ? projection.shared : projection.routed;
-    graph.add(std::string("moe_expert_gguf_streamed_m") +
-                  std::to_string(plan.tileRows()) + (up ? "_g" : "_a"),
+    const bool residentShared = shape.sharedExpert && sharedSegment.plane0;
+    const metal::MetalBuffer &shared0 =
+        residentShared ? sharedSegment.plane0 : streamed.chunkAddresses;
+    const metal::MetalBuffer &shared1 =
+        residentShared ? sharedSegment.plane1Slot() : streamed.chunkAddresses;
+    const metal::MetalBuffer &sharedMeta =
+        residentShared ? sharedSegment.meta : streamed.chunkAddresses;
+    const uint32_t sharedFormat =
+        residentShared ? sharedSegment.formatId : projection.routed.formatId;
+    const auto &strides = streamed.planeStrides[projectionIndex];
+    const MoeGgufStreamParams params{
+        k, n, geometry.experts, projection.routed.formatId, sharedFormat,
+        streamed.floorSlots, streamed.chunkSlots, projectionIndex, 0,
+        (invariantPrefill(plan) || ggufForceStagedEnabled()) ? 1u : 0u,
+        streamed.skipShared ? 1u : 0u,
+        strides[0], strides[1], strides[2],
+        projectionIndex == 2 ? 0u : streamed.validRows};
+    const metal::DispatchSize groups{
+        (n + GGUF_TILE_COLUMNS - 1) / GGUF_TILE_COLUMNS, tiles, 1};
+    // Two-K streamed tiles are compiled experimentally, but the runtime-format
+    // pipeline's register pressure caps it at one staged threadgroup on M5;
+    // production keeps the proven 64-thread form until the passes are format-
+    // specialized (upstream's m8k2 layout).
+    const bool partition2 = false;
+    const metal::DispatchSize threads{
+        GGUF_STAGED_THREADS * (partition2 ? 2u : 1u), 1, 1};
+    if (compactLaunch) {
+      metal::BufferList bindings{
+          input, scratch.tileDescriptors, streamed.compactTileCount,
+          streamed.slotTable, streamed.chunkAddresses, shared0, shared1,
+          sharedMeta, output, auxiliary, streamed.compactTileIndices};
+      const bool columnAll = ggufColumnAllEnabled() && !partition2 &&
+                             plan.tileRows() == 8;
+      std::string kernel = specializedGgufKernel<2>(
+          std::string("moe_expert_gguf_streamed_indexed_m") +
+              std::to_string(plan.tileRows()) +
+              (partition2 ? std::string("k2") : std::string()) +
+              std::string(epilogue) +
+              (columnAll ? std::string("c") : std::string()),
+          {projection.routed.formatId, sharedFormat});
+      // Diagnostic correctness gate: the indexed kernel already exits past
+      // the compact count. RICHENGINE_QWEN4_COMPACT_DIRECT=1 uses the full
+      // recorded grid, removing the CPU-written indirect grid from the
+      // correctness experiment while retaining the compaction itself.
+      static const bool directGrid = [] {
+        const char *value = std::getenv("RICHENGINE_QWEN4_COMPACT_DIRECT");
+        return value && *value && std::string_view(value) != "0";
+      }();
+      if (directGrid) {
+        graph.add(std::move(kernel), std::move(bindings), params, groups,
+                  threads);
+      } else {
+        graph.addIndirect(std::move(kernel), std::move(bindings), params,
+                          projectionIndex == 2 ? streamed.compactDownGrid
+                                               : streamed.compactGateUpGrid,
+                          threads, groups);
+      }
+      return;
+    }
+    graph.add(specializedGgufKernel<2>(
+                  std::string("moe_expert_gguf_streamed_m") +
+                      std::to_string(plan.tileRows()) + std::string(epilogue),
+                  {projection.routed.formatId, sharedFormat}),
               {input, scratch.tileDescriptors, scratch.tileCount,
-               streamed.slotTable, streamed.chunkAddresses, shared.plane0,
-               shared.plane1Slot(), shared.meta, output,
-               scratch.expertOutput},
-              MoeGgufStreamParams{k, n, geometry.experts,
-                                  projection.routed.formatId, shared.formatId,
-                                  streamed.floorSlots, streamed.chunkSlots,
-                                  projectionIndex, 0,
-                                  invariantPrefill(plan) ? 1u : 0u},
-              {n / GGUF_TILE_COLUMNS, tiles, 1},
-              {GGUF_STAGED_THREADS, 1, 1});
+               streamed.slotTable, streamed.chunkAddresses, shared0,
+               shared1, sharedMeta, output,
+               auxiliary},
+              params, groups, threads);
   };
-  const uint32_t inputWidth = geometry.inputSize;
-  const uint32_t outputWidth = geometry.outputSize;
-  const uint32_t intermediate = geometry.intermediate;
-  pass(weights.gate, false, scratch.groupedInput, scratch.expertOutput,
-       intermediate, inputWidth, 0);
-  pass(weights.up, true, scratch.groupedInput, scratch.expertIntermediate,
-       intermediate, inputWidth, 1);
-  pass(weights.down, false, scratch.expertIntermediate,
-       scratch.expertOutput, outputWidth, intermediate, 2);
+  // Compact indexed register-matrix down. Its buffer ABI matches
+  // moe_expert_gguf_streamed_indexed_sg_down in
+  // kernels/decode/linear_gguf_sgmatrix.metal; do not reorder it without
+  // changing the shader. The indirect grid is the repetition's compact down
+  // grid, while the recorded bound remains the full grouping scan shape.
+  const auto passSgProjection = [&](const BlockExpertProjection &projection,
+                                    std::string kernel,
+                                    uint32_t projectionIndex,
+                                    const metal::MetalBuffer &output,
+                                    const metal::MetalBuffer &auxiliary,
+                                    uint32_t n, uint32_t k,
+                                    const metal::MetalBuffer &grid) {
+    const QuantizedSegment &sharedSegment =
+        shape.sharedExpert ? projection.shared : projection.routed;
+    const bool residentShared = shape.sharedExpert && sharedSegment.plane0;
+    const metal::MetalBuffer &shared0 =
+        residentShared ? sharedSegment.plane0 : streamed.chunkAddresses;
+    const metal::MetalBuffer &shared1 =
+        residentShared ? sharedSegment.plane1Slot() : streamed.chunkAddresses;
+    const metal::MetalBuffer &sharedMeta =
+        residentShared ? sharedSegment.meta : streamed.chunkAddresses;
+    const uint32_t sharedFormat =
+        residentShared ? sharedSegment.formatId : projection.routed.formatId;
+    const auto &strides = streamed.planeStrides[projectionIndex];
+    const MoeGgufStreamParams params{
+        k, n, geometry.experts,
+        projection.routed.formatId, sharedFormat, streamed.floorSlots,
+        streamed.chunkSlots, projectionIndex, 0,
+        (invariantPrefill(plan) || ggufForceStagedEnabled()) ? 1u : 0u,
+        streamed.skipShared ? 1u : 0u,
+        strides[0], strides[1], strides[2],
+        projectionIndex == 2 ? 0u : streamed.validRows};
+    const metal::DispatchSize groups{
+        n / GGUF_TILE_COLUMNS, tiles, 1};
+    graph.addIndirect(
+        specializedGgufKernel<2>(
+            std::move(kernel),
+            {projection.routed.formatId, sharedFormat}),
+        {scratch.groupedInput, scratch.groupedSums, scratch.tileDescriptors,
+         streamed.compactTileCount, streamed.slotTable, streamed.chunkAddresses,
+         shared0, shared1, sharedMeta, output, auxiliary,
+         streamed.compactTileIndices},
+        params, grid, {GGUF_REGISTER_THREADS, 1, 1}, groups);
+  };
+  const auto passSgDown = [&] {
+    passSgProjection(weights.down,
+                     "moe_expert_gguf_streamed_indexed_sg_down", 2,
+                     scratch.expertOutput, scratch.expertOutput,
+                     geometryOutputWidth, geometryIntermediate,
+                     streamed.compactDownGrid);
+  };
+  const auto passSgGate = [&] {
+    passSgProjection(weights.gate,
+                     "moe_expert_gguf_streamed_indexed_sg_gate", 0,
+                     scratch.expertGate, scratch.expertGate,
+                     geometryIntermediate, geometryInputWidth,
+                     streamed.compactGateUpGrid);
+  };
+  const auto passSgUp = [&] {
+    passSgProjection(weights.up,
+                     "moe_expert_gguf_streamed_indexed_sg_up", 1,
+                     scratch.expertIntermediate, scratch.expertGate,
+                     geometryIntermediate, geometryInputWidth,
+                     streamed.compactGateUpGrid);
+  };
+  const uint32_t inputWidth = geometryInputWidth;
+  const uint32_t outputWidth = geometryOutputWidth;
+  const uint32_t intermediate = geometryIntermediate;
+  if (shape.ungatedExperts) {
+    // Bolt's genuine two-projection route: relu(xWup)^2 Wdown. Projection
+    // indexes keep the arena ABI's nine regions per chunk: gate is 0 and
+    // stays empty, up is 1, down is 2.
+    pass(weights.up, "_r", scratch.groupedInput, scratch.expertIntermediate,
+         scratch.expertOutput, intermediate, inputWidth, 1);
+    pass(weights.down, "_a", scratch.expertIntermediate,
+         scratch.expertOutput, scratch.expertOutput, outputWidth, intermediate,
+         2);
+    return;
+  }
+  // Decode's gated experts use the upstream parallel fused gate/up tile:
+  // one 32-column threadgroup runs gate on its even simdgroups and up on its
+  // odd ones, writes silu(gate) * up directly, then down runs alone. The
+  // split gate/up passes remain for prefill-width tiles and as an env
+  // diagnostic.
+  if (sgGateUp) {
+    passSgGate();
+    passSgUp();
+  } else if (plan.tileRows() == 8 && ggufStreamFusedEnabled()) {
+    const auto sharedParts = [&](const BlockExpertProjection &projection,
+                                 metal::MetalBuffer &plane0,
+                                 metal::MetalBuffer &plane1,
+                                 metal::MetalBuffer &meta,
+                                 uint32_t &format) {
+      const QuantizedSegment &sharedSegment =
+          shape.sharedExpert ? projection.shared : projection.routed;
+      const bool residentShared = shape.sharedExpert && sharedSegment.plane0;
+      plane0 = residentShared ? sharedSegment.plane0 : streamed.chunkAddresses;
+      plane1 = residentShared ? sharedSegment.plane1Slot() : streamed.chunkAddresses;
+      meta = residentShared ? sharedSegment.meta : streamed.chunkAddresses;
+      format = residentShared ? sharedSegment.formatId : projection.routed.formatId;
+    };
+    metal::MetalBuffer gateShared0, gateShared1, gateSharedMeta;
+    metal::MetalBuffer upShared0, upShared1, upSharedMeta;
+    uint32_t gateSharedFormat = weights.gate.routed.formatId;
+    uint32_t upSharedFormat = weights.up.routed.formatId;
+    sharedParts(weights.gate, gateShared0, gateShared1, gateSharedMeta,
+                gateSharedFormat);
+    sharedParts(weights.up, upShared0, upShared1, upSharedMeta,
+                upSharedFormat);
+    const auto &gateStrides = streamed.planeStrides[0];
+    const auto &upStrides = streamed.planeStrides[1];
+    const MoeGgufStreamFusedParams params{
+        inputWidth, intermediate, geometry.experts,
+        weights.gate.routed.formatId, gateSharedFormat,
+        weights.up.routed.formatId, upSharedFormat,
+        streamed.floorSlots, streamed.chunkSlots, 0,
+        (invariantPrefill(plan) || ggufForceStagedEnabled()) ? 1u : 0u,
+        streamed.skipShared ? 1u : 0u,
+        gateStrides[0], gateStrides[1], gateStrides[2],
+        upStrides[0], upStrides[1], upStrides[2], streamed.validRows};
+    const bool partition2 = ggufStreamK2Enabled();
+    const bool gu64 = !partition2 && ggufStreamGu64Enabled() && !(intermediate % 64);
+    const uint32_t gateUpColumnWidth = gu64 ? 64u : GGUF_STAGED_COLUMNS;
+    const metal::DispatchSize groups{
+        (intermediate + gateUpColumnWidth - 1) / gateUpColumnWidth,
+        tiles, 1};
+    const metal::DispatchSize threads{
+        GGUF_STAGED_THREADS * (partition2 ? 2u : 1u) * (gu64 ? 2u : 1u), 1, 1};
+    const bool mixedFormats =
+        weights.gate.routed.formatId != weights.up.routed.formatId ||
+        gateSharedFormat != upSharedFormat;
+    const bool columnAll = ggufColumnAllEnabled() && !partition2 && !gu64 &&
+                           plan.tileRows() == 8;
+    std::string kernel =
+        std::string("moe_expert_gguf_streamed") +
+        (compactLaunch ? std::string("_indexed") : std::string()) +
+        std::string("_m8") + (partition2 ? std::string("k2") : std::string()) +
+        std::string("_gu") + (columnAll ? std::string("c") : std::string()) +
+        (gu64 ? std::string("64") : std::string()) +
+        (mixedFormats ? std::string() : std::string("1"));
+    kernel = specializedGgufKernel<4>(
+        std::move(kernel),
+        {weights.gate.routed.formatId, gateSharedFormat,
+         weights.up.routed.formatId, upSharedFormat});
+    if (compactLaunch) {
+      metal::BufferList bindings{
+          scratch.groupedInput, scratch.tileDescriptors,
+          streamed.compactTileCount, streamed.slotTable,
+          streamed.chunkAddresses, gateShared0, gateShared1, gateSharedMeta,
+          upShared0, upShared1, upSharedMeta, scratch.expertIntermediate,
+          streamed.compactTileIndices};
+      static const bool directGrid = [] {
+        const char *value = std::getenv("RICHENGINE_QWEN4_COMPACT_DIRECT");
+        return value && *value && std::string_view(value) != "0";
+      }();
+      if (directGrid) {
+        graph.add(std::move(kernel), std::move(bindings), params, groups,
+                  threads);
+      } else {
+        graph.addIndirect(std::move(kernel), std::move(bindings), params,
+                          streamed.compactGateUpGrid, threads, groups);
+      }
+    } else {
+      graph.add(std::move(kernel),
+                {scratch.groupedInput, scratch.tileDescriptors,
+                 scratch.tileCount, streamed.slotTable,
+                 streamed.chunkAddresses, gateShared0, gateShared1,
+                 gateSharedMeta, upShared0, upShared1, upSharedMeta,
+                 scratch.expertIntermediate},
+                params, groups, threads);
+    }
+  } else {
+    // Keep gate rows out of expertOutput. Hit/miss repetitions interleave
+    // whole gate/up/down triples; because the gate and down row strides
+    // differ, a later repetition's gate would overwrite the earlier
+    // repetition's final rows if both planes shared expertOutput.
+    pass(weights.gate, "_a", scratch.groupedInput, scratch.expertGate,
+         scratch.expertGate, intermediate, inputWidth, 0);
+    pass(weights.up, "_g", scratch.groupedInput, scratch.expertIntermediate,
+         scratch.expertGate, intermediate, inputWidth, 1);
+  }
+  // Convert exactly this repetition's compact tiles before the staging
+  // boundary. The conversion consumes only expertIntermediate, so it can
+  // overlap the trailing down-region reads; encodeBeforeDown then stays the
+  // first host encode point whose following dispatch consumes down bytes.
+  if (sgDown) {
+    graph.add(std::string("moe_prepare_table16_indexed"),
+              {scratch.expertIntermediate, streamed.compactTileCount,
+               streamed.compactTileIndices, scratch.groupedInput,
+               scratch.groupedSums},
+              intermediate,
+              {intermediate / GGUF_TABLE16_SPAN_INPUTS, tiles, 1});
+  }
+  if (streamed.encodeBeforeDown) streamed.encodeBeforeDown();
+  if (sgDown) {
+    passSgDown();
+  } else {
+    pass(weights.down, "_a", scratch.expertIntermediate,
+         scratch.expertOutput, scratch.expertOutput, outputWidth, intermediate,
+         2);
+  }
 }
 
 } // namespace
@@ -878,6 +1298,10 @@ void MoE::add(metal::CommandGraph &graph, const MoeBuffers &buffers,
   const MoeShape shape = plan.shape();
   const uint32_t rows = plan.rows();
   const uint32_t tileRows = plan.tileRows();
+  if (weights.layout() == WeightLayout::Block32 &&
+      hasStreamedRoutedExperts(weights.blocks()))
+    throw std::invalid_argument(
+        "resident MoE execution cannot read metadata-only streamed experts");
   validate(weights, shape);
   const MoeLayerGeometry geometry = layerGeometry(weights, shape);
   const uint32_t tiles = plan.maximumTiles();
@@ -928,7 +1352,7 @@ void MoE::add(metal::CommandGraph &graph, const MoeBuffers &buffers,
   // (moe_shared_gguf_*) always run.
   const uint32_t sharedMode =
       !shape.sharedExpert ? 0u
-                          : (denseShared || shape.sharedExpertUnitWeight) ? 2u
+                          : (denseShared || shape.usesDenseSharedExpert()) ? 2u
                                                                           : 1u;
   const bool block = weights.layout() == WeightLayout::Block32;
   // The packed path (packsDecode's MoE analog): a plan on the `_n` kernels
@@ -975,7 +1399,7 @@ void MoE::add(metal::CommandGraph &graph, const MoeBuffers &buffers,
                                    plan.laneRows(),
                                    indirectDispatch ? geometry.intermediate / GGUF_TILE_COLUMNS : 0u,
                                    indirectDispatch ? geometry.outputSize / GGUF_TILE_COLUMNS : 0u,
-                                   indirectDispatch && tuning().moeTileMajor ? 1u : 0u};
+                                   indirectDispatch && ggufTileMajorDecode(shape, plan) ? 1u : 0u};
   // The union cap runs between select and grouping; it needs the separate
   // select even where the fused route-group would apply. The plan's value
   // (serve-native --moe-union) wins; RICHENGINE_MOE_UNION covers callers
@@ -1231,7 +1655,10 @@ struct MoeGatherChoice final {
 };
 
 MoeGatherChoice gatherChoice(const MoeWeights &weights, const MoePlan &plan) {
-  const bool table16 = plan.configuration().ggufTile == MoeGgufTile::Register;
+  const bool table16 = plan.configuration().ggufTile == MoeGgufTile::Register ||
+                       (plan.phase() == MoePhase::Decode &&
+                        plan.shape().weightLayout == WeightLayout::Block32 &&
+                        qwen4ExpertSgGateUpEnabled());
   const auto mxfp4Expert = [](const BlockExpertProjection &p) {
     return p.routed.formatId == GGUF_FMT_MXFP4 || p.shared.formatId == GGUF_FMT_MXFP4;
   };
@@ -1249,7 +1676,8 @@ MoeGatherChoice gatherChoice(const MoeWeights &weights, const MoePlan &plan) {
 } // namespace
 
 void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
-                     const MoeWeights &weights, const MoePlan &plan) {
+                     const MoeWeights &weights, const MoePlan &plan,
+                     const MoeCacheSkipBinding *cacheSkip) {
   const MoeShape shape = plan.shape();
   const uint32_t rows = plan.rows();
   requireBlockPlan(weights, plan);
@@ -1263,14 +1691,15 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
   // routes aim at.
   const MoeGroupParams groupParams{
       rows, shape.expertsPerToken, plan.tileRows(), geometry.experts,
-      !shape.sharedExpert ? 0u : shape.sharedExpertUnitWeight ? 2u : 1u,
+      !shape.sharedExpert ? 0u : shape.usesDenseSharedExpert() ? 2u : 1u,
       stats, plan.laneRows()};
   uint32_t cap = plan.configuration().unionCap;
   if (!cap)
     cap = unionCap();
   cap = plan.phase() == MoePhase::Decode ? std::min(cap, geometry.experts) : 0;
   const bool wide = geometry.wide();
-  const bool fusedRoute = !shape.sharedExpert && rows <= 8 && !cap && !wide;
+  const bool fusedRoute = !shape.sharedExpert && rows <= 8 && !cap && !wide &&
+                          !cacheSkip;
   metal::MetalBuffer expertBias;
   const BlockMoeWeights &blocks = weights.blocks();
   // fp32 scores of the F32 router at this layer's select width, as in add().
@@ -1298,6 +1727,17 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
               {buffers.scratch.groupedInput, blocks.expertBias.plane0,
                buffers.scratch.selectedExperts, buffers.scratch.routingWeights},
               routeParams, {rows, 1, 1}, {wide ? 512u : 256u, 1, 1});
+  }
+  if (cacheSkip) {
+    if (!cacheSkip->slotTable || cacheSkip->threshold <= 0.0F)
+      throw std::invalid_argument("invalid MoE cache-skip binding");
+    graph.add(std::string(kMoeRouteCacheSkip),
+              {buffers.scratch.selectedExperts, buffers.scratch.routingWeights,
+               cacheSkip->slotTable},
+              MoeCacheSkipParams{rows, shape.expertsPerToken,
+                                 shape.routesPerToken(), geometry.experts,
+                                 cacheSkip->threshold, shape.expertWeightScale},
+              {rows, 1, 1}, {32, 1, 1});
   }
   if (cap)
     graph.add(std::string(wide ? kMoeRouteCapE512 : kMoeRouteCap),
@@ -1348,6 +1788,54 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
   }
 }
 
+void MoE::addRouteSelection(metal::CommandGraph &graph, const MoeBuffers &buffers,
+                            const MoeWeights &weights, const MoePlan &plan) {
+  const MoeShape shape = plan.shape();
+  const uint32_t rows = plan.rows();
+  requireBlockPlan(weights, plan);
+  const MoeLayerGeometry geometry = layerGeometry(weights, shape);
+  const MoeRouteParams routeParams{rows, shape.hiddenSize, geometry.experts,
+                                   shape.expertsPerToken, 0,
+                                   shape.expertWeightScale};
+  const bool wide = geometry.wide();
+  const BlockMoeWeights &blocks = weights.blocks();
+  addGgufFloat(graph, buffers.input, blocks.router, buffers.scratch.groupedInput,
+               rows, geometry.routerWidth(), 0, FloatOutput::Float32,
+               plan.configuration().ggufRouterTile);
+  // Never use the fused select-and-group form here: its selected routes are
+  // a byproduct of grouping, which this prediction-only path deliberately
+  // omits. The standalone select is the same top-k/sigmoid decision.
+  if (shape.sharedExpertUnitWeight) {
+    graph.add(std::string(wide ? kMoeRouteSelectSigmoidSharedE512
+                               : kMoeRouteSelectSigmoidShared),
+              {buffers.scratch.groupedInput, blocks.expertBias.plane0,
+               buffers.scratch.selectedExperts, buffers.scratch.routingWeights},
+              routeParams, {rows, 1, 1}, {wide ? 512u : 256u, 1, 1});
+  } else if (shape.sharedExpert) {
+    graph.add(std::string(wide ? kMoeRouteSelectF32E512
+                               : kMoeRouteSelectF32),
+              {buffers.scratch.groupedInput, buffers.input,
+               blocks.sharedScalarGate.plane0, buffers.scratch.selectedExperts,
+               buffers.scratch.routingWeights},
+              routeParams, {rows, 1, 1}, {wide ? 512u : 256u, 1, 1});
+  } else {
+    graph.add(std::string(wide ? kMoeRouteSelectSigmoidE512
+                               : kMoeRouteSelectSigmoid),
+              {buffers.scratch.groupedInput, blocks.expertBias.plane0,
+               buffers.scratch.selectedExperts, buffers.scratch.routingWeights},
+              routeParams, {rows, 1, 1}, {wide ? 512u : 256u, 1, 1});
+  }
+  uint32_t cap = plan.configuration().unionCap;
+  if (!cap)
+    cap = unionCap();
+  cap = plan.phase() == MoePhase::Decode ? std::min(cap, geometry.experts) : 0;
+  if (cap)
+    graph.add(std::string(wide ? kMoeRouteCapE512 : kMoeRouteCap),
+              {buffers.scratch.selectedExperts, buffers.scratch.routingWeights},
+              MoeCapParams{rows, shape.routesPerToken(), geometry.experts, cap},
+              {1, 1, 1}, {wide ? 512u : 256u, 1, 1});
+}
+
 void MoE::addGgufGather(metal::CommandGraph &graph, const MoeBuffers &buffers,
                         const MoeWeights &weights, const MoePlan &plan) {
   requireBlockPlan(weights, plan);
@@ -1391,6 +1879,9 @@ void MoE::addGgufPasses(metal::CommandGraph &graph, const MoeBuffers &buffers,
                         const MoeStreamBinding *streamed) {
   requireBlockPlan(weights, plan);
   if (!streamed) {
+    if (hasStreamedRoutedExperts(weights.blocks()))
+      throw std::invalid_argument(
+          "resident MoE expert passes cannot read metadata-only streamed experts");
     if (plan.configuration().int8Passes) {
       addInt8Experts(graph, buffers, weights.blocks(), plan);
       return;
@@ -1401,10 +1892,8 @@ void MoE::addGgufPasses(metal::CommandGraph &graph, const MoeBuffers &buffers,
     return;
   }
   // The streamed kernels are the staged tiles only: no register tile, no
-  // packed MXFP4 plane, no fused gate/up dispatch — and no ungated `_r`
-  // epilogue either.
-  if (plan.shape().ungatedExperts)
-    throw std::invalid_argument("streamed MoE expert passes are gated only");
+  // packed MXFP4 plane and no fused gate/up dispatch. Ungated latent shapes
+  // use their two-projection squared-ReLU form instead.
   if (plan.configuration().ggufTile != MoeGgufTile::Staged ||
       (plan.tileRows() == 8 && gatherChoice(weights, plan).packed))
     throw std::invalid_argument(
@@ -1614,7 +2103,10 @@ MoePlan MoE::decodePlan(MoeShape shape, uint32_t lanes, uint32_t verifyRows,
                         MoeConfig config) {
   if (!lanes || lanes > RICHENGINE_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("invalid MoE decode batch width");
-  if (!verifyRows || verifyRows > RICHENGINE_TARGET_VERIFY_ROWS)
+  if (!verifyRows || verifyRows > RICHENGINE_TREE_VERIFY_NODES ||
+      uint64_t{lanes} * verifyRows >
+          uint64_t{RICHENGINE_MAXIMUM_BATCH_WIDTH} *
+              RICHENGINE_TARGET_VERIFY_ROWS)
     throw std::invalid_argument("invalid MoE decode verify rows");
   MoePlan plan(shape, lanes * verifyRows, config, MoePhase::Decode);
   plan.laneRows_ = verifyRows;

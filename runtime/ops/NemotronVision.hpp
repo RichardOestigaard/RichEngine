@@ -18,6 +18,10 @@ struct NemotronVisionLayout final {
   uint32_t depth = 0;
   uint32_t hiddenSize = 0;
   uint32_t patchDimension = 0;
+  // The video projection's input width: two frames packed as six channels
+  // (v.patch_embd.weight.1), where patchDimension is the still projection's
+  // three. encode picks by the grid's frame count.
+  uint32_t videoPatchDimension = 0;
   uint32_t intermediateSize = 0;
   uint32_t mergedHiddenSize = 0;
   uint32_t projectorHiddenSize = 0;
@@ -46,6 +50,7 @@ struct NemotronVisionBlock final {
 struct NemotronVisionWeights final {
   NemotronVisionLayout layout;
   metal::MetalBuffer patchEmbedding;
+  metal::MetalBuffer videoPatchEmbedding;
   metal::MetalBuffer positionTable;
   metal::MetalBuffer classEmbedding;
   std::vector<NemotronVisionBlock> blocks;

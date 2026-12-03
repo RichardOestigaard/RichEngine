@@ -6,6 +6,8 @@
 // over the trunk's captured hidden. All are packed u32 records the encode
 // fills by value; nothing here exceeds 48 bytes.
 
+#include "metal/abi/ExecutionGeometry.h"
+
 #ifdef __METAL__
 #include <metal_stdlib>
 using namespace metal;
@@ -41,7 +43,7 @@ struct NmtpKvStoreParams {
   uint32_t stride;    // mode 1: the verify row stride
   uint32_t posStride; // mode 0: the draft positions lane stride
   uint32_t pass;      // mode 0: the decode pass
-  uint32_t startPositions[4];
+  uint32_t startPositions[RICHENGINE_MAXIMUM_BATCH_WIDTH];
 };
 
 // nmtp_kv_store_prefill: one prefill span's keys and values into its

@@ -186,6 +186,7 @@ void StateCache::publishCompositeState(uint64_t kvBlock,
     entry.lastUsed = recency_.next();
   reindex(kvBlock, entry);
   ++publications_;
+  enforceResidentByteCap();
 }
 
 bool StateCache::publishStateToDisk(uint64_t kvBlock, const StateWriter &write,
@@ -225,7 +226,11 @@ StateCheckpoint StateCache::checkpointState(uint64_t kvBlock) const noexcept {
 
 bool StateCache::retireCheckpointState(StateCheckpoint checkpoint) noexcept {
   const auto found = entries_.find(checkpoint.kvBlock);
-  if (found == entries_.end() || !found->second.checkpoint ||
+  // A branch publication can reuse a rolling checkpoint without changing its
+  // publication identity. Reclassification ends the rolling handle's authority
+  // over the entry; pressure reclaim remains the branch checkpoint's eviction
+  // path.
+  if (found == entries_.end() || !found->second.checkpoint || found->second.branch ||
       found->second.publication != checkpoint.publication)
     return true;
   return erase(checkpoint.kvBlock, true).evicted;
@@ -249,12 +254,12 @@ void StateCache::makeOrdinary(uint64_t kvBlock, Entry &entry) {
   entry.checkpoint = false;
 }
 
-std::vector<uint64_t> StateCache::usedStates() const {
-  std::vector<uint64_t> blocks;
+std::span<const uint64_t> StateCache::usedStatesView() const {
+  usedScratch_.clear();
   for (const auto &[kvBlock, _] : uses_)
     if (contains(kvBlock))
-      blocks.push_back(kvBlock);
-  return blocks;
+      usedScratch_.push_back(kvBlock);
+  return usedScratch_;
 }
 
 bool StateCache::contains(uint64_t kvBlock) const noexcept {
@@ -276,6 +281,11 @@ uint64_t StateCache::resumePoint() const noexcept {
 bool StateCache::ordinary(uint64_t kvBlock) const noexcept {
   const auto found = entries_.find(kvBlock);
   return found != entries_.end() && !found->second.invalid && !found->second.checkpoint;
+}
+
+bool StateCache::onDisk(uint64_t kvBlock) const noexcept {
+  const auto found = entries_.find(kvBlock);
+  return found != entries_.end() && !found->second.invalid && found->second.disk != nullptr;
 }
 
 uint64_t StateCache::bytes(uint64_t kvBlock) const noexcept {
@@ -341,9 +351,98 @@ StateCache::checkpointCandidate(bool keepResumePoint) const noexcept {
   return oldestOf(checkpoints_, keepResumePoint);
 }
 
+bool StateCache::ordinaryKeeper(uint64_t id) const noexcept {
+  // Sparse history: states near a sparse-interval boundary are the cheap
+  // restore skeleton of an old conversation, so they are victims of last
+  // resort. Dropping only intermediate states bounds the recompute a return
+  // to an old turn costs at one interval instead of the whole prefix.
+  constexpr uint32_t intervalBlocks = kSparseIntervalTokens / KvCache::pageTokens;
+  // A state is a keeper when no surviving state within one interval below it
+  // could bound the recompute its loss forces. Dense states never qualify;
+  // the sparse skeleton of an old chain does.
+  if (!kv_.contains(id))
+    return false;
+  // Below one interval of depth, recompute from zero already meets the
+  // bound: only a deeper state can be the skeleton of its chain.
+  if (kv_.chainLength(id) <= intervalBlocks)
+    return false;
+  uint64_t below = kv_.key(id).parent;
+  for (uint32_t steps = 0; below && steps < intervalBlocks; ++steps) {
+    const auto found = entries_.find(below);
+    if (found != entries_.end() && !found->second.invalid)
+      return false;
+    below = kv_.key(below).parent;
+  }
+  return true;
+}
+
+std::optional<CacheEvictionCandidate> StateCache::ordinaryCandidateAfter(
+    std::optional<CacheEvictionCandidate> after, bool includeKeepers,
+    bool skipResumePoint) const noexcept {
+  std::optional<CacheEvictionCandidate> scan =
+      after ? ordinary_.next(*after) : ordinary_.oldest();
+  const uint64_t resume = skipResumePoint ? resumePoint() : 0;
+  while (scan) {
+    if ((includeKeepers || !ordinaryKeeper(scan->id)) && scan->id != resume)
+      return scan;
+    scan = ordinary_.next(*scan);
+  }
+  return std::nullopt;
+}
+
 std::optional<CacheEvictionCandidate>
 StateCache::ordinaryCandidate(bool keepResumePoint) const noexcept {
-  return oldestOf(ordinary_, keepResumePoint);
+  // Keepers go only once no intermediate state is left. The scan reports the
+  // resume point rather than passing it: pressure reclaim stops there, even
+  // when an older keeper remains.
+  std::optional<CacheEvictionCandidate> candidate =
+      ordinaryCandidateAfter(std::nullopt, false, false);
+  if (!candidate)
+    candidate = ordinaryCandidateAfter(std::nullopt, true, false);
+  if (!candidate || (keepResumePoint && candidate->id == resumePoint()))
+    return std::nullopt;
+  return candidate;
+}
+
+void StateCache::enforceResidentByteCap() {
+  if (!residentByteCap_)
+    return;
+  while (bytes_ > residentByteCap_) {
+    StateEviction eviction;
+    // Victims whose write can start now, and victims already redundant on
+    // disk, go without losing their restore copy. While the one write is
+    // busy, scan the whole class for one of those before dropping anything.
+    for (const bool includeKeepers : {false, true}) {
+      std::optional<CacheEvictionCandidate> scan;
+      while ((scan = ordinaryCandidateAfter(scan, includeKeepers, true))) {
+        eviction = reclaim(scan->id, Unwritten::Wait);
+        if (eviction.evicted)
+          break;
+      }
+      if (eviction.evicted)
+        break;
+    }
+    if (!eviction.evicted) {
+      // The bound is a memory-safety policy, not a pressure heuristic: once
+      // no copy can leave through the busy write lane, the oldest unwritten
+      // ordinary state goes instead. Correctness never depends on it. Entries
+      // a write reads are outside victim order, so this normally drops the
+      // oldest candidate; the scan remains defensive about one that cannot.
+      for (const bool includeKeepers : {false, true}) {
+        std::optional<CacheEvictionCandidate> scan;
+        while ((scan = ordinaryCandidateAfter(scan, includeKeepers, true))) {
+          eviction = reclaim(scan->id, Unwritten::Drop);
+          if (eviction.evicted)
+            break;
+        }
+        if (eviction.evicted)
+          break;
+      }
+      if (!eviction.evicted)
+        return;
+    }
+    ++capEvictions_;
+  }
 }
 
 std::optional<CacheEvictionCandidate> StateCache::inUseCandidate() const noexcept {
@@ -472,6 +571,7 @@ void StateCache::promote(uint64_t kvBlock, const CompositeState *source,
     checkpointBytes_ += target.ram->bytes();
   reindex(kvBlock, target);
   ++promotions_;
+  enforceResidentByteCap();
 }
 
 bool StateCache::pollOffload() {
@@ -546,6 +646,8 @@ StateCacheSnapshot StateCache::snapshot() const noexcept {
   result.promotionsSkipped = promotionsSkipped_;
   result.publications = publications_;
   result.evictions = evictions_;
+  result.byteCap = residentByteCap_;
+  result.capEvictions = capEvictions_;
   result.inUse = static_cast<uint32_t>(
       std::min<uint64_t>(uses_.size(), std::numeric_limits<uint32_t>::max()));
   result.inUseEvictions = inUseEvictions_;

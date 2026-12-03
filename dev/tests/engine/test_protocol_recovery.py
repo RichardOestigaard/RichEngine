@@ -209,8 +209,12 @@ class ProtocolRecoveryTests(unittest.TestCase):
                     )
 
     def test_hidden_thinking_survives_display_changes_and_tool_roundtrips(self):
+        # The second round's call must differ from the first round's: an exact
+        # repeat of the previous turn's call is the loop the reply guards
+        # steer away from (reply_guards), so 28 re-asks weather for another
+        # city rather than 5 repeating the Paris call.
         harness = self.harness(
-            FakeRuntime(Plan([[1], [26], [5], [16]]), Plan([[1], [26], [5]]))
+            FakeRuntime(Plan([[1], [26], [5], [16]]), Plan([[1], [26], [28]]))
         )
         tools = [
             {

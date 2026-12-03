@@ -141,6 +141,130 @@ def select_gguf(files, variant):
     raise models.ModelError(f"{choice} (files in the repository root: {listed})")
 
 
+_SPLIT_GGUF = re.compile(r"^(.+)-(\d{5})-of-(\d{5})\.gguf$")
+
+
+def _target_ggufs(files):
+    """The installable target GGUF paths: root files as before, and files one
+    directory down, where publishers keep quantization variants. Deeper
+    directories, projectors, importance matrices and draft heads never count."""
+    names = []
+    for name in sorted(files):
+        if not name.endswith(".gguf") or name.count("/") > 1:
+            continue
+        if _projector_named(name) or _imatrix_named(name) or _draft_named(name):
+            continue
+        names.append(name)
+    return names
+
+
+def _logical_gguf_name(name):
+    """A split GGUF part's logical model name: NAME-00001-of-00002.gguf is
+    NAME.gguf; every other name is itself."""
+    match = _SPLIT_GGUF.match(name)
+    return match.group(1) + ".gguf" if match else name
+
+
+def _gguf_file_groups(files):
+    """The target GGUFs of a repository as complete shard groups, keyed by
+    their logical name. Every part of NAME-0000K-of-0000N must be present
+    exactly once, in the same directory."""
+    grouped = {}
+    for name in _target_ggufs(files):
+        match = _SPLIT_GGUF.match(name)
+        if not match:
+            grouped.setdefault(name, {})[1] = name
+            continue
+        logical, index, count = match.group(1), int(match.group(2)), int(match.group(3))
+        entry = grouped.setdefault(logical + ".gguf", {})
+        if index in entry:
+            raise models.ModelError("duplicate GGUF split part: " + name)
+        entry[index] = name
+        entry[0] = count
+    groups = {}
+    for logical, parts in grouped.items():
+        count = parts.get(0, 1)
+        names = [parts.get(index) for index in range(1, count + 1)]
+        indices = [index for index in parts if index != 0]
+        if count < 1 or sorted(indices) != list(range(1, count + 1)) or not all(names):
+            raise models.ModelError("incomplete GGUF split: " + logical)
+        groups[logical] = names
+    return groups
+
+
+def _select_gguf_group(files, variant):
+    """The complete file list of the selected target GGUF, whether one file or
+    a split set. Selection uses each group's logical name, so :IQ3_XXS names
+    IQ3_XXS/MODEL-IQ3_XXS-00001-of-00002.gguf and its following parts."""
+    groups = _gguf_file_groups(files)
+    logical_names = sorted(groups)
+    candidates = logical_names
+    if variant is None:
+        if len(candidates) == 1:
+            return groups[candidates[0]], candidates[0], False
+        qad = [n for n in candidates if "-qad-" in Path(n).stem.lower()]
+        preferred = [n for n in qad if Path(n).stem.lower().endswith("-qad-q4_0")]
+        if len(preferred) == 1:
+            return groups[preferred[0]], preferred[0], False
+        if len(qad) == 1:
+            return groups[qad[0]], qad[0], False
+        choice = "select a GGUF with OWNER/REPO:VARIANT"
+    else:
+        parts = [_stem_words(name) for name in candidates]
+        shared = len(os.path.commonprefix(parts)) if parts else 0
+        wanted = tuple(word.lower() for word in re.split(r"[-.]", variant))
+        exact = [
+            name
+            for name, words in zip(candidates, parts, strict=True)
+            if tuple(word.lower() for word in words[shared:]) == wanted
+        ]
+        if len(exact) == 1:
+            return groups[exact[0]], exact[0], False
+        ending = [
+            name
+            for name, words in zip(candidates, parts, strict=True)
+            if tuple(word.lower() for word in words[-len(wanted) :]) == wanted
+        ]
+        if len(ending) == 1:
+            return groups[ending[0]], ending[0], len(candidates) > 1
+        choice = "no single GGUF matches :" + variant
+    listed = ", ".join(candidates) or "none"
+    raise models.ModelError(f"{choice} (GGUF candidates: {listed})")
+
+
+def _read_split_metadata(repo, names):
+    """The first GGUF part's metadata with every part's tensor table merged.
+    Split metadata must agree on count and architecture; tensor names must be
+    disjoint. Only headers are read."""
+    headers = []
+    for name in names:
+        with repo.open(name) as stream:
+            headers.append(gguf.Metadata(stream, tensors=True))
+    first = headers[0]
+    count = int(first.values.get("split.count", 1))
+    architecture = first.values.get("general.architecture")
+    if count != len(names):
+        raise models.ModelError("GGUF split count does not match its files")
+    merged_tensors = {}
+    merged_dims = {}
+    for index, (name, header) in enumerate(zip(names, headers, strict=True)):
+        if int(header.values.get("split.no", 0)) != index:
+            raise models.ModelError("GGUF split parts are out of order: " + name)
+        if int(header.values.get("split.count", 1)) != count:
+            raise models.ModelError("GGUF split counts disagree: " + name)
+        # Continuation parts may omit general.architecture (llama.cpp writes
+        # the model keys in part zero alone); a contradictory one is invalid.
+        if header.values.get("general.architecture", architecture) != architecture:
+            raise models.ModelError("GGUF split architectures disagree: " + name)
+        if overlap := set(merged_tensors) & set(header.tensors):
+            raise models.ModelError("duplicate GGUF tensor across split parts: " + sorted(overlap)[0])
+        merged_tensors.update(header.tensors)
+        merged_dims.update(header.tensor_dims)
+    first.tensors = merged_tensors
+    first.tensor_dims = merged_dims
+    return first
+
+
 # The tensor types each projector kind may carry. qwen3vl_merger ships BF16,
 # or F32 which preparation converts only where every value is exact — the
 # tower runs in BF16 and preparation never rounds a weight: F16 has a
@@ -224,7 +348,8 @@ def inspect_target(repo, variant, language_only):
 
 
 def _gguf_target(repo, variant, language_only):
-    name, by_ending = select_gguf(repo.files, variant)
+    shard_names, logical_name, by_ending = _select_gguf_group(repo.files, variant)
+    name = logical_name
     if by_ending:
         print(
             f"No GGUF is named for {models.accent(':' + variant)} alone; using "
@@ -239,8 +364,7 @@ def _gguf_target(repo, variant, language_only):
             f"better quality — {models.accent(repo.name + ':QAD-Q4_0')}",
             flush=True,
         )
-    with repo.open(name) as stream:
-        header = gguf.Metadata(stream, tensors=True)
+    header = _read_split_metadata(repo, shard_names)
     config = gguf.model_config(header)
     # The family bounds the layers whose tensors the screening lists; one the
     # runtime serves text-only is installed so whatever the selection asked.
@@ -267,7 +391,10 @@ def _gguf_target(repo, variant, language_only):
             f"checkpoint ({' or '.join(packed_repos)}), not a GGUF"
         )
     gguf.require_loadable(header)
-    files = {layout.TARGET + "/" + name: name}
+    files = {
+        layout.TARGET + "/" + Path(part).name: part
+        for part in shard_names
+    }
     if not language_only:
         files[layout.GGUF_VISION], vision_header = select_vision(repo)
         _validate_processor(gguf.processor_config(vision_header), family)
@@ -436,6 +563,42 @@ def _validate_processor(config, family):
         raise models.ModelError("unsupported vision preprocessing configuration")
 
 
+def _offline() -> bool:
+    """Whether this installer process is forbidden to download."""
+    return os.environ.get("HF_HUB_OFFLINE", "").lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
+
+
+def _abandoned_thin_without_valid_cache(link) -> bool:
+    """Whether link records abandoned thin payloads and no currently valid cache."""
+    try:
+        record = models.read_json(link / layout.ASSEMBLY_RECORD)
+    except models.ModelError:
+        return False
+    if record.get("thin") is not True:
+        return False
+    files = record.get("files")
+    abandoned = isinstance(files, dict) and any(
+        assembly.thin_payload_name(name) and assembly.abandoned_file_record(entry)
+        for name, entry in files.items()
+    )
+    return abandoned and not assembly.thin_cache_valid(link)
+
+
+def _thin_redownload_message():
+    return (
+        "the thin packed cache is missing, corrupt, or incompatible with this "
+        "engine, and its abandoned target payload is not available locally; "
+        "the payload must be downloaded again, but "
+        "HF_HUB_OFFLINE is set. Connect to the network and serve the model "
+        "once without --offline."
+    )
+
+
 def prepare(selection):
     """Start selection's model, installing what it needs.
 
@@ -454,18 +617,27 @@ def prepare(selection):
             legacy.prepare(selection)
         return
     installed = None
+    thin_redownload_required = False
     if kind == models.ASSEMBLY:
         try:
             installed = assembly.verify(selection.link)
         except (models.ModelError, OSError) as error:
+            thin_redownload_required = _abandoned_thin_without_valid_cache(
+                selection.link
+            )
             print(f"Reinstalling {models.accent(selection.model)}: {error}", flush=True)
     installed_commit = installed and installed["sources"][layout.TARGET]["revision"]
-    target = hub.Repository.resolve(
-        selection.repo_id,
-        selection.revision,
-        installation=selection.link,
-        installed=installed_commit,
-    )
+    try:
+        target = hub.Repository.resolve(
+            selection.repo_id,
+            selection.revision,
+            installation=selection.link,
+            installed=installed_commit,
+        )
+    except models.ModelError as error:
+        if thin_redownload_required and _offline():
+            raise models.ModelError(_thin_redownload_message()) from error
+        raise
     if installed is None and _is_legacy_package(target, selection.model):
         legacy.prepare(selection)
     elif installed is not None and target.revision == installed_commit:

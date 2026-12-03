@@ -7,6 +7,7 @@
 // translation unit instead of branching the shared layer loops. The step
 // records the hooks walk live in the internal TargetModelGemmaHelpers.hpp.
 #include "model/TargetModel.hpp"
+#include "ops/Linear.hpp"
 
 #include <memory>
 #include <span>
@@ -46,6 +47,43 @@ public:
   // stream-mean capture): the shared loops' flat row copies of the layer
   // output are skipped then. False keeps the shared RowCopy capture.
   [[nodiscard]] virtual bool capturesHidden() const { return false; }
+  // Whether the architecture's end hooks below produce the rows the LM head
+  // consumes, replacing the target's ordinary final RMS norm. qwen4exp's
+  // final hyper-connection mix does; every other target keeps finalNorm.
+  [[nodiscard]] virtual bool replacesFinalNorm() const { return false; }
+  // The pass end after the last layer. `headInput` is the buffer the shared
+  // loop would pass to the head; an encoder whose replacesFinalNorm is true
+  // writes the head's input rows into it.
+  // Final-layer step hook, before another packed step can overwrite
+  // architecture-owned per-step scratch. Unlike endPrefill it must not write
+  // the head input; qwen4exp uses it for additive DMTP residual capture.
+  virtual void endPrefillStep(TargetModel::PrefillStep &) const {}
+  virtual void endPrefill(TargetModel::PrefillStep &,
+                          metal::MetalBuffer /*headInput*/) const {}
+  virtual void endVerify(TargetModel::VerifyStep &,
+                         metal::MetalBuffer /*headInput*/) const {}
+  // Optional architecture continuation pass after acceptance bookkeeping has
+  // written OutputTokens/RetainedCount and before the next chained predraft.
+  // qwen4exp uses this seam for its RICHENGINE_DMTP commit pass; the default
+  // is a structural no-op for every other target.
+  // Terminal prompt-anchor rows are independent of chain/tree acceptance:
+  // feed them before whichever verify shape the first decode uses.
+  virtual void encodeDmtpPrefillAnchors(
+      metal::CommandGraph &, std::span<const uint32_t> /*stateLanes*/,
+      std::span<const uint32_t> /*anchorTokens*/, bool /*tree*/) const {}
+  [[nodiscard]] virtual bool dmtpActive() const { return false; }
+  // Persistent per-state-lane DMTP T1/hidden rows the draft conditioner
+  // consumes. Empty outside qwen4exp's active DMTP path.
+  [[nodiscard]] virtual metal::MetalBuffer dmtpT1Tokens() const { return {}; }
+  [[nodiscard]] virtual metal::MetalBuffer dmtpHmtpStash() const { return {}; }
+  virtual void encodeDmtpCommit(
+      metal::CommandGraph &, metal::MetalBuffer /*outputTokens*/,
+      metal::MetalBuffer /*retainedCounts*/,
+      uint32_t /*lanes*/, uint32_t /*outputStride*/,
+      std::span<const uint64_t> /*firstPositions*/,
+      std::span<const uint32_t> /*stateLanes*/,
+      std::span<const uint32_t> /*anchorTokens*/,
+      ops::LinearScratch /*linearScratch*/) const {}
   // A chain-verify step's input hook: TargetModel::addVerifyInput calls it
   // after the token gather with the verify rows' tokens and the
   // pleNgram - 1 tokens before each lane's first row (`plePriorTokens`,
@@ -59,6 +97,17 @@ public:
                              uint32_t /*lanes*/,
                              uint32_t /*verifyStride*/,
                              std::span<const uint32_t> /*pleRowIds*/ = {}) const {}
+  // A tree-verify step's input hook, called after verify_input_tree_tokens
+  // has published the row tokens, positions and ancestor masks. qwen4exp
+  // uses it for its tree-aware PLE hash or streamed-table staging.
+  virtual void onVerifyTreeInput(metal::CommandGraph &,
+                                 metal::MetalBuffer /*verifyInput*/,
+                                 metal::MetalBuffer /*treeTokens*/,
+                                 metal::MetalBuffer /*treeNodes*/,
+                                 metal::MetalBuffer /*treeCounts*/,
+                                 metal::MetalBuffer /*treeMasks*/,
+                                 metal::MetalBuffer /*plePriorTokens*/,
+                                 uint32_t /*lanes*/) const {}
   // The auxiliary-state commit at the end of TargetModel::addStateCommit:
   // the shared commit consumed the GDN cells; an arch whose state cells
   // reserve auxiliaryBytes (qwen4exp's PLE history and QSA pending keys)
@@ -67,6 +116,13 @@ public:
                            const TargetModelCommitBuffers & /*buffers*/,
                            uint32_t /*lanes*/,
                            uint32_t /*verifyStride*/) const {}
+  // The tree auxiliary-state commit at the end of
+  // TargetModel::addStateCommitTree. `retainedPath` holds each lane's
+  // depth-ordered tree row indices.
+  virtual void commitStateTree(metal::CommandGraph &,
+                               const TargetModelCommitBuffers & /*buffers*/,
+                               metal::MetalBuffer /*retainedPath*/,
+                               uint32_t /*lanes*/) const {}
 };
 
 // The Gemma 4 target's layer encoder (TargetModelGemma.cpp), shared by the

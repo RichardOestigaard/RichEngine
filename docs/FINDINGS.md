@@ -61,7 +61,7 @@ Fix: verify ownership. Keep one source of truth per concept.
 
 ### 7. Protocol constants duplicated across languages
 
-- `PROTOCOL_VERSION = 7` and `STATUS_SCHEMA_VERSION = 6` exist in both `server/protocol.py` and `runtime/engine/wire/Protocol.hpp`.
+- `PROTOCOL_VERSION = 7` and `STATUS_SCHEMA_VERSION = 6` exist in both `server/protocol.py` and `runtime/wire/Protocol.hpp`.
 - Mitigated: `dev/tests/engine/test_protocol_python.py` checks parity.
 
 Fix (lower priority): single schema source, generated for both sides.

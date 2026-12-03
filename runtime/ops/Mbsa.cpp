@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace richengine::ops {
 
@@ -60,13 +61,14 @@ void Mbsa::addProject(metal::CommandGraph &graph, metal::MetalBuffer input,
                          .index_offset = rows.index.offset,
                          .input_width = inputWidth};
   std::ranges::copy(rows.firstPositions, std::begin(params.first_position));
-  const auto tables = laneBindings(rows.index.tables);
-  graph.add(std::string(kMbsaIndexProject),
-            {std::move(input), std::move(queryWeights), std::move(keyWeights),
-             queryNorm.buffer, keyNorm.buffer, std::move(ropeCos),
-             std::move(ropeSin), std::move(queries), tables[0], tables[1],
-             tables[2], tables[3]},
-            params, {rows.rows, MBSA_INDEX_HEADS + 1, lanes}, {MBSA_INDEX_DIMENSION, 1, 1});
+  metal::BufferList bindings{
+      std::move(input), std::move(queryWeights), std::move(keyWeights),
+      queryNorm.buffer, keyNorm.buffer, std::move(ropeCos),
+      std::move(ropeSin), std::move(queries)};
+  appendLaneBindings(bindings, rows.index.tables);
+  graph.add(std::string(kMbsaIndexProject), std::move(bindings), params,
+            {rows.rows, MBSA_INDEX_HEADS + 1, lanes},
+            {MBSA_INDEX_DIMENSION, 1, 1});
 }
 
 void Mbsa::addRoute(metal::CommandGraph &graph, metal::MetalBuffer queries,
@@ -98,11 +100,11 @@ void Mbsa::addRoute(metal::CommandGraph &graph, metal::MetalBuffer queries,
                          .index_offset = rows.index.offset};
   std::ranges::copy(rows.firstPositions, std::begin(params.first_position));
   std::ranges::copy(activeRows, std::begin(params.active_rows));
-  const auto tables = laneBindings(rows.index.tables);
-  graph.add(std::string(kMbsaRoute),
-            {std::move(queries), tables[0], tables[1], tables[2], tables[3],
-             std::move(lists), std::move(counts)},
-            params, {rowTiles, MBSA_INDEX_HEADS, lanes}, {MBSA_ROUTE_THREADS, 1, 1});
+  metal::BufferList bindings{std::move(queries)};
+  appendLaneBindings(bindings, rows.index.tables);
+  bindings.insert(bindings.end(), {std::move(lists), std::move(counts)});
+  graph.add(std::string(kMbsaRoute), std::move(bindings), params,
+            {rowTiles, MBSA_INDEX_HEADS, lanes}, {MBSA_ROUTE_THREADS, 1, 1});
 }
 
 } // namespace richengine::ops

@@ -53,15 +53,23 @@ struct QuantCoef {
 
 // Entries of a codebook format's pair table: one per index byte.
 constant constexpr uint kQuantPairTableEntries = 256;
+// Writes format F's value-pair table entries and returns whether F has one,
+// for a threadgroup that fills several tables before one barrier.
+template <class F, class T>
+inline bool quant_pair_entries(threadgroup T *table, uint thread_index, uint threads) {
+  if constexpr (F::Kind == QuantCodebook && !F::Native) {
+    for (uint i = thread_index; i < kQuantPairTableEntries; i += threads) table[i] = T(float2(F::value(i & 15), F::value(i >> 4)));
+    return true;
+  }
+  return false;
+}
 // Fills the threadgroup table of format F's value pairs, as half2 (staged tiles) or bfloat2 (register tiles), entry
 // b = (F::value(b & 15), F::value(b >> 4)) for the index byte b of a pair, when F is a codebook format; called by all
 // threads of the threadgroup.
 template <class F, class T>
 inline void quant_pair_table(threadgroup T *table, uint thread_index, uint threads) {
-  if constexpr (F::Kind == QuantCodebook && !F::Native) {
-    for (uint i = thread_index; i < kQuantPairTableEntries; i += threads) table[i] = T(float2(F::value(i & 15), F::value(i >> 4)));
+  if (quant_pair_entries<F>(table, thread_index, threads))
     threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
-  }
 }
 
 // The pair words of a word of 4-bit codes: pair p's e0 at bits 4p, e1 at 16 + 4p.
@@ -459,30 +467,33 @@ struct FmtMXFP4N {
 // E4M3 value (the table entries are twice E2M1, so one halving serves both),
 // zero and 0x7F mapping to zero.
 inline float quant_ue4m3(uchar x) {
-  if (x == 0 || x == 0x7F) return 0.0f;
-  const uint e = (x >> 3) & 0xF, m = x & 7;
-  const float raw = e ? ldexp(1.0f + float(m) * 0.125f, int(e) - 7) : ldexp(float(m), -9);
-  return raw * 0.5f;
+  const uint e = (x >> 3) & 0xFu, m = x & 7u;
+  // Fold the scale's halving into the FP32 exponent bias.
+  const float normal = as_type<float>(((e + 119u) << 23) | (m << 20));
+  return x == 0x7Fu ? 0.0f : (e ? normal : float(m) * 0x1p-10f);
 }
-// NVFP4: plane0 the E2M1 nibbles as MXFP4's slot-order bitstream; meta 8
+// NVFP4: plane0 the E2M1 nibbles as MXFP4's slot-order bitstream; meta 4
 // bytes per 64-element unit — the 4 UE4M3 sub-block scales (byte s scaling
-// elements 16s..16s+15 of the unit), then the tensor's fp32 global scale g
-// (llama.cpp's `.scale` tensor, folded in by the repack). value =
+// elements 16s..16s+15 of the unit). The tensor's fp32 global scale g
+// (llama.cpp's `.scale` tensor) rides plane1 as one uniform value. value =
 // g * ue4m3 * kFP4Values. Group j of the unit reads scales 2j (its first 16
 // elements) and 2j + 1.
 struct FmtNVFP4 {
   QUANT_FORMAT(GGUF_FMT_NVFP4, QuantCodebook, 0, 16, false);
-  struct Payload { uint4 a; }; typedef uint Chunk; typedef uint2 Meta; typedef float Scale;
+  struct Payload { uint4 a; float scale; };
+  typedef uint Chunk; typedef uint Meta; typedef float Scale;
   static half value(uint i) { return half(kFP4Values[i]); }
-  static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0)}; }
-  static Meta loadMeta(device uchar *m) { return *((device uint2 *)m); }
+  static Payload load(device uchar *p0, device uchar *p1) {
+    return {*((device uint4 *)p0), *((device float *)p1)};
+  }
+  static Meta loadMeta(device uchar *m) { return *((device uint *)m); }
   static Chunk chunk(Payload w, ushort c) { return w.a[c]; }
   static Chunk loadChunk(device uchar *p0, device uchar *, ushort c) { return *((device uint *)(p0 + 4 * c)); }
   static uint indices(Chunk q) { return q; }
-  static QuantCoef coef(Meta mt, ushort j) {
-    const float g = as_type<float>(mt.y);
-    return {float2(g * quant_ue4m3(uchar((mt.x >> (8 * (2 * j))) & 0xFFu)),
-                   g * quant_ue4m3(uchar((mt.x >> (8 * (2 * j + 1))) & 0xFFu)))};
+  static QuantCoef coef(Meta mt, ushort j, Payload w) {
+    const float g = w.scale;
+    return {float2(g * quant_ue4m3(uchar((mt >> (8 * (2 * j))) & 0xFFu)),
+                   g * quant_ue4m3(uchar((mt >> (8 * (2 * j + 1))) & 0xFFu)))};
   }
 };
 // AF4 (MLX affine Q4 group-64, the engine's private type GGUF_PRIVATE_TYPE_AF4): plane0 4-bit codes as Q4_0's;
@@ -568,6 +579,20 @@ struct FmtPQ20 {
   static QuantCoef coef(Meta mt, ushort) { return {float2(float(as_type<half>(mt)))}; }
 };
 
+// Q2_0 (llama.cpp's ggml type 42): the same plane shape as PQ2_0 after
+// repack — plane0 2-bit codes, meta one fp16 scale — but the native block is
+// 64 elements rather than 128. value = d * (q - 1).
+struct FmtQ20 {
+  QUANT_FORMAT(GGUF_FMT_Q20, QuantLinear, 1, 32, false);
+  struct Payload { uint2 a; }; typedef uint Chunk; typedef ushort Meta;
+  static Payload load(device uchar *p0, device uchar *) { return {*((device uint2 *)p0)}; }
+  static Meta loadMeta(device uchar *m) { return *((device ushort *)m); }
+  static Chunk chunk(Payload w, ushort c) { return quant_spread2(w.a[c >> 1] >> (16 * (c & 1))); }
+  static Chunk loadChunk(device uchar *p0, device uchar *, ushort c) { return quant_spread2(*((device ushort *)(p0 + 2 * c))); }
+  static uint4 codes(Chunk q) { return (uint4(q) >> uint4(0, 4, 8, 12)) & 0x00030003u; }
+  static QuantCoef coef(Meta mt, ushort) { return {float2(float(as_type<half>(mt)))}; }
+};
+
 // The oQ (oMLX) formats AF2..AF8G128: one FmtOq template, defined here while
 // the QUANT_FORMAT macro stands.
 #include "metal/kernels/common/oq_formats.h"
@@ -575,10 +600,27 @@ struct FmtPQ20 {
 #undef QUANT_FORMAT
 
 // Every format as X(format type, kernel name token), the token being its kQuantFormats name.
+// Coefficients of formats whose scale travels with their payload (NVFP4's
+// tensor-global scale). Others keep the two-argument coefficient hook.
+template <class F>
+inline auto quant_coef_impl(typename F::Meta meta, ushort j, typename F::Payload w, int)
+    -> decltype(F::coef(meta, j, w)) {
+  return F::coef(meta, j, w);
+}
+template <class F>
+inline auto quant_coef_impl(typename F::Meta meta, ushort j, typename F::Payload, long)
+    -> decltype(F::coef(meta, j)) {
+  return F::coef(meta, j);
+}
+template <class F>
+inline QuantCoef quant_coef(typename F::Meta meta, ushort j, typename F::Payload w) {
+  return quant_coef_impl<F>(meta, j, w, 0);
+}
+
 #define QUANT_FORMATS(X)                                                                                            \
   X(FmtQ4K, q4k) X(FmtIQ4XS, iq4xs) X(FmtIQ4NL, iq4nl) X(FmtQ5K, q5k) X(FmtQ6K, q6k) X(FmtQ3K, q3k) X(FmtQ80, q80) \
   X(FmtIQ3S, iq3s) X(FmtQ2K, q2k) X(FmtIQ3XXS, iq3xxs) X(FmtIQ2XXS, iq2xxs) X(FmtIQ2XS, iq2xs) X(FmtIQ2S, iq2s)      \
-  X(FmtIQ1S, iq1s) X(FmtIQ1M, iq1m) X(FmtQ40, q40) X(FmtQ41, q41) X(FmtMXFP4, mxfp4) X(FmtPQ20, pq20)            \
+  X(FmtIQ1S, iq1s) X(FmtIQ1M, iq1m) X(FmtQ40, q40) X(FmtQ41, q41) X(FmtMXFP4, mxfp4) X(FmtPQ20, pq20) X(FmtQ20, q20)            \
   X(FmtAF4, af4) X(FmtAF5, af5) X(FmtAF6, af6) X(FmtAF8, af8)                                                     \
   X(FmtAF4G128, af4g128) X(FmtAF5G128, af5g128) X(FmtAF6G128, af6g128) X(FmtAF8G128, af8g128)      \
   X(FmtAF2, af2) X(FmtAF3, af3) X(FmtAF2G128, af2g128) X(FmtAF3G128, af3g128)                    \

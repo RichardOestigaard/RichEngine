@@ -2,13 +2,14 @@
 #include "model/Qwen4Exp.hpp"
 #include "metal/abi/BlockIndexer.h"
 #include "metal/abi/NgramEmbedding.h"
+#include "ops/LaneBindings.hpp"
 
 namespace richengine::model {
 
 namespace {
 // A verify lane's record slots: the blocks its verifyRows can complete.
 constexpr uint32_t kQsaVerifyLaneRecords =
-    (RICHENGINE_TARGET_VERIFY_ROWS + BLOCK_INDEXER_BLOCK - 1) /
+    (RICHENGINE_TREE_VERIFY_NODES + BLOCK_INDEXER_BLOCK - 1) /
     BLOCK_INDEXER_BLOCK;
 }  // namespace
 
@@ -79,6 +80,7 @@ constexpr uint32_t kQsaVerifyLaneRecords =
         headShape.layout() == ops::WeightLayout::Block32 &&
         headShape.blocks().segments.size() == 1 &&
         !headShape.blocks().segments.front().isFloat() &&
+        !headShape.blocks().segments.front().i4b &&
         headShape.outputSize % 64 == 0 &&
         headShape.inputSize % 64 == 0;
     static const bool headFusedOff = envFlag("RICHENGINE_HEAD_FUSED_OFF");
@@ -191,6 +193,7 @@ constexpr uint32_t kQsaVerifyLaneRecords =
                      static_cast<uint32_t>(items[lane].pageTable.size()),
                      stride);
     bindPageTables(entries, buffers.pageTables);
+    bindWindowPageTables(entries, buffers.windowPageTables);
     bindIndexTables(entries, buffers.indexTables);
     // Each lane's QSA block records (upstream prepareVerifyLane's
     // writeBlocks): one per block whose last token is a verify row, its
@@ -201,8 +204,10 @@ constexpr uint32_t kQsaVerifyLaneRecords =
       for (uint32_t lane = 0; lane < lanes; ++lane) {
         const uint64_t position = items[lane].logicalPosition;
         uint32_t count = 0;
+        const uint32_t blockRows =
+            tree ? uint32_t{RICHENGINE_TREE_VERIFY_NODES} : stride;
         for (uint64_t last = position;
-             last < position + stride; ++last) {
+             last < position + blockRows; ++last) {
           if (last % BLOCK_INDEXER_BLOCK != BLOCK_INDEXER_BLOCK - 1)
             continue;
           const uint64_t first = last - (BLOCK_INDEXER_BLOCK - 1);
@@ -256,10 +261,13 @@ constexpr uint32_t kQsaVerifyLaneRecords =
       }
       tape = &tapeLanes;
     }
+    std::array<uint64_t, kLaneCount> requestIds{};
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      requestIds[lane] = items[lane].requestId;
     targetModel.addVerify(graph, std::move(buffers), kvPages.layers(),
                           std::span(chunks).first(lanes), lanes, tree,
                           liveRows, liveNodes, stride,
-                          tape);
+                          tape, std::span(requestIds).first(lanes));
   }
 
   // The sampling buffers of a tree batch: lane-semantic tensors keep their
@@ -308,6 +316,7 @@ constexpr uint32_t kQsaVerifyLaneRecords =
         headShape.layout() == ops::WeightLayout::Block32 &&
         headShape.blocks().segments.size() == 1 &&
         !headShape.blocks().segments.front().isFloat() &&
+        !headShape.blocks().segments.front().i4b &&
         headShape.outputSize % 64 == 0 &&
         headShape.inputSize % 64 == 0;
     // The fused head path must match addHeadBatch's 32-row bound: taking
@@ -432,7 +441,7 @@ constexpr uint32_t kQsaVerifyLaneRecords =
     // DSpark emits its proposals from the merged shard pool, so a sampled
     // lane's draft-distribution lookup reads the pool's ids and
     // probabilities at the pool stride instead of the merged top-16's.
-    const bool dspark = std::holds_alternative<DSparkDraft>(draftModel);
+    const bool dspark = draftModel->draftKind() == DraftKind::DSpark;
     sampling.addAcceptance(
         graph,
         {decodeArena->packed(DecodeTensor::ProposedTokens, width),
@@ -618,13 +627,29 @@ constexpr uint32_t kQsaVerifyLaneRecords =
           ropePosition(*entries[lane], items[lane].logicalPosition);
       std::copy(rotary.begin(), rotary.end(), base[lane]);
     }
+    metal::MetalBuffer plePriorTokens;
+    if (const auto *qwen4 = std::get_if<Qwen4ExpWeights>(&package.target)) {
+      const uint32_t priors = qwen4->layout.pleNgram - 1;
+      plePriorTokens = decodeArena->packed(DecodeTensor::PlePriorTokens, lanes);
+      auto *priorTokens = contents<uint32_t>(plePriorTokens, "tree PLE prior tokens");
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        const uint64_t position = items[lane].logicalPosition;
+        const std::span<const uint32_t> request = items[lane].requestTokens;
+        for (uint32_t back = 1; back <= priors; ++back)
+          priorTokens[lane * priors + back - 1] =
+              position >= back && position - back < request.size()
+                  ? request[position - back]
+                  : NGRAM_EMBEDDING_NONE;
+      }
+    }
     targetModel.addVerifyTreeInput(
         graph, decodeArena->packed(DecodeTensor::TreeTokens, lanes),
         decodeArena->packed(DecodeTensor::TreeNodes, lanes),
         decodeArena->packed(DecodeTensor::TreeCounts, lanes),
         decodeArena->packed(DecodeTensor::InputTokens, 2 * lanes),
         decodeArena->packed(DecodeTensor::Positions, 2 * lanes),
-        decodeArena->packed(DecodeTensor::TreeMasks, lanes), base, lanes);
+        decodeArena->packed(DecodeTensor::TreeMasks, lanes),
+        std::move(plePriorTokens), base, lanes);
   }
 
   // The tree batch's KV tail: after acceptance, the retained path's slabs
@@ -638,8 +663,10 @@ constexpr uint32_t kQsaVerifyLaneRecords =
     if (!attentionLayers)
       return;
     std::array<MetalBuffer, kLaneCount> pageTables;
+    std::array<MetalBuffer, kLaneCount> windowPageTables;
     std::array<kv::ChunkedPrefillParams, kLaneCount> chunks;
     bindPageTables(entries, pageTables);
+    bindWindowPageTables(entries, windowPageTables);
     const uint32_t liveNodes =
         ngram_.predraftedTree_ ? ngram_.predraftedTreeNodes_
                                : RICHENGINE_TREE_VERIFY_NODES;
@@ -649,7 +676,9 @@ constexpr uint32_t kQsaVerifyLaneRecords =
           static_cast<uint32_t>(items[lane].pageTable.size()), liveNodes);
     for (uint32_t layer = 0; layer < attentionLayers; ++layer) {
       ops::PagedAttention::addVerifyTreeCompact(
-          graph, kvPages.layers()[layer], pageTables,
+          graph, kvPages.layers()[layer],
+          geometry.target.kvLayout.windowed(layer) ? windowPageTables
+                                                   : pageTables,
           decodeArena->packed(DecodeTensor::RetainedPath, lanes),
           decodeArena->packed(DecodeTensor::RetainedCount, lanes),
           std::span(chunks).first(lanes), lanes,
@@ -657,9 +686,8 @@ constexpr uint32_t kQsaVerifyLaneRecords =
     }
   }
 
-  // The DFA lanes' per-lane transition tables, accepting bitsets and
-  // marker masks: lanes without a DFA rebind the first one's buffers and
-  // are masked out.
+  // The DFA lanes' per-lane transition tables and packed sidecars: lanes
+  // without a DFA rebind the first one's buffers and are masked out.
   std::array<MetalBuffer, kLaneCount>
   Runtime::Impl::dfaBuffers(std::span<Request *const> entries,
                             DfaBufferKind kind) {
@@ -668,12 +696,8 @@ constexpr uint32_t kQsaVerifyLaneRecords =
       switch (kind) {
       case DfaBufferKind::Table:
         return dfa.tableBuffer;
-      case DfaBufferKind::Accept:
-        return dfa.acceptBuffer;
-      case DfaBufferKind::Marker:
-        return dfa.markerBuffer;
-      case DfaBufferKind::Cost:
-        return dfa.costBuffer;
+      case DfaBufferKind::Sidecar:
+        return dfa.sidecarBuffer;
       }
       return dfa.tableBuffer;
     };
@@ -686,8 +710,8 @@ constexpr uint32_t kQsaVerifyLaneRecords =
       const RequestDfa &dfa = entries[lane]->dfa ? *entries[lane]->dfa : *first;
       buffers[lane] = pick(dfa, kind);
     }
-    // The kernels take all four table slots; lanes past the live batch are
-    // masked out, so any valid buffer satisfies their bindings.
+    // The kernels take every physical lane slot; lanes past the live batch
+    // are masked out, so any valid buffer satisfies their bindings.
     for (uint32_t lane = entries.size(); lane < kLaneCount; ++lane)
       buffers[lane] = pick(*first, kind);
     return buffers;
@@ -744,9 +768,7 @@ constexpr uint32_t kQsaVerifyLaneRecords =
     if (!packedVocab_)
       throw std::logic_error("GPU-DFA lane has no packed vocabulary");
     const auto tables = dfaBuffers(entries, DfaBufferKind::Table);
-    const auto accepts = dfaBuffers(entries, DfaBufferKind::Accept);
-    const auto markers = dfaBuffers(entries, DfaBufferKind::Marker);
-    const auto costs = dfaBuffers(entries, DfaBufferKind::Cost);
+    const auto sidecars = dfaBuffers(entries, DfaBufferKind::Sidecar);
     DfaWalkParams walk{};
     walk.verify_stride = geometry.draft.verifyRows();
     walk.lane_mask = laneMask;
@@ -783,27 +805,27 @@ constexpr uint32_t kQsaVerifyLaneRecords =
     }
     const MetalBuffer nextStates =
         decodeArena->packed(DecodeTensor::DfaNextStates, lanes);
-    graph.add(std::string(ops::kDecodeDfaChain),
-              {tables[0], tables[1], tables[2], tables[3],
-               packedVocab_->bytes, packedVocab_->offsets,
-               decodeArena->packed(DecodeTensor::InputTokens, lanes),
-               decodeArena->packed(DecodeTensor::DfaState, kLaneCount),
-               decodeArena->packed(DecodeTensor::DfaRowStates, lanes),
-               accepts[0], accepts[1], accepts[2], accepts[3],
-               markers[0], markers[1], markers[2], markers[3],
-               packedVocab_->special},
+    metal::BufferList chainBuffers;
+    ops::appendLaneBindings(chainBuffers, tables);
+    chainBuffers.insert(chainBuffers.end(), {
+        packedVocab_->bytes, packedVocab_->offsets,
+        decodeArena->packed(DecodeTensor::InputTokens, lanes),
+        decodeArena->packed(DecodeTensor::DfaState, kLaneCount),
+        decodeArena->packed(DecodeTensor::DfaRowStates, lanes)});
+    ops::appendLaneBindings(chainBuffers, sidecars);
+    chainBuffers.push_back(packedVocab_->special);
+    graph.add(std::string(ops::kDecodeDfaChain), chainBuffers,
               walk, {lanes, 1, 1}, {1, 1, 1});
     if (!mask.lane_mask)
       return;
-    const std::vector<MetalBuffer> maskBuffers{
-        tables[0], tables[1], tables[2], tables[3],
-        accepts[0], accepts[1], accepts[2], accepts[3],
+    metal::BufferList maskBuffers;
+    ops::appendLaneBindings(maskBuffers, tables);
+    ops::appendLaneBindings(maskBuffers, sidecars);
+    maskBuffers.insert(maskBuffers.end(), {
         packedVocab_->bytes, packedVocab_->offsets,
         decodeArena->packed(DecodeTensor::DfaRowStates, lanes), nextStates,
         decodeArena->packed(DecodeTensor::DfaTrunc, lanes),
-        markers[0], markers[1], markers[2], markers[3],
-        packedVocab_->special,
-        costs[0], costs[1], costs[2], costs[3]};
+        packedVocab_->special});
     if (grid && grid->gpuSpanMask) {
       // The grid kernel's MTLDispatchThreadgroupsIndirectArguments sizes
       // the launch: {vocabulary groups, mask.rows, lanes}.
@@ -856,9 +878,7 @@ constexpr uint32_t kQsaVerifyLaneRecords =
     if (!packedVocab_)
       throw std::logic_error("GPU-DFA lane has no packed vocabulary");
     const auto tables = dfaBuffers(entries, DfaBufferKind::Table);
-    const auto accepts = dfaBuffers(entries, DfaBufferKind::Accept);
-    const auto markers = dfaBuffers(entries, DfaBufferKind::Marker);
-    const auto costs = dfaBuffers(entries, DfaBufferKind::Cost);
+    const auto sidecars = dfaBuffers(entries, DfaBufferKind::Sidecar);
     DfaMaskParams mask{};
     mask.vocabulary = packedVocab_->vocab;
     mask.rows = 1;
@@ -871,16 +891,16 @@ constexpr uint32_t kQsaVerifyLaneRecords =
         dfaLaneEos(mask, lane, *entries[lane]->dfa);
       }
     }
-    graph.add(std::string(ops::kDecodeDfaMask),
-              {tables[0], tables[1], tables[2], tables[3],
-               accepts[0], accepts[1], accepts[2], accepts[3],
-               packedVocab_->bytes, packedVocab_->offsets,
-               decodeArena->packed(DecodeTensor::DfaRowStates, lanes),
-               decodeArena->packed(DecodeTensor::DfaNextStates, lanes),
-               decodeArena->packed(DecodeTensor::DfaTrunc, lanes),
-               markers[0], markers[1], markers[2], markers[3],
-               packedVocab_->special,
-               costs[0], costs[1], costs[2], costs[3]},
+    metal::BufferList maskBuffers;
+    ops::appendLaneBindings(maskBuffers, tables);
+    ops::appendLaneBindings(maskBuffers, sidecars);
+    maskBuffers.insert(maskBuffers.end(), {
+        packedVocab_->bytes, packedVocab_->offsets,
+        decodeArena->packed(DecodeTensor::DfaRowStates, lanes),
+        decodeArena->packed(DecodeTensor::DfaNextStates, lanes),
+        decodeArena->packed(DecodeTensor::DfaTrunc, lanes),
+        packedVocab_->special});
+    graph.add(std::string(ops::kDecodeDfaMask), maskBuffers,
               mask,
               {(uint64_t{packedVocab_->vocab} + 255) / 256, 1, lanes},
               {256, 1, 1});
@@ -914,8 +934,7 @@ constexpr uint32_t kQsaVerifyLaneRecords =
     if (!packedVocab_)
       throw std::logic_error("GPU-DFA lane has no packed vocabulary");
     const auto tables = dfaBuffers(entries, DfaBufferKind::Table);
-    const auto accepts = dfaBuffers(entries, DfaBufferKind::Accept);
-    const auto markers = dfaBuffers(entries, DfaBufferKind::Marker);
+    const auto sidecars = dfaBuffers(entries, DfaBufferKind::Sidecar);
     DfaWalkParams walk{};
     walk.verify_stride = geometry.draft.verifyRows();
     walk.lane_mask = laneMask;
@@ -931,16 +950,17 @@ constexpr uint32_t kQsaVerifyLaneRecords =
       walk.state_lanes[lane] = entries[lane]->stateLane;
       walk.tokens_left[lane] = dfaTokensLeft(*entries[lane]);
     }
-    graph.add(std::string(ops::kDecodeDfaAdvance),
-              {tables[0], tables[1], tables[2], tables[3],
-               packedVocab_->bytes, packedVocab_->offsets,
-               decodeArena->packed(DecodeTensor::InputTokens, lanes),
-               decodeArena->packed(DecodeTensor::OutputTokens, lanes),
-               decodeArena->packed(DecodeTensor::RetainedCount, lanes),
-               decodeArena->packed(DecodeTensor::DfaState, kLaneCount),
-               accepts[0], accepts[1], accepts[2], accepts[3],
-               markers[0], markers[1], markers[2], markers[3],
-               packedVocab_->special},
+    metal::BufferList advanceBuffers;
+    ops::appendLaneBindings(advanceBuffers, tables);
+    advanceBuffers.insert(advanceBuffers.end(), {
+        packedVocab_->bytes, packedVocab_->offsets,
+        decodeArena->packed(DecodeTensor::InputTokens, lanes),
+        decodeArena->packed(DecodeTensor::OutputTokens, lanes),
+        decodeArena->packed(DecodeTensor::RetainedCount, lanes),
+        decodeArena->packed(DecodeTensor::DfaState, kLaneCount)});
+    ops::appendLaneBindings(advanceBuffers, sidecars);
+    advanceBuffers.push_back(packedVocab_->special);
+    graph.add(std::string(ops::kDecodeDfaAdvance), advanceBuffers,
               walk, {lanes, 1, 1}, {1, 1, 1});
   }
 
@@ -956,8 +976,7 @@ constexpr uint32_t kQsaVerifyLaneRecords =
     if (!packedVocab_)
       throw std::logic_error("GPU-DFA lane has no packed vocabulary");
     const auto tables = dfaBuffers(entries, DfaBufferKind::Table);
-    const auto accepts = dfaBuffers(entries, DfaBufferKind::Accept);
-    const auto markers = dfaBuffers(entries, DfaBufferKind::Marker);
+    const auto sidecars = dfaBuffers(entries, DfaBufferKind::Sidecar);
     DfaWalkParams walk{};
     walk.verify_stride = geometry.draft.verifyRows();
     walk.lane_mask = laneMask;
@@ -972,23 +991,25 @@ constexpr uint32_t kQsaVerifyLaneRecords =
     }
     const MetalBuffer forced =
         decodeArena->packed(DecodeTensor::DfaForced, kLaneCount);
-    graph.add(std::string(ops::kDecodeDfaForcedBytes),
-              {tables[0], tables[1], tables[2], tables[3],
-               packedVocab_->bytes, packedVocab_->offsets,
-               decodeArena->packed(DecodeTensor::OutputTokens, lanes),
-               decodeArena->packed(DecodeTensor::RetainedCount, lanes),
-               decodeArena->packed(DecodeTensor::DfaState, kLaneCount),
-               forced,
-               accepts[0], accepts[1], accepts[2], accepts[3],
-               markers[0], markers[1], markers[2], markers[3],
-               packedVocab_->special},
+    metal::BufferList byteBuffers;
+    ops::appendLaneBindings(byteBuffers, tables);
+    byteBuffers.insert(byteBuffers.end(), {
+        packedVocab_->bytes, packedVocab_->offsets,
+        decodeArena->packed(DecodeTensor::OutputTokens, lanes),
+        decodeArena->packed(DecodeTensor::RetainedCount, lanes),
+        decodeArena->packed(DecodeTensor::DfaState, kLaneCount), forced});
+    ops::appendLaneBindings(byteBuffers, sidecars);
+    byteBuffers.push_back(packedVocab_->special);
+    graph.add(std::string(ops::kDecodeDfaForcedBytes), byteBuffers,
               walk, {lanes, 1, 1}, {1024, 1, 1});
-    graph.add(std::string(ops::kDecodeDfaForcedTokens),
-              {tables[0], tables[1], tables[2], tables[3],
-               packedVocab_->bytes, packedVocab_->offsets, forced,
-               decodeArena->packed(DecodeTensor::ProposedTokens, lanes),
-               markers[0], markers[1], markers[2], markers[3],
-               packedVocab_->special},
+    metal::BufferList tokenBuffers;
+    ops::appendLaneBindings(tokenBuffers, tables);
+    tokenBuffers.insert(tokenBuffers.end(), {
+        packedVocab_->bytes, packedVocab_->offsets, forced,
+        decodeArena->packed(DecodeTensor::ProposedTokens, lanes)});
+    ops::appendLaneBindings(tokenBuffers, sidecars);
+    tokenBuffers.push_back(packedVocab_->special);
+    graph.add(std::string(ops::kDecodeDfaForcedTokens), tokenBuffers,
               walk, {lanes, 1, 1}, {1024, 1, 1});
   }
 
@@ -1034,9 +1055,7 @@ constexpr uint32_t kQsaVerifyLaneRecords =
         decodeArena->packed(DecodeTensor::DfaRowStates, lanes),
         "dfa row states");
     const auto tables = dfaBuffers(entries, DfaBufferKind::Table);
-    const auto accepts = dfaBuffers(entries, DfaBufferKind::Accept);
-    const auto markers = dfaBuffers(entries, DfaBufferKind::Marker);
-    const auto costs = dfaBuffers(entries, DfaBufferKind::Cost);
+    const auto sidecars = dfaBuffers(entries, DfaBufferKind::Sidecar);
     DfaMaskParams mask{};
     mask.vocabulary = packedVocab_->vocab;
     mask.rows = 1;
@@ -1052,16 +1071,15 @@ constexpr uint32_t kQsaVerifyLaneRecords =
     }
     const MetalBuffer nextStates =
         decodeArena->packed(DecodeTensor::DfaNextStates, lanes);
-    graph.add(std::string(ops::kDecodeDfaMask),
-              {tables[0], tables[1], tables[2], tables[3],
-               accepts[0], accepts[1], accepts[2], accepts[3],
-               packedVocab_->bytes, packedVocab_->offsets,
-               decodeArena->packed(DecodeTensor::DfaRowStates, lanes),
-               nextStates,
-               decodeArena->packed(DecodeTensor::DfaTrunc, lanes),
-               markers[0], markers[1], markers[2], markers[3],
-               packedVocab_->special,
-               costs[0], costs[1], costs[2], costs[3]},
+    metal::BufferList maskBuffers;
+    ops::appendLaneBindings(maskBuffers, tables);
+    ops::appendLaneBindings(maskBuffers, sidecars);
+    maskBuffers.insert(maskBuffers.end(), {
+        packedVocab_->bytes, packedVocab_->offsets,
+        decodeArena->packed(DecodeTensor::DfaRowStates, lanes), nextStates,
+        decodeArena->packed(DecodeTensor::DfaTrunc, lanes),
+        packedVocab_->special});
+    graph.add(std::string(ops::kDecodeDfaMask), maskBuffers,
               mask,
               {(uint64_t{packedVocab_->vocab} + 255) / 256, 1, lanes},
               {256, 1, 1});
@@ -1085,6 +1103,7 @@ constexpr uint32_t kQsaVerifyLaneRecords =
         decodeArena->gdnStorage(DecodeTensor::VerifyDecayBase),
         decodeArena->gdnStorage(DecodeTensor::VerifyBetaBase), currentStates,
         nextStates, decodeArena->packed(DecodeTensor::RetainedCount, width)};
+    bindIndexTables(lanes, buffers.indexTables);
     if (tree) {
       targetModel.addStateCommitTree(
           graph, std::move(buffers),
@@ -1094,6 +1113,13 @@ constexpr uint32_t kQsaVerifyLaneRecords =
       // standalone commit only runs when the tape is off or tree-verify did.
       targetModel.addStateCommit(graph, std::move(buffers), width,
                                  geometry.draft.verifyRows());
+    } else {
+      // The fold advances the GDN cells, but nothing else commits an arch's
+      // auxiliary state (qwen4exp's PLE history and QSA pending keys): their
+      // regions of the lane cells would stay frozen at the prefill's
+      // contents while generation advances. No-op for archs without it.
+      targetModel.addAuxiliaryStateCommit(graph, buffers, width,
+                                          geometry.draft.verifyRows());
     }
     // Mid-decode boundary capture (SuffixReplay): when a lane's retained
     // span can reach a page boundary, a second commit replaying only the

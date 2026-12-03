@@ -112,7 +112,7 @@ struct TargetLayout final {
   // No MLX or GGUF loader maps this family's tensors; packages are packed
   // at installation (Gemma 4's packedOnly).
   bool packedOnly = false;
-  // Dense-layout targets opt into block-layout MLX images.
+  // Uniform non-expert MLX affine targets that opt into block-layout images.
   bool mlxBlockWeights = false;
   // Whether an MLX or oQ safetensors source can plan this family's images:
   // Granite clears it (its sources are packed or GGUF only).
@@ -228,10 +228,11 @@ struct TargetLayout final {
   // clear it (Gemma's shared block runs as a dense GeGLU beside the router).
   bool moeSharedExpert = true;
   // NVIDIA Nemotron's ungated relu-squared experts (ops::MoeShape's
-  // ungatedExperts + sharedExpertUnitWeight): the blocks have no gate
-  // slab and the shared expert runs at unit weight of
-  // sharedIntermediateSize.
+  // ungatedExperts): the blocks have no gate slab.
   bool moeUngatedExperts = false;
+  // A shared expert routed at constant weight 1 rather than through a
+  // scalar gate (Nemotron's ungated blocks; MiniCPM5-MoE's gated one).
+  bool moeSharedExpertUnitWeight = false;
   // The routed experts' norm_topk_prob scaling factor (GGUF
   // expert_weights_scale; Nemotron's 2.5). Zero reads as 1.
   float moeRoutedScale = 0.0F;
@@ -362,6 +363,21 @@ struct TargetLayout final {
     }
     for (uint32_t layer = 0; layer < layers; ++layer)
       mask |= uint64_t{isGlobalAttentionLayer(layer)} << layer;
+    return mask;
+  }
+
+  // Attention ordinals whose layers attend over slidingWindowTokens rather
+  // than the full history. This is metadata for packed-window KV storage;
+  // attention masking already comes from the per-layer kernel layout.
+  [[nodiscard]] constexpr uint64_t slidingAttentionOrdinalMask() const noexcept {
+    if (!slidingWindowTokens) return 0;
+    uint64_t mask = 0;
+    uint32_t ordinal = 0;
+    for (uint32_t layer = 0; layer < layers && ordinal < 64; ++layer) {
+      if (!isFullAttentionLayer(layer)) continue;
+      if (!isGlobalAttentionLayer(layer)) mask |= uint64_t{1} << ordinal;
+      ++ordinal;
+    }
     return mask;
   }
   [[nodiscard]] constexpr uint32_t actualGdnWidth() const noexcept {

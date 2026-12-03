@@ -158,7 +158,7 @@ class SchemaFallbackTests(unittest.TestCase):
                     self.assertTrue(matcher.consume_tokens(tokens))
                     accepted = matcher.is_accepting()
                 self.assertEqual(accepted, valid)
-        _, validator = tool_schema.normalize_response_format(
+        _, validator, _ = tool_schema.normalize_response_format(
             {"type": "json_schema", "json_schema": {"schema": schema}}
         )
         with self.assertRaises(api.APIError) as caught:
@@ -194,7 +194,7 @@ class SchemaFallbackTests(unittest.TestCase):
         }
         original = copy.deepcopy(schema)
         policy = self.policy(schema)
-        _, validator = tool_schema.normalize_response_format(
+        _, validator, _ = tool_schema.normalize_response_format(
             {"type": "json_schema", "json_schema": {"schema": schema}}
         )
         optional = tool_schema.normalize_tools(
@@ -474,7 +474,7 @@ class SchemaFallbackTests(unittest.TestCase):
             "definitions": {"text": {"type": "string"}},
             "properties": {"value": {"extends": {"$ref": "#/definitions/text"}}},
         }
-        _, validator = tool_schema.normalize_response_format(
+        _, validator, _ = tool_schema.normalize_response_format(
             {"type": "json_schema", "json_schema": {"schema": schema}}
         )
         self.assertTrue(validator.is_valid({"value": "x"}))
@@ -521,7 +521,7 @@ class SchemaFallbackTests(unittest.TestCase):
             "$schema": "http://json-schema.org/draft-03/schema#",
             "properties": {"value": {"type": ["any", {"type": "string"}]}},
         }
-        _, validator = tool_schema.normalize_response_format(
+        _, validator, _ = tool_schema.normalize_response_format(
             {"type": "json_schema", "json_schema": {"schema": schema}}
         )
         self.assertTrue(validator.is_valid({"value": 1}))

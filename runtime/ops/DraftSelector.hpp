@@ -58,6 +58,9 @@ struct DraftSelectorBuffers final {
   // (whose anchor the encode cannot know) selects correctly; the host paths
   // write the same token there.
   metal::MetalBuffer draftInput;
+  // qwen4exp DMTP greedy chain mode: draftInput row 1 carries the native T1,
+  // which chain proposal 0 repeats while the tail walk shifts one row.
+  bool dmtp = false;
   // Non-null only for LiLiCorr; the other draft kinds ignore it.
   const DraftLiLiCorrBuffers *lilicorr = nullptr;
 };
@@ -116,6 +119,13 @@ public:
            std::span<const SamplingPolicy> policies,
            uint32_t queryRows =
                RICHENGINE_DRAFT_QUERY_ROWS) const;
+  // Greedy DMTP chain: native T1 at proposal 0, DFlash tail rows after it.
+  void addDmtp(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
+               const DraftCodebooks &codebooks,
+               std::span<const uint32_t> anchors,
+               std::span<const SamplingPolicy> policies,
+               uint32_t queryRows =
+                   RICHENGINE_DRAFT_QUERY_ROWS) const;
   // The same pipeline plus draft_select_tree, which emits each lane's verify
   // tree tables. treeMask marks the lanes whose comb leaves are emitted
   // (greedy lanes of a tree-capable draft); other lanes get a linear table.

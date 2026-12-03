@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/wire/Types.hpp"
+#include "engine/Types.hpp"
 
 #include <atomic>
 #include <memory>

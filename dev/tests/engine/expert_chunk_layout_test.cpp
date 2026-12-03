@@ -18,6 +18,7 @@
 // refused when the largest buffer does not hold it.
 #include "TestChecks.hpp"
 #include "model/ExpertChunkLayout.hpp"
+#include "model/ExpertMajorSchedule.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -25,6 +26,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 using richengine::model::alignWeightOffset;
 using richengine::model::ExpertChunkLayout;
@@ -33,6 +35,7 @@ using richengine::model::kExpertElasticChunkBytes;
 using richengine::model::kExpertMaxChunks;
 using richengine::model::kExpertFloorShare;
 using richengine::model::kWeightFileAlignment;
+using richengine::model::orderExpertMajorResidentFirst;
 using richengine::model::streamedExpertChunkLayout;
 using richengine::model::wholeExpertChunkLayout;
 using richengine::test::rejects;
@@ -259,6 +262,35 @@ void tooManyChunks() {
     }
 }
 
+// Resident-first expert-major ordering is stable inside each class and leaves
+// no resident expert behind a miss, so capacity-sized chunks run every
+// resident route before the first eviction-causing claim.
+void residentFirstExpertMajorOrder() {
+  std::vector<uint32_t> ids{9, 3, 8, 2, 7, 4};
+  orderExpertMajorResidentFirst(ids, [](uint32_t expert) {
+    return expert == 3 || expert == 2;
+  });
+  require(ids == std::vector<uint32_t>({3, 2, 9, 8, 7, 4}),
+          "resident-first expert-major ordering is not stable within its classes");
+
+  bool missSeen = false;
+  for (const uint32_t expert : ids) {
+    const bool resident = expert == 3 || expert == 2;
+    require(!(missSeen && resident),
+            "a resident expert follows a miss in expert-major ordering");
+    missSeen = missSeen || !resident;
+  }
+
+  std::vector<uint32_t> allResident{5, 1, 4};
+  orderExpertMajorResidentFirst(allResident, [](uint32_t) { return true; });
+  require(allResident == std::vector<uint32_t>({5, 1, 4}),
+          "resident-only expert-major ordering is not unchanged");
+  std::vector<uint32_t> allMissing{5, 1, 4};
+  orderExpertMajorResidentFirst(allMissing, [](uint32_t) { return false; });
+  require(allMissing == std::vector<uint32_t>({5, 1, 4}),
+          "miss-only expert-major ordering is not unchanged");
+}
+
 // A size of one block keeps every expert in its floor chunk alone, taken
 // under a largest buffer of its bytes exactly and refused a byte less.
 void oneBlockSizes() {
@@ -286,6 +318,7 @@ int main() {
     largerElasticChunks();
     tooManyChunks();
     oneBlockSizes();
+    residentFirstExpertMajorOrder();
   } catch (const std::exception &error) {
     std::cerr << "expert_chunk_layout_test: FAIL: " << error.what() << '\n';
     return 1;

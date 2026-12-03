@@ -129,7 +129,7 @@ int main(int argc, char **argv) {
       metal::MetalBackend backend(argv[1]);
       if (kind == "draft") {
         const model::DFlashDraftLayout layout = tinyDraftLayout();
-        prepare<model::DFlash2CheckpointLoader>(backend, root, layout, [](auto &loader, const auto &check) {
+        prepare<model::DraftCheckpointLoader>(backend, root, layout, [](auto &loader, const auto &check) {
           check(loader.layer(0));
           check(loader.layer(1));
           check(loader.model());
@@ -137,7 +137,7 @@ int main(int argc, char **argv) {
         writeEveryByte(root, model::draftCheckpointImages(layout));
         // The draft reads the images as it reads a package's files.
         model::WeightImages images(backend);
-        model::DFlash2CheckpointLoader files(images, root, layout);
+        model::DraftCheckpointLoader files(images, root, layout);
         const model::DFlashDraftWeights draft = model::loadDFlashDraftWeights(backend, std::ref(files), layout);
         const auto affine = [](const ops::Projection &p, uint32_t n, uint32_t k) {
           return p.layout() == ops::WeightLayout::Affine64 && p.outputSize == n && p.inputSize == k;

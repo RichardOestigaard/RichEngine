@@ -31,9 +31,10 @@ def stage_release(directory):
     for path in (package.ROOT / "install/families").iterdir():
         if path.suffix in (".py", ".json"):
             shutil.copy2(path, families / path.name)
-    (root / "build").mkdir()
-    for name in ("richengine", "richengine.metallib"):
-        (root / "build" / name).write_bytes(b"unused CPU test fixture")
+    for build in ("build", "build-w8"):
+        (root / build).mkdir()
+        for name in ("richengine", "richengine.metallib", "richengine8.metallib"):
+            (root / build / name).write_bytes(b"unused CPU test fixture")
     for name in package.LICENSE_FILES:
         shutil.copy2(package.ROOT / name, root / name)
     with mock.patch.object(package, "ROOT", root):

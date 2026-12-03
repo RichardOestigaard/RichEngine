@@ -29,7 +29,7 @@ static_assert(kGgufRepackStagingBytes <= std::numeric_limits<uint32_t>::max());
 // The source row image row `row` of `rows` is read from.
 uint64_t sourceRow(const gguf::TensorRows &rows, uint64_t row) {
   const gguf::RowOrder &order = rows.order;
-  if (row < order.from) return row;
+  if (row < order.from) return rows.first + row;
   if (order.rotaryInterleaved) {
     if (!order.headRows || order.headRows % 2)
       throw GgufError("invalid weight row permutation");
@@ -39,7 +39,7 @@ uint64_t sourceRow(const gguf::TensorRows &rows, uint64_t row) {
     const uint64_t source = order.from + head * order.headRows +
                             2 * (dim % half) + (dim >= half ? 1 : 0);
     if (source >= rows.rows) throw GgufError("weight row permutation is out of bounds");
-    return source;
+    return rows.first + source;
   }
   if (!order.headRows || !order.keyHeads || !order.valueHeadsPerKey)
     throw GgufError("invalid weight row permutation");
@@ -48,7 +48,7 @@ uint64_t sourceRow(const gguf::TensorRows &rows, uint64_t row) {
       ((head % order.valueHeadsPerKey) * order.keyHeads + head / order.valueHeadsPerKey) * order.headRows +
       (row - order.from) % order.headRows;
   if (source >= rows.rows) throw GgufError("weight row permutation is out of bounds");
-  return source;
+  return rows.first + source;
 }
 
 void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
@@ -57,9 +57,17 @@ void requireRange(uint64_t offset, uint64_t bytes, uint64_t available) {
 }
 
 // Image rows [first, first + count) of `rows`, bytes [column, column + span)
-// of each, back to back. Consecutive source rows are read together.
+// of each, row r at `to + r * destStride` (destStride 0: back to back at
+// span). Consecutive source rows are read together only when the destination
+// keeps them contiguous too — a column-padded repack row (destStride past
+// span, qwen4exp's 640-wide expert intermediate in its 768-wide tiles) must
+// land row by row or the rows pack contiguously and every row past the
+// first reads the next row's leading bytes.
 void readRows(const WeightSource &source, const gguf::TensorRows &rows, uint64_t first,
-              uint64_t count, uint64_t column, uint64_t span, uint8_t *to) {
+              uint64_t count, uint64_t column, uint64_t span, uint8_t *to, uint64_t destStride = 0) {
+  const WeightSource &input = rows.file ? *rows.file : source;
+  if (!destStride) destStride = span;
+  if (destStride < span) throw GgufError("prepared weight row stride is invalid");
   if (first > rows.rows || count > rows.rows - first || column > rows.rowBytes || span > rows.rowBytes - column)
     throw GgufError("prepared weight rows are out of bounds");
   for (uint64_t row = 0; row < count;) {
@@ -67,7 +75,20 @@ void readRows(const WeightSource &source, const gguf::TensorRows &rows, uint64_t
     uint64_t run = 1;
     if (span == rows.rowBytes)
       while (row + run < count && sourceRow(rows, first + row + run) == start + run) ++run;
-    source.readData(rows.offset + start * rows.rowBytes + column, {to + row * span, run * span});
+    if (!rows.zeros) {
+      if (destStride == span) {
+        input.readData(rows.offset + start * rows.rowBytes + column, {to + row * destStride, run * span});
+      } else {
+        // The contiguous source rows land a padded stride apart: one
+        // contiguous read into a bounce buffer, then scatter row by row.
+        std::vector<uint8_t> bounce(run * span);
+        input.readData(rows.offset + start * rows.rowBytes + column, {bounce.data(), run * span});
+        for (uint64_t r = 0; r < run; ++r)
+          std::memcpy(to + (row + r) * destStride, bounce.data() + r * span, span);
+      }
+    } else {
+      for (uint64_t r = 0; r < run; ++r) std::memset(to + (row + r) * destStride, 0, span);
+    }
     row += run;
   }
 }
@@ -106,12 +127,38 @@ void widenToFloat32(const uint8_t *values, uint64_t count, uint8_t *to) {
   }
 }
 
+// Writes the F32 values `count` F16 values equal, exactly.
+void widenF16ToFloat32(const uint8_t *values, uint64_t count, uint8_t *to) {
+  for (uint64_t i = 0; i < count; ++i) {
+    uint16_t half;
+    std::memcpy(&half, values + 2 * i, 2);
+    const uint32_t sign = uint32_t{half & 0x8000u} << 16;
+    const uint32_t exponent = (half >> 10) & 0x1f, fraction = half & 0x3ff;
+    uint32_t bits;
+    if (!exponent) {
+      if (!fraction) {
+        bits = sign;
+      } else {
+        uint32_t e = 112, f = fraction;
+        while (!(f & 0x400)) { f <<= 1; --e; }
+        bits = sign | (e << 23) | ((f & 0x3ff) << 13);
+      }
+    } else if (exponent == 0x1f) {
+      bits = sign | 0x7f800000u | (fraction << 13);
+    } else {
+      bits = sign | ((exponent + 112) << 23) | (fraction << 13);
+    }
+    std::memcpy(to + 4 * i, &bits, 4);
+  }
+}
+
 // Destination bytes of source bytes: halved when narrowed, doubled when widened.
 uint64_t copiedBytes(const gguf::Copy &copy, uint64_t sourceBytes) {
   switch (copy.conversion) {
   case gguf::Conversion::NarrowToBfloat16: return sourceBytes / 2;
   case gguf::Conversion::RoundToBfloat16: return sourceBytes / 2;
   case gguf::Conversion::WidenToFloat32: return sourceBytes * 2;
+  case gguf::Conversion::WidenF16ToFloat32: return sourceBytes * 2;
   case gguf::Conversion::None: break;
   }
   return sourceBytes;
@@ -147,6 +194,8 @@ void addCopyTasks(const WeightSource &source, uint8_t *image, const gguf::Copy &
           narrowToBfloat16(staging.data(), count * width / 4, to, rows.name);
         else if (copy.conversion == gguf::Conversion::RoundToBfloat16)
           roundToBfloat16(staging.data(), count * width / 4, to);
+        else if (copy.conversion == gguf::Conversion::WidenF16ToFloat32)
+          widenF16ToFloat32(staging.data(), count * width / 2, to);
         else
           widenToFloat32(staging.data(), count * width / 2, to);
       });
@@ -205,7 +254,12 @@ void requireRepack(const gguf::Repack &repack, uint64_t imageBytes) {
   const uint64_t rowBytes = ggufRowBytes(format, repack.columns);
   uint64_t sourceRows = 0;
   for (const gguf::TensorRows &rows : repack.sources) {
-    if (rows.rowBytes != rowBytes) throw GgufError("invalid prepared weight source size");
+    // A source may cover fewer input columns than the destination tensor;
+    // the rest are zero padding (qwen4exp's 640-wide expert intermediate
+    // padded to the kernels' 768-wide tiles). Padding is supported only
+    // when the repack is not column-split, which these narrow expert rows
+    // never are.
+    if (rows.rowBytes > rowBytes) throw GgufError("invalid prepared weight source size");
     sourceRows += rows.rows;
   }
   if (sourceRows > repack.rows) throw GgufError("invalid prepared weight source size");
@@ -280,7 +334,12 @@ void addRepackChunks(metal::MetalBackend &backend, const WeightSource &source, c
       params.scale = repack.scale;
       // The sources' rows in image order, then zero rows, a task for each
       // run of rows within kChunkReadBytes.
+      if (columns != repack.columns)
+        for (const gguf::TensorRows &sourceRows : repack.sources)
+          if (sourceRows.rowBytes != chunkRowBytes)
+            throw GgufError("padded weight rows cannot split their repack columns");
       const auto stage = [&source, &repack, firstRow, rows, column, chunkRowBytes](uint8_t *host) {
+        std::memset(host, 0, rows * chunkRowBytes);
         struct Read {
           const gguf::TensorRows *tensor;
           uint64_t first, count;
@@ -298,13 +357,38 @@ void addRepackChunks(metal::MetalBackend &backend, const WeightSource &source, c
         }
         parallelFor(reads.size(), [&](size_t index, unsigned) {
           const Read &read = reads[index];
-          readRows(source, *read.tensor, read.first, read.count, column, chunkRowBytes, read.to);
+          const uint64_t width = std::min(chunkRowBytes, read.tensor->rowBytes - std::min(column, read.tensor->rowBytes));
+          if (width)
+            readRows(source, *read.tensor, read.first, read.count, column, width, read.to,
+                     chunkRowBytes);
         });
         if (start < firstRow + rows) {
           const uint64_t zero = std::max(start, firstRow);
           std::memset(host + (zero - firstRow) * chunkRowBytes, 0, (firstRow + rows - zero) * chunkRowBytes);
         }
       };
+      if (repack.i4b) {
+        // Direct planes are K-major: even a one-row chunk touches the whole
+        // plane pitch, so bind plane0 through the end of the adjacent meta
+        // plane. The kernel receives the global row/column position and the
+        // full padded row count.
+        const auto total = planeBytes(format, repack.rows, repack.columns);
+        const uint64_t directExtent = offsets[2] + total[2] - offsets[0];
+        if (directExtent > std::numeric_limits<uint32_t>::max())
+          throw GgufError("an i4b repack's planes exceed 4 GiB");
+        GgufRepackI4bParams direct{};
+        direct.rows = static_cast<uint32_t>(rows);
+        direct.input_size = static_cast<uint32_t>(columns);
+        direct.first_row = static_cast<uint32_t>(firstRow);
+        direct.first_column = static_cast<uint32_t>(firstColumn);
+        direct.output_rows = static_cast<uint32_t>(repack.rows);
+        direct.src_row_bytes = static_cast<uint32_t>(chunkRowBytes);
+        direct.dst_meta = static_cast<uint32_t>(offsets[2] - offsets[0]);
+        chunks.push_back({stage, "gguf_repack_q40_i4b", 0,
+                          {{1, backend.view(image, offsets[0], directExtent)}}, 2,
+                          paramBytes(direct), rows / 2 * (columns / 32)});
+        continue;
+      }
       // One thread per row and 32-column group, rounded up to whole
       // threadgroups: an odd number of 64-row tiles by an odd number of
       // 64-column spans leaves half a threadgroup, which the kernel bounds.
@@ -368,7 +452,10 @@ void writeGgufImage(metal::MetalBackend &backend, const WeightSource &source, co
       },
       [&](size_t index, unsigned buffer) {
         const GpuChunk &chunk = gpuChunks[index];
-        std::vector<metal::BufferBinding> buffers = chunk.buffers;
+        metal::InlineVector<metal::BufferBinding, metal::kInlineBufferBindings>
+            buffers;
+        for (const metal::BufferBinding &binding : chunk.buffers)
+          buffers.push_back(binding);
         buffers.push_back({chunk.input, inputs[buffer]});
         const metal::ComputeDispatch dispatch{chunk.pipeline,
                                               std::move(buffers),

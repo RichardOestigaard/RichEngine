@@ -150,6 +150,16 @@
     "reason": "the Metal 3 command-graph path vs the default Metal 4 one; MTL4 on by default",
     "min_gpu_family": 10
   },
+  "MAX_BATCH_WIDTH": {
+    "env": "RICHENGINE_MAX_BATCH_WIDTH",
+    "values": [
+      "3",
+      "2",
+      "1"
+    ],
+    "reason": "process admission ceiling below the compiled and memory-afforded lane width; unset keeps the engine's width",
+    "ordered": true
+  },
   "NGRAM_DRAFT_EXPECT": {
     "env": "RICHENGINE_NGRAM_DRAFT_EXPECT",
     "values": [
@@ -383,11 +393,11 @@
     "ordered": true
   },
   "MOE_GGUF_FUSED": {
-    "env": "RICHENGINE_MOE_GGUF_FUSED",
+    "env": "RICHENGINE_MOE_GGUF_FUSED_OFF",
     "values": [
       "1"
     ],
-    "reason": "the fused gate+up GGUF expert kernel vs the split pair; off by default",
+    "reason": "the split gate+up GGUF expert passes vs the fused kernel; fused by default",
     "formats": [
       "gguf"
     ]

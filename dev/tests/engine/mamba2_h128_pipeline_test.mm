@@ -13,7 +13,66 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
+#include "metal/abi/ExecutionGeometry.h"
+
 #include <cstdio>
+#include <vector>
+
+namespace {
+
+bool hasBufferArgument(MTLComputePipelineReflection *reflection,
+                       uint32_t index) {
+  for (id<MTLBinding> binding in reflection.bindings)
+    if (binding.type == MTLBindingTypeBuffer && binding.index == index)
+      return true;
+  return false;
+}
+
+bool checkLaneAbi(id<MTLDevice> device, id<MTLLibrary> library,
+                  const char *entry, uint32_t currentBase,
+                  const std::vector<uint32_t> &payloadIndices) {
+  id<MTLFunction> function =
+      [library newFunctionWithName:[NSString stringWithUTF8String:entry]];
+  if (!function) {
+    printf("missing  %s\n", entry);
+    return false;
+  }
+  NSError *error = nil;
+  MTLComputePipelineReflection *reflection = nil;
+  id<MTLComputePipelineState> pipeline =
+      [device newComputePipelineStateWithFunction:function
+                                          options:MTLPipelineOptionBindingInfo
+                                       reflection:&reflection
+                                            error:&error];
+  if (!pipeline) {
+    printf("FAIL     %s: %s\n", entry,
+           error.localizedDescription.UTF8String);
+    return false;
+  }
+  constexpr uint32_t width = RICHENGINE_MAXIMUM_BATCH_WIDTH;
+  bool ok = true;
+  for (uint32_t lane = 0; lane < width; ++lane) {
+    const uint32_t current = currentBase + lane;
+    const uint32_t next = currentBase + width + lane;
+    if (!hasBufferArgument(reflection, current) ||
+        !hasBufferArgument(reflection, next)) {
+      printf("FAIL     %s lane %u buffers %u/%u\n", entry, lane, current,
+             next);
+      ok = false;
+    }
+  }
+  for (const uint32_t index : payloadIndices) {
+    if (!hasBufferArgument(reflection, index)) {
+      printf("FAIL     %s payload buffer %u\n", entry, index);
+      ok = false;
+    }
+  }
+  if (ok)
+    printf("ok-abi   %s width=%u\n", entry, width);
+  return ok;
+}
+
+} // namespace
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
@@ -89,6 +148,17 @@ int main(int argc, const char *argv[]) {
         printf("ok       %s\n", entry);
       }
     }
+    constexpr uint32_t width = RICHENGINE_MAXIMUM_BATCH_WIDTH;
+    if (!checkLaneAbi(device, library, "verify_mamba2_prepare_h128", 2,
+                      {2 + 2 * width, 3 + 2 * width, 4 + 2 * width,
+                       5 + 2 * width, 6 + 2 * width, 7 + 2 * width,
+                       8 + 2 * width, 9 + 2 * width, 10 + 2 * width}))
+      ++failures;
+    if (!checkLaneAbi(device, library, "verify_mamba2_scan_h128", 0,
+                      {2 * width, 1 + 2 * width, 2 + 2 * width,
+                       3 + 2 * width, 4 + 2 * width, 5 + 2 * width,
+                       6 + 2 * width, 7 + 2 * width}))
+      ++failures;
     printf("failures: %d\n", failures);
     return failures ? 1 : 0;
   }

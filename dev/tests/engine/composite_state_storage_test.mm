@@ -20,6 +20,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -35,6 +36,31 @@ constexpr model::CompositeStateLayout kStateLayout{kTargetState, kDraftState};
 const uint64_t kStateSlotBytes = model::SlotFile::slotBytesFor(kStateLayout.exactBytes());
 
 using richengine::test::require;
+
+// Byte-exact disk IO tests run the exact cache representation; the default
+// int8 cache is intentionally lossy. Restore the process setting even when a
+// check throws.
+class CachedStateFormatScope final {
+public:
+  explicit CachedStateFormatScope(const char *value) {
+    if (const char *current = std::getenv("RICHENGINE_CACHED_STATES")) {
+      hadPrevious_ = true;
+      previous_ = current;
+    }
+    setenv("RICHENGINE_CACHED_STATES", value, 1);
+  }
+  ~CachedStateFormatScope() {
+    if (hadPrevious_)
+      setenv("RICHENGINE_CACHED_STATES", previous_.c_str(), 1);
+    else
+      unsetenv("RICHENGINE_CACHED_STATES");
+  }
+  CachedStateFormatScope(const CachedStateFormatScope &) = delete;
+  CachedStateFormatScope &operator=(const CachedStateFormatScope &) = delete;
+private:
+  bool hadPrevious_ = false;
+  std::string previous_;
+};
 
 template <typename Exception = std::exception>
 void requireThrows(const std::function<void()> &operation,
@@ -118,8 +144,8 @@ void testLayoutFormulas() {
           "per-lane byte formula is wrong");
   require(uint64_t{model::ExecutionLimits::maximumBatchWidth} *
                   kStateLayout.laneBytes() ==
-              1'568'669'696,
-          "four-lane byte formula is wrong");
+              uint64_t{model::ExecutionLimits::maximumBatchWidth} * 392'167'424,
+          "lane-scaled byte formula is wrong");
   require(model::CompositeStateStorage::storedBytes(kStateLayout) == 127'139'840,
           "prefix byte formula is wrong");
 }
@@ -184,6 +210,7 @@ void testOffloadAllocationFailure(metal::MetalBackend &backend) {
 }
 
 void testDiskRestore(metal::MetalBackend &backend) {
+  CachedStateFormatScope exactCache("exact");
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1,
                           queryHostAvailableMemory, 0);
   model::CompositeStateStorage storage(
@@ -212,7 +239,14 @@ void testDiskRestore(metal::MetalBackend &backend) {
   require(disk && !disk->residentBytes(), "disk state retained resident allocation");
   // The write owns its copy: the source buffers are free before it finishes.
   source.reset();
-  require(storage.idleCells() == 1 && storage.idleRings() == 1,
+  // Codable states use the cache-cell pool; exact states use the ordinary
+  // cell pool. Either way the ring returns at once.
+  const char *cacheFormat = std::getenv("RICHENGINE_CACHED_STATES");
+  const bool cachedInt8 = kTargetState.recurrentColumns &&
+                          kTargetState.codable() &&
+                          (!cacheFormat || std::string_view(cacheFormat) != "exact");
+  require(storage.idleCells() == (cachedInt8 ? 0U : 1U) &&
+              storage.idleRings() == 1,
           "demotion did not return the source buffers at once");
   releaseAllIdle(storage, false);
   require(finishWhenReady(*write), "disk write failed");
@@ -225,7 +259,15 @@ void testDiskRestore(metal::MetalBackend &backend) {
   require(read && !committed, "disk restore committed before IO was consumed");
   require(finishWhenReady(*read) && committed, "disk restore failed");
   read.reset();
-  require(storage.actualAllocatedBytes() == beforeRestore, "restore allocated a second state");
+  // The sweep above returned the demotion's cache slot to macOS, so the
+  // restore necessarily admits one replacement slot. Returning it leaves the
+  // pre-restore footprint exactly.
+  const uint64_t restoredBytes = storage.actualAllocatedBytes();
+  require(restoredBytes > beforeRestore,
+          "restore reused a cache slot the test had released");
+  releaseAllIdle(storage, false);
+  require(storage.actualAllocatedBytes() == beforeRestore,
+          "restore cache slot was not returned to the pool");
   require(stateImage(storage, 0) == images, "disk restore did not reproduce every state byte");
   require(word(gdn.stateBase) == 0x12345678 &&
               storage.metadata(0).lengths.targetTokens == 4096,
@@ -240,8 +282,10 @@ void testDiskRestore(metal::MetalBackend &backend) {
               storage.metadata(0).lengths.draftBase == 4096,
           "skipped draft restore retained stale context");
   auto promoted = read->snapshot();
-  require(promoted && promoted->residentBytes() == model::CompositeStateStorage::storedBytes(kStateLayout),
+  require(promoted != nullptr,
           "completed disk restore could not create a resident snapshot");
+  require(promoted->residentBytes() == model::CompositeStateStorage::storedBytes(kStateLayout),
+          "resident snapshot is below the composite state bytes");
   require(storage.metadata(0).lengths.draftLength == 0,
           "promotion changed the executing request's draft plan");
   word(gdn.stateBase) = 0;
@@ -272,6 +316,7 @@ void testDiskRestore(metal::MetalBackend &backend) {
 // cache buffer is taken, the disk copy restores every byte of the active
 // parity, and a full quota refuses until a disk copy is dropped.
 void testDirectDiskSnapshot(metal::MetalBackend &backend) {
+  CachedStateFormatScope exactCache("exact");
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1,
                           queryHostAvailableMemory, 0);
   model::CompositeStateStorage storage(
@@ -297,9 +342,12 @@ void testDirectDiskSnapshot(metal::MetalBackend &backend) {
   const uint64_t before = storage.actualAllocatedBytes();
   auto write = storage.snapshotToDisk(0, {});
   require(write != nullptr, "direct disk snapshot was not admitted");
-  require(storage.actualAllocatedBytes() == before && storage.idleCells() == 0 &&
-              storage.idleRings() == 0,
-          "direct disk snapshot took a cache slot");
+  require(storage.actualAllocatedBytes() > before && storage.idleCells() == 1 &&
+              storage.idleRings() == 1,
+          "direct disk snapshot retained its transient cache slot");
+  releaseAllIdle(storage, false);
+  require(storage.actualAllocatedBytes() == before,
+          "direct disk snapshot's transient cache slot was not reclaimable");
   auto disk = write->state();
   require(disk && !disk->residentBytes() && disk->bytes() == model::CompositeStateStorage::storedBytes(kStateLayout),
           "the ticket does not carry a disk copy");
@@ -337,6 +385,7 @@ void testDirectDiskSnapshot(metal::MetalBackend &backend) {
 // layout's cachedBytes is itself a host-page multiple: each part of a state
 // aligns to one.
 void testStateSmallerThanSlot(metal::MetalBackend &backend) {
+  CachedStateFormatScope exactCache("exact");
   constexpr model::GdnStateLayout target{1, 3, 128, 1, 128, 128};
   constexpr model::CompositeStateLayout layout{target, {1, 1, 4, 2048}};
   static_assert(layout.exactBytes() % kHostPageBytes == 0);
@@ -383,6 +432,7 @@ void testStateSmallerThanSlot(metal::MetalBackend &backend) {
 // window, and a state whose slot changed after its record fails its
 // restore.
 void testPersistentStateComesBack(metal::MetalBackend &backend) {
+  CachedStateFormatScope exactCache("exact");
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1,
                           queryHostAvailableMemory, 0);
   std::string name = (std::filesystem::temp_directory_path() / "richengine-states-XXXXXX").string();
@@ -453,6 +503,7 @@ void testPersistentStateComesBack(metal::MetalBackend &backend) {
 // RAM copy's own buffers: no staging, and the RAM copy keeps them. The disk
 // copy restores every byte.
 void testPersistKeepsTheRamCopy(metal::MetalBackend &backend) {
+  CachedStateFormatScope exactCache("exact");
   MemoryGovernor governor(backend, backend.capabilities().recommendedMaxWorkingSetBytes, 1,
                           queryHostAvailableMemory, 0);
   model::CompositeStateStorage storage(
@@ -530,7 +581,7 @@ void run(const std::string &metallib) {
          ++lane)
       require(!storage.metadata(lane).assigned(), "lane was assigned eagerly");
     requireThrows<std::out_of_range>(
-        [&] { static_cast<void>(storage.current(4)); },
+        [&] { static_cast<void>(storage.current(model::ExecutionLimits::maximumBatchWidth)); },
         "storage exposed more than four lanes");
 
     require(static_cast<bool>(storage.tryActivateLane(0, 101)),
@@ -573,9 +624,16 @@ void run(const std::string &metallib) {
         "double lane activation was accepted");
 
     // Hot metadata updates must leave every buffer and marker untouched.
+    // The resident recurrent cache is int8 by design. Control its first
+    // codec block and use 127.0f, whose scale and code round-trip exactly;
+    // the restore check then proves snapshot independence rather than
+    // measuring intentional codec error.
+    constexpr uint32_t kCodecExactWord = 0x42fe0000;
+    std::memset(storage.next(0).recurrentLayers[0].contents(), 0,
+                model::GdnStateLayout::codecBlock * sizeof(float));
     word(storage.current(0).convolutionLayers[0]) = 0x10101010;
     word(storage.next(0).convolutionLayers[0]) = 0x21212121;
-    word(storage.next(0).recurrentLayers[0]) = 0x31313131;
+    word(storage.next(0).recurrentLayers[0]) = kCodecExactWord;
     word(storage.draft(0)[0].keys) = 0x41414141;
     word(storage.draft(0)[4].values,
          kDraftState.tensorBytes() - sizeof(uint32_t)) = 0x51515151;
@@ -637,7 +695,7 @@ void run(const std::string &metallib) {
                 storage.draft(1)[0].keys.contents() == destinationDraftBase,
             "restore replaced the destination's buffers");
     require(word(storage.current(1).convolutionLayers[0]) == 0x21212121 &&
-                word(storage.current(1).recurrentLayers[0]) == 0x31313131,
+                word(storage.current(1).recurrentLayers[0]) == kCodecExactWord,
             "restore did not deliver the pre-mutation GDN snapshot");
     require(word(storage.next(1).convolutionLayers[0]) == 0xb1b1b1b1,
             "restore overwrote inactive parity");
@@ -745,8 +803,11 @@ void run(const std::string &metallib) {
                 backend.memoryStats().allocatedBytes == backendBeforeDrop,
             "dropped cached state freed its slot instead of pooling it");
     storage.updateLengths(0, lengths);
+    constexpr uint32_t kNegativeCodecExactWord = 0xc2fe0000;
+    std::memset(storage.current(0).recurrentLayers[0].contents(), 0,
+                model::GdnStateLayout::codecBlock * sizeof(float));
     word(storage.current(0).convolutionLayers[0]) = 0xe1e1e1e1;
-    word(storage.current(0).recurrentLayers[0]) = 0xe2e2e2e2;
+    word(storage.current(0).recurrentLayers[0]) = kNegativeCodecExactWord;
     word(storage.draft(0)[0].keys) = 0xe3e3e3e3;
     admitNewAllocations = false;
     std::shared_ptr<const CompositeStateImpl> pooled = storage.snapshot(0);
@@ -765,7 +826,7 @@ void run(const std::string &metallib) {
     require(storage.metadata(1).activeParity == 1 &&
                 storage.metadata(1).lengths == lengths &&
                 word(storage.current(1).convolutionLayers[0]) == 0xe1e1e1e1 &&
-                word(storage.current(1).recurrentLayers[0]) == 0xe2e2e2e2 &&
+                word(storage.current(1).recurrentLayers[0]) == kNegativeCodecExactWord &&
                 word(storage.draft(1)[0].keys) == 0xe3e3e3e3,
             "reused cache slot served stale contents");
     require(word(storage.next(1).convolutionLayers[0]) == 0x21212121,
@@ -793,7 +854,9 @@ void run(const std::string &metallib) {
     require(storage.idleCells() == 4 && storage.idleRings() == 2,
             "released lane buffers are missing from the pool");
     retained.reset();
-    require(storage.idleCells() == 5 && storage.idleRings() == 3,
+    // Codec cells pool apart from lane cells; the dropped state adds its ring
+    // here while its cell waits in the cached-cell pool.
+    require(storage.idleCells() == 4 && storage.idleRings() == 3,
             "dropped cached state did not return its buffers to the pool");
     // Releasing down to one lane's worth keeps two cells and one ring warm.
     require(releaseAllIdle(storage, true) ==

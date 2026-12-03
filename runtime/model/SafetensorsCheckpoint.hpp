@@ -26,6 +26,9 @@ public:
     bool operator==(const QuantSpec &) const = default;
   };
   explicit SafetensorsCheckpoint(const std::filesystem::path &directory);
+  // One standalone .safetensors file without a surrounding checkpoint
+  // directory or config.json. Small optional sidecars use this form.
+  SafetensorsCheckpoint(const std::filesystem::path &file, bool singleFile);
   ~SafetensorsCheckpoint();
   [[nodiscard]] const SourceTensor *find(std::string_view name) const noexcept;
   [[nodiscard]] const SourceTensor &require(std::string_view name) const;

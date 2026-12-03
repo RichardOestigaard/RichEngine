@@ -17,6 +17,7 @@
 #define RICHENGINE_LANE_BINDING(lane, lane0, lane1, lane2, lane3)             \
   ((lane) == 0 ? (lane0)                                                      \
                : ((lane) == 1 ? (lane1) : ((lane) == 2 ? (lane2) : (lane3))))
+
 #define RICHENGINE_LANE_PARAMS(type, name)                                    \
   type RICHENGINE_LANE_CAT(name, 0), type RICHENGINE_LANE_CAT(name, 1),       \
       type RICHENGINE_LANE_CAT(name, 2), type RICHENGINE_LANE_CAT(name, 3)
@@ -31,9 +32,7 @@
       RICHENGINE_LANE_CAT(name, 2), RICHENGINE_LANE_CAT(name, 3),             \
       RICHENGINE_LANE_CAT(name, 4), RICHENGINE_LANE_CAT(name, 5),             \
       RICHENGINE_LANE_CAT(name, 6), RICHENGINE_LANE_CAT(name, 7)
-#define RICHENGINE_LANE_BINDING(lane, lane0, lane1, lane2, lane3)             \
-  ((lane) == 0 ? (lane0)                                                      \
-               : ((lane) == 1 ? (lane1) : ((lane) == 2 ? (lane2) : (lane3))))
+
 #define RICHENGINE_LANE_PARAMS(type, name)                                    \
   type RICHENGINE_LANE_CAT(name, 0), type RICHENGINE_LANE_CAT(name, 1),       \
       type RICHENGINE_LANE_CAT(name, 2), type RICHENGINE_LANE_CAT(name, 3),   \
@@ -78,3 +77,17 @@
 #endif
 #define RICHENGINE_LANE_SELECT(lane, name)                                    \
   RICHENGINE_LANE_SELECT_INNER(lane, name)
+
+// Tree verify admits at most half the physical lanes because one logical
+// lane doubles its row block. Its kernels still bind every physical page
+// table, but intentionally select only the first half. Consumption of the
+// high half keeps the width-8 ABI explicit without changing that semantics.
+#if RICHENGINE_MAXIMUM_BATCH_WIDTH == 4
+#define RICHENGINE_LANE_DISCARD_HIGH_HALF(name)
+#else
+#define RICHENGINE_LANE_DISCARD_HIGH_HALF(name)                               \
+  (void)RICHENGINE_LANE_CAT(name, 4);                                         \
+  (void)RICHENGINE_LANE_CAT(name, 5);                                         \
+  (void)RICHENGINE_LANE_CAT(name, 6);                                         \
+  (void)RICHENGINE_LANE_CAT(name, 7)
+#endif

@@ -204,33 +204,36 @@ CompositeStateImpl::CompositeStateImpl(std::shared_ptr<StateBufferPool> pool,
                                        std::shared_ptr<SlotFile> file,
                                        std::shared_ptr<StateStaging> staging)
     : pool_(std::move(pool)), buffers_(std::move(buffers)), layout_(layout),
-      lengths_(lengths), file_(std::move(file)), staging_(std::move(staging)) {
+      lengths_(lengths),
+      bytes_(buffers_.gdn->cached() ? layout.cachedBytes() : layout.exactBytes()),
+      file_(std::move(file)), staging_(std::move(staging)) {
   if (!pool_ || !buffers_.gdn || !buffers_.draft) {
     throw std::invalid_argument("composite state buffers are empty");
   }
 }
 
 CompositeStateImpl::CompositeStateImpl(CompositeStateLayout layout,
-    LogicalLengths lengths, std::shared_ptr<SlotFile> file,
+    LogicalLengths lengths, uint64_t bytes, std::shared_ptr<SlotFile> file,
     std::shared_ptr<SlotFile::Slot> disk)
-    : layout_(layout), lengths_(lengths), file_(std::move(file)), disk_(std::move(disk)) {}
+    : layout_(layout), lengths_(lengths), bytes_(bytes), file_(std::move(file)),
+      disk_(std::move(disk)) {}
 
 std::unique_ptr<StateOffload>
 CompositeStateImpl::offload(std::function<void()> completion) const {
   if (!canOffload()) return {};
   return write(file_, staging_,
                stateSpans(buffers_.gdn->buffers(), buffers_.draft->layers()),
-               layout_, lengths_, std::move(completion));
+               layout_, lengths_, bytes(), std::move(completion));
 }
 
 std::unique_ptr<StateOffload> CompositeStateImpl::write(
     const std::shared_ptr<SlotFile> &file, const std::shared_ptr<StateStaging> &staging,
     const std::vector<std::span<std::byte>> &spans, CompositeStateLayout layout,
-    LogicalLengths lengths, std::function<void()> completion) {
+    LogicalLengths lengths, uint64_t bytes, std::function<void()> completion) {
   auto disk = file->acquire();
   if (!disk) return {};
   auto result = std::shared_ptr<const CompositeStateImpl>(
-      new CompositeStateImpl(layout, lengths, file, disk));
+      new CompositeStateImpl(layout, lengths, bytes, file, disk));
   const std::span<std::byte> staged = staging->bytes();
   std::byte *cursor = staged.data();
   for (auto span : spans)
@@ -260,7 +263,7 @@ CompositeStateImpl::persist(std::function<void()> completion) const {
   if (!disk)
     return {};
   auto copy = std::shared_ptr<const CompositeState>(
-      new CompositeStateImpl(layout_, lengths_, file_, disk));
+      new CompositeStateImpl(layout_, lengths_, bytes(), file_, disk));
   const auto spans = stateSpans(buffers_.gdn->buffers(), buffers_.draft->layers());
   auto operation = file_->write(std::move(disk), {spans.begin(), spans.end()},
                                 std::move(completion));
@@ -382,7 +385,12 @@ void CompositeStateStorage::clearForColdStart(uint32_t index) {
   requireAssigned(target);
   if (target.metadata.lengths != LogicalLengths{})
     throw std::logic_error("a cold start begins at logical length zero");
+  // Clear both parities, not only the one the first transition reads. Most
+  // layers overwrite the output cell, but qwen4exp's auxiliary state is
+  // piecewise (PLE history plus per-attention-layer QSA pending keys) and a
+  // cold sequence must never inherit bytes from the lane's previous request.
   clear(current(index).stateBase, "cold-start GDN state");
+  clear(next(index).stateBase, "cold-start GDN output state");
 }
 
 uint64_t CompositeStateStorage::releaseOneIdle(bool keepLane) noexcept {
@@ -625,7 +633,7 @@ std::unique_ptr<StateRestore> CompositeStateStorage::beginRestore(
   Buffers staged;
   if (auto admission =
           acquire(1, "state-restore", staged, 0, {}, cachedInt8_);
-      admission)
+      !admission)
     throw std::runtime_error("no buffers to restore a cached state");
   auto stagedState =
       std::shared_ptr<const CompositeStateImpl>(new CompositeStateImpl(
@@ -659,7 +667,7 @@ std::shared_ptr<const CompositeState> CompositeStateStorage::adopt(const SlotRec
   if (record.payloadBytes != storedBytes(layout_))
     throw std::invalid_argument("a recorded state does not match the state layout");
   return std::shared_ptr<const CompositeState>(
-      new CompositeStateImpl(layout_, lengths, file_, file_->adopt(record)));
+      new CompositeStateImpl(layout_, lengths, record.payloadBytes, file_, file_->adopt(record)));
 }
 
 CompositeStateStorage::Lane &CompositeStateStorage::lane(uint32_t index) {

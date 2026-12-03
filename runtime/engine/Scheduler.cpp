@@ -9,10 +9,6 @@
 namespace richengine::engine {
 namespace {
 
-// A lane yields to later arrivals at most this many prefill commands in a
-// row: the other lanes of a full batch, each finishing one short prompt.
-constexpr uint32_t kMaximumOvertakes =
-    model::ExecutionLimits::maximumBatchWidth - 1;
 
 constexpr double kContendedPrefillMilliseconds = 500.0;
 // The most a prefill unit's wait for a decoder whose memory lands can be:
@@ -202,7 +198,7 @@ std::vector<uint64_t> Scheduler::admissionOrder() const {
 }
 
 std::vector<uint64_t> Scheduler::prefillAdmissionOrder(
-    std::span<const PrefillAdmission> candidates) const {
+    std::span<const PrefillAdmission> candidates, uint32_t widthLimit) const {
   std::vector<PrefillRequestView> pending;
   pending.reserve(candidates.size());
   for (const auto &candidate : candidates) {
@@ -222,7 +218,7 @@ std::vector<uint64_t> Scheduler::prefillAdmissionOrder(
   for (const auto &request : pending)
     ready.push_back(request);
   std::vector<uint64_t> result;
-  if (const auto plan = planPrefill(std::move(ready))) {
+  if (const auto plan = planPrefill(std::move(ready), widthLimit)) {
     // Admission ranks candidates against every decoder, left out of a plan
     // or not.
     const auto decode = nextDecode({});
@@ -341,14 +337,17 @@ uint32_t Scheduler::dispatchRemaining(const PrefillRequestView &view) noexcept {
 }
 
 std::optional<BatchPlan>
-Scheduler::planPrefill(std::vector<PrefillRequestView> ready) const {
+Scheduler::planPrefill(std::vector<PrefillRequestView> ready,
+                       uint32_t widthLimit) const {
   if (ready.empty())
     return std::nullopt;
+  widthLimit = std::clamp(widthLimit, uint32_t{1},
+                          model::ExecutionLimits::maximumBatchWidth);
   // Order by the complete remaining prompt, independently of state capture
-  // boundaries. After kMaximumOvertakes consecutive skips,
-  // an older lane leads the next command to prevent starvation.
-  const auto overdue = [](const PrefillRequestView &view) {
-    return view.request->overtaken >= kMaximumOvertakes;
+  // boundaries. After the other lanes of a full batch each finish one short
+  // prompt, an older lane leads the next command to prevent starvation.
+  const auto overdue = [this](const PrefillRequestView &view) {
+    return view.request->overtaken >= maximumOvertakes_;
   };
   std::sort(ready.begin(), ready.end(),
             [&](const PrefillRequestView &a, const PrefillRequestView &b) {
@@ -374,7 +373,7 @@ Scheduler::planPrefill(std::vector<PrefillRequestView> ready) const {
   static const bool soloPrefill = getenv("RICHENGINE_PREFILL_SOLO") != nullptr;
   for (const PrefillRequestView &view : ready) {
     if (!budget || view.request->spec.priority != selectedPriority ||
-        plan.width() == model::ExecutionLimits::maximumBatchWidth ||
+        plan.width() == widthLimit ||
         (soloPrefill && plan.width()))
       break;
     const uint32_t rows = std::min(dispatchRemaining(view), budget);

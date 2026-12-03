@@ -898,6 +898,30 @@ void testBranchCheckpointEvictsBeforeRollingCheckpoint() {
           "rolling checkpoint did not evict after branch states");
 }
 
+// Reusing a rolling checkpoint for a branch point keeps the same publication
+// identity. The lane's stale rolling handle must therefore lose its authority
+// over the entry, while pressure reclaim keeps it.
+void testBranchDedupeSurvivesRollingRetirement() {
+  CacheFixture fixture;
+  const uint64_t block = fixture.blocks[1];
+  fixture.cache.publishCompositeState(block, std::make_shared<TestState>(100),
+                                      true);
+  const StateCheckpoint rolling = fixture.cache.checkpointState(block);
+  require(fixture.cache.reuseCompositeState(block, true),
+          "branch publication did not deduplicate the rolling checkpoint");
+  fixture.cache.markBranchCheckpoint(block);
+
+  require(fixture.cache.retireCheckpointState(rolling) &&
+              fixture.cache.checkpointState(block).publication == rolling.publication &&
+              fixture.cache.snapshot().stateCache.entries == 1 &&
+              fixture.cache.snapshot().stateCache.checkpointEntries == 1,
+          "stale rolling retirement erased a deduplicated branch checkpoint");
+  require(fixture.cache.reclaimOneState(false, 0, false) &&
+              fixture.cache.snapshot().stateCache.entries == 0 &&
+              fixture.cache.snapshot().stateCache.checkpointEvictions == 1,
+          "deduplicated branch checkpoint was not pressure-evictable");
+}
+
 void testCheckpointReclaimPrecedesOlderKv() {
   CacheFixture fixture;
   fixture.publish(0, 150);
@@ -3228,6 +3252,117 @@ cacheChain(engine::Cache &cache, uint64_t id, uint32_t pages, bool running = fal
   return {std::move(prompt), std::move(blocks)};
 }
 
+// The production byte cap evicts the oldest unpinned ordinary state as soon
+// as a publication takes RAM copies past it, keeping the newest resume point.
+void testResidentByteCapEvictsOldestOrdinary() {
+  test::TestKvStorage storage{5, 100, 1};
+  storage.budgetPages = 4;
+  KvPool pool{storage, 4};
+  engine::Cache cache{pool, nullptr, nullptr, 0, 0, 250};
+  const std::vector<uint64_t> blocks = cacheChain(cache, 1, 4).second;
+  const auto publish = [&](uint32_t block) {
+    cache.publishCompositeState(blocks[block], std::make_shared<TestState>(100), false);
+  };
+  publish(0);
+  publish(1);
+  require(cache.snapshot().stateCache.bytes == 200,
+          "byte-cap fixture did not publish its first states");
+  publish(2);
+  auto states = cache.snapshot().stateCache;
+  require(states.bytes == 200 && states.entries == 2 && states.byteCap == 250 &&
+              states.capEvictions == 1 && !cache.stateResident(blocks[0]) &&
+              cache.stateResident(blocks[1]) && cache.stateResident(blocks[2]),
+          "the byte cap did not evict exactly the oldest ordinary state");
+  publish(3);
+  states = cache.snapshot().stateCache;
+  require(states.bytes == 200 && states.entries == 2 && states.capEvictions == 2 &&
+              !cache.stateResident(blocks[1]) && cache.stateResident(blocks[2]) &&
+              cache.stateResident(blocks[3]),
+          "the byte cap did not roll forward to the newest states");
+}
+
+// Pins, uses and checkpoints are outside the cap's victim class. They can
+// hold RAM above it; ordinary states still leave around them.
+void testResidentByteCapProtectedClasses() {
+  test::TestKvStorage storage{5, 100, 1};
+  storage.budgetPages = 4;
+  KvPool pool{storage, 4};
+  engine::Cache cache{pool, nullptr, nullptr, 0, 0, 250};
+  const std::vector<uint64_t> blocks = cacheChain(cache, 1, 4).second;
+  StateUse use = cache.useState(blocks[0]);
+  cache.publishCompositeState(blocks[0], std::make_shared<TestState>(100), false);
+  cache.publishCompositeState(blocks[1], std::make_shared<TestState>(100), true);
+  cache.publishCompositeState(blocks[2], std::make_shared<TestState>(100), false);
+  auto states = cache.snapshot().stateCache;
+  require(states.bytes == 300 && states.entries == 3 && states.capEvictions == 0 &&
+              states.inUse == 1 && states.checkpointEntries == 1,
+          "the byte cap evicted a protected state");
+  use.reset();
+
+  test::TestKvStorage pinnedStorage{5, 100, 1};
+  pinnedStorage.budgetPages = 4;
+  KvPool pinnedPool{pinnedStorage, 4};
+  engine::Cache pinnedCache{pinnedPool, nullptr, nullptr, 0, 0, 250};
+  const auto [prompt, pinnedBlocks] = cacheChain(pinnedCache, 2, 4);
+  const auto publishPinned = [&](uint32_t block) {
+    pinnedCache.publishCompositeState(pinnedBlocks[block],
+                                      std::make_shared<TestState>(100), false);
+  };
+  publishPinned(0);
+  publishPinned(1);
+  auto pinned = pinnedCache.lookup(std::span<const uint32_t>(prompt).first(65), {});
+  require(pinned.state && pinned.state->kvBlock() == pinnedBlocks[1],
+          "the pinned-state fixture missed its state");
+  publishPinned(2);
+  publishPinned(3);
+  states = pinnedCache.snapshot().stateCache;
+  require(states.bytes == 200 && states.entries == 2 && states.pinned == 1 &&
+              states.capEvictions == 2 &&
+              pinnedCache.stateResident(pinnedBlocks[1]) &&
+              pinnedCache.stateResident(pinnedBlocks[3]),
+          "the byte cap did not skip a pinned state");
+}
+
+// A capped victim uses the same disk path as pressure reclaim: its RAM copy
+// leaves when the write starts, and its disk copy remains the restore point.
+void testResidentByteCapKeepsDiskSemantics() {
+  test::TestKvStorage storage{5, 100, 1};
+  storage.budgetPages = 4;
+  KvPool pool{storage, 4};
+  engine::Cache cache{pool, nullptr, nullptr, 0, 0, 250};
+  const std::vector<uint64_t> blocks = cacheChain(cache, 1, 4).second;
+  auto control = std::make_shared<TransferControl>();
+  control->ready = true;
+  for (uint32_t block = 0; block < 3; ++block)
+    cache.publishCompositeState(blocks[block], std::make_shared<TieredState>(control), false);
+  const auto states = cache.snapshot().stateCache;
+  require(states.bytes == 200 && states.entries == 3 && states.diskBytes == 100 &&
+              states.offloads == 1 && states.capEvictions == 1 &&
+              !cache.stateResident(blocks[0]),
+          "a capped victim did not leave RAM through the disk tier");
+  require(cache.pollTransfers() && states.entries == 3 && control->slots == 1,
+          "the capped victim's disk copy did not remain");
+}
+
+// While the one write is busy, the cap still cannot wait for system pressure:
+// an unwritten ordinary state is dropped after no redundant disk copy can go.
+void testResidentByteCapDoesNotWaitBehindAWrite() {
+  test::TestKvStorage storage{5, 100, 1};
+  storage.budgetPages = 4;
+  KvPool pool{storage, 4};
+  engine::Cache cache{pool, nullptr, nullptr, 0, 0, 250};
+  const std::vector<uint64_t> blocks = cacheChain(cache, 1, 4).second;
+  auto control = std::make_shared<TransferControl>();
+  control->ready = false;
+  for (uint32_t block = 0; block < 4; ++block)
+    cache.publishCompositeState(blocks[block], std::make_shared<TieredState>(control), false);
+  const auto states = cache.snapshot().stateCache;
+  require(states.bytes == 200 && states.diskBytes == 100 && states.offloads == 1 &&
+              states.capEvictions == 2 && control->slots == 1 &&
+              cache.stateResident(blocks[2]) && cache.stateResident(blocks[3]),
+          "the byte cap waited behind the state write in flight");
+}
+
 // A state an unfinished request uses goes after every other state and KV
 // leaf, newer or not, and still goes once nothing else is left.
 void testStateInUseGoesLast() {
@@ -3343,6 +3478,36 @@ void testKvInUseFollowsItsState() {
             "the cache could not be reclaimed");
   require(cache.stateResident(ordinary[1]) && cache.snapshot().pool.pagesPrefix == 2,
           "the KV of a state that left stayed in use");
+}
+
+// Sparse history: an isolated deep state is the skeleton of its chain and
+// outlives a newer state whose loss a closer survivor below bounds.
+void testSparseVictimOrder() {
+  test::TestKvStorage storage{700, 100, 1};
+  KvPool pool{storage, 700};
+  engine::Cache cache(pool, nullptr, nullptr);
+  const std::vector<uint64_t> blocks = cacheChain(cache, 1, 300).second;
+  // Depth 260 clears the interval gate and has nothing within an interval
+  // below it: a keeper. Depth 300 has the depth-260 state forty blocks
+  // below: evicting it costs at most that much recompute.
+  const uint64_t keeper = blocks[259];
+  const uint64_t redundant = blocks[299];
+  cache.publishCompositeState(keeper, std::make_shared<TestState>(100), false);
+  cache.publishCompositeState(redundant, std::make_shared<TestState>(100), false);
+  const auto evictState = [&] {
+    const uint32_t entries = cache.snapshot().stateCache.entries;
+    while (cache.snapshot().stateCache.entries == entries)
+      require(cache.reclaimOne(CacheReclaimMode::KeepExtents, ReclaimClass::InUse)
+                  .madeProgress,
+              "the cache could not be reclaimed");
+  };
+  evictState();
+  require(!cache.stateResident(redundant) && cache.stateResident(keeper),
+          "the redundant newer state did not go before the sparse keeper");
+  evictState();
+  require(!cache.stateResident(keeper),
+          "the sparse keeper did not go once nothing else was left");
+  std::cout << "KV sparse victim order ok\n";
 }
 
 // A finished request stamps only the replay point its conversation resumes
@@ -4133,10 +4298,15 @@ void testPublicationReleasesTheExtentItEmpties() {
 
 int main() {
   try {
+    testResidentByteCapEvictsOldestOrdinary();
+    testResidentByteCapProtectedClasses();
+    testResidentByteCapKeepsDiskSemantics();
+    testResidentByteCapDoesNotWaitBehindAWrite();
     testStateInUseGoesLast();
     testKvAStateInUseNeedsGoesLast();
     testStateUsesAreCountedPerBlock();
     testKvInUseFollowsItsState();
+    testSparseVictimOrder();
     testEndRequestStampsOnlyTheReplayPoint();
     testKeepResumePointKeepsTheNewestOrdinaryPublication();
     testStatesInUseAreOrdinary();
@@ -4212,6 +4382,7 @@ int main() {
     testCheckpointRetirementRespectsUseAndPublicationIdentity();
     testRestoredCheckpointsKeepTheirEvictionPriority();
     testBranchCheckpointEvictsBeforeRollingCheckpoint();
+    testBranchDedupeSurvivesRollingRetirement();
     testCheckpointReclaimPrecedesOlderKv();
     testOptionalReclaimLeavesOrdinaryStateIntact();
     testCheckpointPinsAndBoundaryUpgrade();

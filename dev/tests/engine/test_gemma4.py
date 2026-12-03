@@ -247,7 +247,9 @@ class Gemma4ToolCallReadingTests(unittest.TestCase):
                 )
 
     def test_strings_hold_commas_braces_and_markup(self):
-        content, calls, _ = self.read(gcall("f", "text:" + gstr("a,b} {c:1} ,x")))
+        content, calls, _ = self.read(
+            gcall("f", "text:" + gstr("a,b} {c:1} ,x")), {"f": {"type": "object"}}
+        )
         self.assertEqual(
             json.loads(calls[0]["function"]["arguments"]),
             {"text": "a,b} {c:1} ,x"},
@@ -349,7 +351,12 @@ class Gemma4ContractTests(unittest.TestCase):
     }
 
     def tokenizer(self):
+        # validate_tokenizer first reads the fast backend's added tokens
+        # (tokenization.added_tokens); this one adds none.
+        backend = mock.Mock()
+        backend.get_added_tokens_decoder = mock.Mock(return_value={})
         return mock.Mock(
+            backend_tokenizer=backend,
             get_vocab=lambda: dict(self.VOCABULARY),
             encode=lambda text, **_: [self.VOCABULARY[text]],
             eos_token_id=1,

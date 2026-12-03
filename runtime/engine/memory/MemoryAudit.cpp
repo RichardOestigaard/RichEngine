@@ -46,9 +46,13 @@ MemoryAuditResult auditActualMemory(const EngineMemoryPlan &plan,
   const EngineMemoryBreakdown &budget = plan.breakdown();
   // Vision weights are absent without a vision tower. Loading already
   // requires them for a model with vision.
+  // Lane state is legitimately zero for a pure dense target with a Null
+  // draft (Granite): the plan's lane-state bytes are zero there, and zero
+  // actual state is the complete measurement rather than a missing one.
   if (!actual.targetWeightsBytes ||
       (budget.draftWeightsBytes && !actual.draftWeightsBytes) ||
-      !actual.stateAllocatedBytes || !actual.sharedPrefillBytes ||
+      (budget.laneStateBytes && !actual.stateAllocatedBytes) ||
+      !actual.sharedPrefillBytes ||
       !actual.sharedDecodeBytes || !actual.kvAllocatedBytes ||
       !actual.backendAllocatedBytes || !actual.deviceCurrentAllocatedBytes ||
       !actual.devicePeakAllocatedBytes || !actual.backendPeakAllocatedBytes) {

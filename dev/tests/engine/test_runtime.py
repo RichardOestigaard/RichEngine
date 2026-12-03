@@ -260,9 +260,8 @@ def send_success(process, call, *, lane=0, tokens=(10, 11, 12)):
             len(tokens),
             100,
             200,
-            350,
-            (),
-        )
+            350, 0, 0,
+            ())
     )
 
 
@@ -608,9 +607,8 @@ class RuntimeTests(unittest.TestCase):
                             completion_count,
                             10,
                             20,
-                            30,
-                            (),
-                        )
+                            30, 0, 0,
+                            ())
                     )
                     with self.assertRaisesRegex(engine_runtime.ProtocolFatal, message):
                         call.result(1.0)
@@ -629,7 +627,7 @@ class RuntimeTests(unittest.TestCase):
         process.send(wire.TokensEvent(call.request_id, 2, (22,)))
         process.send(
             wire.DoneEvent(
-                call.request_id, wire.FinishReason.LENGTH, 2, 3, 10, 20, 30, ()
+                call.request_id, wire.FinishReason.LENGTH, 2, 3, 10, 20, 30, 0, 0, ()
             )
         )
 
@@ -665,7 +663,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(cancel.request_id, call.request_id)
         process.send(
             wire.DoneEvent(
-                call.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, ()
+                call.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, 0, 0, ()
             )
         )
         result = call.result(1.0)
@@ -702,9 +700,8 @@ class RuntimeTests(unittest.TestCase):
                 0,
                 100,
                 0,
-                350,
-                (1.5, -2.25, 0.5),
-            )
+                350, 0, 0,
+                (1.5, -2.25, 0.5))
         )
         result = call.result(1.0)
         self.assertEqual(result.completion_tokens, 0)
@@ -739,9 +736,8 @@ class RuntimeTests(unittest.TestCase):
                             0,
                             100,
                             decode_micros,
-                            350,
-                            logits,
-                        )
+                            350, 0, 0,
+                            logits)
                     )
                     with self.assertRaises(engine_runtime.ProtocolFatal):
                         call.result(1.0)
@@ -764,9 +760,8 @@ class RuntimeTests(unittest.TestCase):
                     0,
                     100,
                     0,
-                    350,
-                    (1.5, -2.25),
-                )
+                    350, 0, 0,
+                    (1.5, -2.25))
             )
             with self.assertRaisesRegex(engine_runtime.ProtocolFatal, "option logits"):
                 call.result(1.0)
@@ -785,7 +780,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertTrue(call.cancel())
         process.send(
             wire.DoneEvent(
-                call.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, ()
+                call.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, 0, 0, ()
             )
         )
         result = call.result(1.0)
@@ -806,9 +801,8 @@ class RuntimeTests(unittest.TestCase):
                     2,
                     10,
                     20,
-                    35,
-                    (),
-                )
+                    35, 0, 0,
+                    ())
             )
 
         factory = FakeFactory(handler)
@@ -883,7 +877,7 @@ class RuntimeTests(unittest.TestCase):
                 self.assertEqual(cancel.request_id, bad.request_id)
                 process.send(
                     wire.DoneEvent(
-                        bad.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, ()
+                        bad.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, 0, 0, ()
                     )
                 )
                 with self.assertRaisesRegex(
@@ -950,7 +944,7 @@ class RuntimeTests(unittest.TestCase):
         process.send(wire.MaskRequestEvent(call.request_id, 89, 2, ()))
         process.send(
             wire.DoneEvent(
-                call.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, ()
+                call.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, 0, 0, ()
             )
         )
         with self.assertRaises(engine_runtime.MaskComputationFailed):
@@ -976,7 +970,7 @@ class RuntimeTests(unittest.TestCase):
         process.send(wire.TokensEvent(call.request_id, 1, (21,)))
         process.send(
             wire.DoneEvent(
-                call.request_id, wire.FinishReason.CANCELLED, 2, 2, 0, 0, 10, ()
+                call.request_id, wire.FinishReason.CANCELLED, 2, 2, 0, 0, 10, 0, 0, ()
             )
         )
         self.assertEqual(call.result(1.0).reason, wire.FinishReason.CANCELLED)
@@ -1018,7 +1012,7 @@ class RuntimeTests(unittest.TestCase):
         self.assertEqual(cancel.request_id, call.request_id)
         process.send(
             wire.DoneEvent(
-                call.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, ()
+                call.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, 0, 0, ()
             )
         )
         self.assertEqual(call.result(1.0).reason, wire.FinishReason.CANCELLED)
@@ -1073,7 +1067,7 @@ class RuntimeTests(unittest.TestCase):
                 call.cancel()
                 process.send(
                     wire.DoneEvent(
-                        call.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, ()
+                        call.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, 0, 0, ()
                     )
                 )
                 try:
@@ -1087,7 +1081,7 @@ class RuntimeTests(unittest.TestCase):
         first.cancel()
         process.send(
             wire.DoneEvent(
-                first.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, ()
+                first.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, 0, 0, ()
             )
         )
         first.result(1.0)
@@ -1127,7 +1121,7 @@ class RuntimeTests(unittest.TestCase):
         def cancelled(call):
             process.send(
                 wire.DoneEvent(
-                    call.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, ()
+                    call.request_id, wire.FinishReason.CANCELLED, 2, 0, 0, 0, 10, 0, 0, ()
                 )
             )
 
@@ -2041,6 +2035,74 @@ class RuntimeTests(unittest.TestCase):
         (frame,) = stdin.messages(wire.RequestFrame)
         self.assertEqual(frame.request_id, call.request_id)
         self.assertEqual(frame.prompt_tokens, (1, 2))
+
+    def test_vectored_segments_write_byte_identically_through_os_pipe(self):
+        process = FakeProcess()
+        process.stdin.close()
+        read_fd, write_fd = os.pipe()
+        process.stdin = os.fdopen(write_fd, "wb", buffering=0)
+        processes = [process]
+
+        def factory():
+            return processes.pop() if processes else FakeProcess()
+
+        runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
+        self.addCleanup(runtime.close)
+        self.addCleanup(os.close, read_fd)
+        received = []
+
+        def drain():
+            while chunk := os.read(read_fd, 65536):
+                received.append(chunk)
+
+        reader = threading.Thread(target=drain)
+        reader.start()
+        sizes = (3, 8192, 17, 65536, 4096, 1, 32768)
+        chunks = tuple(
+            bytes((index * 13 + size) & 0xFF for index in range(size))
+            for size in sizes
+        )
+        expected = b"".join(chunks)
+        parts = tuple(memoryview(chunk) for chunk in chunks)
+        real_writev = os.writev
+        calls = 0
+
+        def counted_writev(fd, vectors):
+            nonlocal calls
+            calls += 1
+            return real_writev(fd, vectors)
+
+        with mock.patch.object(engine_runtime.os, "writev", counted_writev):
+            runtime._write_bytes(parts, runtime._generation)
+        process.stdin.close()
+        reader.join(1.0)
+        self.assertFalse(reader.is_alive())
+        self.assertGreater(calls, 0)
+        self.assertEqual(b"".join(received), expected)
+
+    def test_segmented_media_request_uses_segmented_serializer(self):
+        factory = FakeFactory()
+        runtime = engine_runtime.MultiplexedRuntime(process_factory=factory)
+        self.addCleanup(runtime.close)
+        span = wire.ImageSpan(1, 1, 2, 2, 1, 2)
+        pixels = bytes((index * 5 + 1) & 0xFF for index in range(span.pixel_bytes))
+        base = request(1)
+        frame = dataclasses.replace(
+            base.frame,
+            prompt_tokens=(1, 2, 3),
+            image_spans=(span,),
+            image_pixels=wire.ByteSegments((pixels[:113], pixels[113:])),
+        )
+        generation = engine_runtime.GenerationRequest(
+            frame, time.monotonic() + 45.0, None, None
+        )
+        with mock.patch.object(
+            wire, "serialize_message", side_effect=AssertionError("joined serializer")
+        ):
+            call = runtime.submit(generation)
+        written = written_frame(factory.processes[0], call)
+        self.assertEqual(written.image_pixels, pixels)
+        self.assertEqual(written.image_spans, (span,))
 
     def test_partial_os_pipe_write_fails_generation_and_releases_all_calls(self):
         process = FakeProcess(1000)

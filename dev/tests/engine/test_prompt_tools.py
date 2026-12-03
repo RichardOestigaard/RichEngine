@@ -178,6 +178,12 @@ class PromptToolsTests(unittest.TestCase):
         app = self.harness.app
         app.constraint_factory = mock.Mock()
         app.constraint_factory.create.return_value = None
+        # Production defers the compile onto the factory's pool; this test
+        # counts the timings, so the mock's defer runs the build inline.
+        app.constraint_factory.defer = lambda build: build()
+        # A bare mock auto-creates create_dfa, which would shadow the
+        # factory.create fallback this test counts.
+        app.constraint_factory.create_dfa = None
         body = {
             "messages": [{"role": "user", "content": "hello"}],
             "tools": [{"type": "function", "function": {"name": "note"}}],

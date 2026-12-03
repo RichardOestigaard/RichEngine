@@ -10,7 +10,7 @@
 #include "model/TargetModelGemmaHelpers.hpp"
 #include "model/TargetLayerEncoder.hpp"
 #include "Tuning.hpp"
-#include "model/ModelPolicy.hpp"
+#include "ModelPolicy.hpp"
 
 #include <any>
 #include <array>

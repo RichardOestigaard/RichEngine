@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace richengine::ops {
@@ -16,6 +17,35 @@ constexpr uint32_t kPositions = RICHENGINE_DRAFT_PROPOSAL_TOKENS;
 // simdgroup task; eight simdgroups balance the seven-group B1 dispatch
 // against the 28 groups of B4 (wider groups speed up B1 and slow down B4).
 constexpr uint32_t kEdgeThreads = 256;
+
+// The fused Markov walks dispatch eight simdgroups: the first walks, the
+// other seven prefetch the positions' candidate rows ahead of the serial
+// pick chain (dspark_markov_prefetch). RICHENGINE_DSPARK_PREFETCH_OFF keeps
+// the legacy one-simdgroup walk for measurement.
+uint32_t markovWalkThreads() {
+  static const uint32_t threads = std::getenv("RICHENGINE_DSPARK_PREFETCH_OFF") ? 32 : 256;
+  return threads;
+}
+
+// The fused DFlash selectors score only the walk's chosen predecessor's
+// edge row inline instead of the edge-table pass scoring every predecessor
+// (draft_select_dflash_fused and kin): bit-identical outputs — the draft
+// selector metal test compares both paths byte for byte — with one dispatch
+// fewer, so fusion is the default. RICHENGINE_DFLASH_FUSED_SELECT=0
+// restores the unfused table path for measurement.
+bool dflashFusedSelect() {
+  static const bool fused = [] {
+    const char *value = std::getenv("RICHENGINE_DFLASH_FUSED_SELECT");
+    return !value || value[0] != '0';
+  }();
+  return fused;
+}
+
+// The fused walks dispatch eight simdgroups per lane: the first merges and
+// walks, the other seven prefetch the positions' codebook and hidden rows
+// ahead of the serial pick chain. The kernels are exact at any simdgroup
+// count — fewer simply prefetch less.
+constexpr uint32_t kFusedWalkThreads = 256;
 
 } // namespace
 
@@ -67,6 +97,16 @@ void DraftSelector::add(metal::CommandGraph &graph,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, 1}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
+  if (dflashFusedSelect()) {
+    graph.add(std::string(kDraftSelectDflashFused),
+              {buffers.partialIds, buffers.partialValues, buffers.candidates,
+               buffers.unary, buffers.selectorHidden, codebooks.predecessor,
+               codebooks.successor, buffers.draftInput, buffers.uniforms,
+               buffers.proposedTokens, buffers.proposalProbabilities,
+               buffers.confidence},
+              params, {lanes, 1, 1}, {kFusedWalkThreads, 1, 1});
+    return;
+  }
   graph.add(std::string(kDraftSelectEdges),
             {buffers.partialIds, buffers.partialValues, buffers.candidates,
              buffers.unary, buffers.selectorHidden, codebooks.predecessor,
@@ -78,6 +118,43 @@ void DraftSelector::add(metal::CommandGraph &graph,
              buffers.uniforms, buffers.proposedTokens,
              buffers.proposalProbabilities, buffers.confidence},
             params, {lanes, 1, 1}, {1, 1, 1});
+}
+
+void DraftSelector::addDmtp(
+    metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
+    const DraftCodebooks &codebooks, std::span<const uint32_t> anchors,
+    std::span<const SamplingPolicy> policies, uint32_t queryRows) const {
+  if (anchors.empty() || anchors.size() != policies.size() ||
+      anchors.size() > RICHENGINE_MAXIMUM_BATCH_WIDTH)
+    throw std::invalid_argument("invalid DMTP draft selector batch");
+  const uint32_t lanes = static_cast<uint32_t>(anchors.size());
+  SelectorBatchParams params{};
+  params.lanes = lanes;
+  params.query_rows = queryRows;
+  params.vocabulary = vocabulary_;
+  params.dmtp = 1;
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    if (policies[lane].samples())
+      throw std::invalid_argument("DMTP v1 selection is greedy-only");
+    params.anchor[lane] = anchors[lane];
+    params.temperature[lane] = policies[lane].temperature;
+  }
+  // The ordinary row-offset-1 top-16 pass already produces exactly the tail
+  // rows DMTP consumes: candidate slot p is draft output row p+1. The fused
+  // walk's dmtp mode consumes slots p at proposal p+1 and forces proposal 0
+  // from draft input row 1. DMTP always uses the fused walk; the unfused
+  // table path has no shifted-output mode.
+  graph.addTail(std::string(kDraftSelectTop16Sharded),
+            {buffers.logits, buffers.partialIds, buffers.partialValues},
+            DraftTop16Params{vocabulary_, logitsStride_, 1}, queryRows,
+            {uint64_t{lanes} * kPositions * kShards, 1, 1});
+  graph.add(std::string(kDraftSelectDflashFused),
+            {buffers.partialIds, buffers.partialValues, buffers.candidates,
+             buffers.unary, buffers.selectorHidden, codebooks.predecessor,
+             codebooks.successor, buffers.draftInput, buffers.uniforms,
+             buffers.proposedTokens, buffers.proposalProbabilities,
+             buffers.confidence},
+            params, {lanes, 1, 1}, {kFusedWalkThreads, 1, 1});
 }
 
 void DraftSelector::addTree(metal::CommandGraph &graph,
@@ -105,6 +182,16 @@ void DraftSelector::addTree(metal::CommandGraph &graph,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, 1}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
+  if (dflashFusedSelect()) {
+    graph.add(std::string(kDraftSelectTreeFused),
+              {buffers.partialIds, buffers.partialValues, buffers.candidates,
+               buffers.unary, buffers.selectorHidden, codebooks.predecessor,
+               codebooks.successor, buffers.draftInput, buffers.uniforms,
+               buffers.proposedTokens, buffers.proposalProbabilities,
+               buffers.treeTokens, buffers.treeNodes, buffers.treeCounts},
+              params, {lanes, 1, 1}, {kFusedWalkThreads, 1, 1});
+    return;
+  }
   graph.add(std::string(kDraftSelectEdges),
             {buffers.partialIds, buffers.partialValues, buffers.candidates,
              buffers.unary, buffers.selectorHidden, codebooks.predecessor,
@@ -221,7 +308,7 @@ void DraftSelector::addDSpark(metal::CommandGraph &graph,
              buffers.proposalProbabilities, buffers.proposedTokens,
              buffers.confidence, markov.embedding, markov.projection,
              buffers.draftInput},
-            params, {uint64_t{lanes}, 1, 1}, {32, 1, 1});
+            params, {uint64_t{lanes}, 1, 1}, {markovWalkThreads(), 1, 1});
 }
 
 void DraftSelector::addDSparkTree(metal::CommandGraph &graph,
@@ -262,7 +349,7 @@ void DraftSelector::addDSparkTree(metal::CommandGraph &graph,
              buffers.proposalProbabilities, buffers.proposedTokens,
              buffers.treeTokens, buffers.treeNodes, buffers.treeCounts,
              buffers.draftInput, markov.embedding, markov.projection},
-            params, {uint64_t{lanes}, 1, 1}, {32, 1, 1});
+            params, {uint64_t{lanes}, 1, 1}, {markovWalkThreads(), 1, 1});
 }
 
 void DraftSelector::addPool(metal::CommandGraph &graph,
@@ -289,6 +376,16 @@ void DraftSelector::addPool(metal::CommandGraph &graph,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, 1}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
+  if (dflashFusedSelect()) {
+    graph.add(std::string(kDflashSelectPoolFused),
+              {buffers.partialIds, buffers.partialValues,
+               buffers.selectorHidden, codebooks.predecessor,
+               codebooks.successor, buffers.draftInput, buffers.uniforms,
+               buffers.proposalProbabilities, buffers.proposedTokens,
+               buffers.confidence},
+              params, {uint64_t{lanes}, 1, 1}, {kFusedWalkThreads, 1, 1});
+    return;
+  }
   graph.add(std::string(kDflashSelectPoolEdges),
             {buffers.partialIds, buffers.partialValues, buffers.selectorHidden,
              codebooks.predecessor, codebooks.successor, buffers.draftInput},
@@ -329,6 +426,16 @@ void DraftSelector::addPoolTree(metal::CommandGraph &graph,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, 1}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
+  if (dflashFusedSelect()) {
+    graph.add(std::string(kDflashSelectPoolTreeFused),
+              {buffers.partialIds, buffers.partialValues,
+               buffers.selectorHidden, codebooks.predecessor,
+               codebooks.successor, buffers.draftInput, buffers.uniforms,
+               buffers.proposalProbabilities, buffers.proposedTokens,
+               buffers.treeTokens, buffers.treeNodes, buffers.treeCounts},
+              params, {uint64_t{lanes}, 1, 1}, {kFusedWalkThreads, 1, 1});
+    return;
+  }
   graph.add(std::string(kDflashSelectPoolEdges),
             {buffers.partialIds, buffers.partialValues, buffers.selectorHidden,
              codebooks.predecessor, codebooks.successor, buffers.draftInput},

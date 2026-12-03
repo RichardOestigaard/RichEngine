@@ -624,7 +624,7 @@ class StructuredToolGrammarTest(unittest.TestCase):
 
 class StructuredToolProjectionTest(unittest.TestCase):
     def job(self):
-        _, validator = tool_schema.normalize_response_format(
+        _, validator, _ = tool_schema.normalize_response_format(
             {"type": "json_schema", "json_schema": {"schema": SCHEMA}}
         )
         return SimpleNamespace(

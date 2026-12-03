@@ -1,0 +1,669 @@
+#include "metal/abi/MtpForward.h"
+
+#include <metal_stdlib>
+
+using namespace metal;
+
+// Standalone correctness kernels for one short contiguous Qwen4exp native-MTP
+// block. They intentionally favor simple dataflow over throughput: fp32
+// activations, exact bf16 weight widening, serial per-output reductions, and a
+// dense causal attention set derived from the real QSA indexer selection.
+
+constant constexpr float kRmsEpsilon = 1e-6f;
+constant constexpr float kRopeTheta = 10000000.0f;
+constant constexpr uint kMaxProofBlocks = RICHENGINE_MTP_PROOF_MAX_TOKENS /
+    RICHENGINE_MTP_INDEXER_BLOCK;
+
+inline float mtp_sigmoid(float x) {
+  if (x >= 0.0f)
+    return 1.0f / (1.0f + exp(-x));
+  const float ex = exp(x);
+  return ex / (1.0f + ex);
+}
+
+inline float mtp_silu(float x) { return x * mtp_sigmoid(x); }
+
+// Reduction across one power-of-two threadgroup. Every thread must call this;
+// the trailing barrier also makes the scratch reusable by the next call.
+inline float mtp_reduce(float value, threadgroup float *scratch, uint tid,
+                        uint simdgroups) {
+  const float partial = simd_sum(value);
+  if ((tid & 31u) == 0)
+    scratch[tid >> 5] = partial;
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  float total = 0.0f;
+  for (uint group = 0; group < simdgroups; ++group)
+    total += scratch[group];
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  return total;
+}
+
+// y[row,out] = sum_in x[row,in] * weight[out,in], for checkpoint BF16 rows
+// exactly widened to fp32. One thread per output element.
+kernel void mtp_linear_bf16(device const float *input [[buffer(0)]],
+                            device const bfloat *weight [[buffer(1)]],
+                            device float *output [[buffer(2)]],
+                            constant MtpForwardParams &p [[buffer(3)]],
+                            uint index [[thread_position_in_grid]]) {
+  if (index >= p.rows * p.outputSize)
+    return;
+  const uint row = index / p.outputSize;
+  const uint out = index - row * p.outputSize;
+  device const float *x = input + ulong(row) * p.inputSize;
+  device const bfloat *w = weight + ulong(out) * p.inputSize;
+  float sum = 0.0f;
+  for (uint in = 0; in < p.inputSize; ++in)
+    sum += x[in] * float(w[in]);
+  output[index] = sum;
+}
+
+kernel void mtp_linear_fp32(device const float *input [[buffer(0)]],
+                            device const float *weight [[buffer(1)]],
+                            device float *output [[buffer(2)]],
+                            constant MtpForwardParams &p [[buffer(3)]],
+                            uint index [[thread_position_in_grid]]) {
+  if (index >= p.rows * p.outputSize)
+    return;
+  const uint row = index / p.outputSize;
+  const uint out = index - row * p.outputSize;
+  device const float *x = input + ulong(row) * p.inputSize;
+  device const float *w = weight + ulong(out) * p.inputSize;
+  float sum = 0.0f;
+  for (uint in = 0; in < p.inputSize; ++in)
+    sum += x[in] * w[in];
+  output[index] = sum;
+}
+
+// Full-width Gemma RMSNorm of one fp32 row. Checkpoint norm weights are
+// zero-centered, so the multiplier is 1+w.
+kernel void mtp_rms_norm(device const float *input [[buffer(0)]],
+                         device const bfloat *norm [[buffer(1)]],
+                         device float *output [[buffer(2)]],
+                         constant MtpForwardParams &p [[buffer(3)]],
+                         uint row [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float scratch[8];
+  device const float *x = input + ulong(row) * p.inputSize;
+  float squares = 0.0f;
+  for (uint i = tid; i < p.inputSize; i += 256u) {
+    const float value = x[i];
+    squares += value * value;
+  }
+  const float total = mtp_reduce(squares, scratch, tid, 8u);
+  const float scale = rsqrt(total / float(p.inputSize) + kRmsEpsilon);
+  device float *out = output + ulong(row) * p.inputSize;
+  for (uint i = tid; i < p.inputSize; i += 256u)
+    out[i] = x[i] * scale * (1.0f + float(norm[i]));
+}
+
+// Grouped hyper-connection RMSNorm: logical rows are token*stream, while the
+// affine vector is stream-major inside one 10240-wide checkpoint tensor.
+kernel void mtp_grouped_rms_norm(device const float *input [[buffer(0)]],
+                                 device const bfloat *norm [[buffer(1)]],
+                                 device float *output [[buffer(2)]],
+                                 constant MtpForwardParams &p [[buffer(3)]],
+                                 uint row [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float scratch[8];
+  const uint stream = row % RICHENGINE_MTP_STREAMS;
+  device const float *x = input + ulong(row) * p.inputSize;
+  float squares = 0.0f;
+  for (uint i = tid; i < p.inputSize; i += 256u) {
+    const float value = x[i];
+    squares += value * value;
+  }
+  const float total = mtp_reduce(squares, scratch, tid, 8u);
+  const float scale = rsqrt(total / float(p.inputSize) + kRmsEpsilon);
+  device const bfloat *w = norm + ulong(stream) * p.inputSize;
+  device float *out = output + ulong(row) * p.inputSize;
+  for (uint i = tid; i < p.inputSize; i += 256u)
+    out[i] = x[i] * scale * (1.0f + float(w[i]));
+}
+
+// Post-fusion stream construction: every projected hidden stream receives the
+// token's broadcast projected embedding.
+kernel void mtp_fusion_combine(device const float *embedding [[buffer(0)]],
+                               device const float *hidden [[buffer(1)]],
+                               device float *output [[buffer(2)]],
+                               constant MtpForwardParams &p [[buffer(3)]],
+                               uint index [[thread_position_in_grid]]) {
+  const uint width = RICHENGINE_MTP_WIDE_HIDDEN;
+  if (index >= p.rows * width)
+    return;
+  const uint row = index / width;
+  const uint column = index - row * width;
+  output[index] = hidden[index] +
+      embedding[ulong(row) * RICHENGINE_MTP_HIDDEN +
+                column % RICHENGINE_MTP_HIDDEN];
+}
+
+kernel void mtp_hc_low(device float *low [[buffer(0)]],
+                       constant MtpForwardParams &p [[buffer(1)]],
+                       uint index [[thread_position_in_grid]]) {
+  if (index >= p.rows * p.inputSize)
+    return;
+  low[index] = mtp_silu(low[index] / float(RICHENGINE_MTP_STREAMS));
+}
+
+kernel void mtp_sigmoid_copy(device const float *input [[buffer(0)]],
+                             device float *output [[buffer(1)]],
+                             constant MtpForwardParams &p [[buffer(2)]],
+                             uint index [[thread_position_in_grid]]) {
+  if (index >= p.rows * p.inputSize)
+    return;
+  output[index] = mtp_sigmoid(input[index]);
+}
+
+kernel void mtp_hc_inject(device const float *logits [[buffer(0)]],
+                          device float *output [[buffer(1)]],
+                          constant MtpForwardParams &p [[buffer(2)]],
+                          uint index [[thread_position_in_grid]]) {
+  if (index >= p.rows * RICHENGINE_MTP_STREAMS)
+    return;
+  output[index] = 2.0f * mtp_sigmoid(logits[index] /
+                                     float(RICHENGINE_MTP_STREAMS));
+}
+
+// Gated stream mean: mixed[row,h] = mean_s sigmoid(up_s[h]) * normed_s[h].
+// `input` is the already activated gate.
+kernel void mtp_hc_mix(device const float *normed [[buffer(0)]],
+                       device const float *gate [[buffer(1)]],
+                       device float *mixed [[buffer(2)]],
+                       constant MtpForwardParams &p [[buffer(3)]],
+                       uint index [[thread_position_in_grid]]) {
+  if (index >= p.rows * RICHENGINE_MTP_HIDDEN)
+    return;
+  const uint row = index / RICHENGINE_MTP_HIDDEN;
+  const uint column = index - row * RICHENGINE_MTP_HIDDEN;
+  float sum = 0.0f;
+  for (uint stream = 0; stream < RICHENGINE_MTP_STREAMS; ++stream) {
+    const ulong at = (ulong(row) * RICHENGINE_MTP_STREAMS + stream) *
+                         RICHENGINE_MTP_HIDDEN +
+                     column;
+    sum += gate[at] * normed[at];
+  }
+  mixed[index] = sum / float(RICHENGINE_MTP_STREAMS);
+}
+
+// stream' = stream + injection_s * branch, elementwise over the wide state.
+kernel void mtp_hc_combine(device const float *streams [[buffer(0)]],
+                           device const float *branch [[buffer(1)]],
+                           device const float *injection [[buffer(2)]],
+                           device float *output [[buffer(3)]],
+                           constant MtpForwardParams &p [[buffer(4)]],
+                           uint index [[thread_position_in_grid]]) {
+  const uint width = RICHENGINE_MTP_WIDE_HIDDEN;
+  if (index >= p.rows * width)
+    return;
+  const uint row = index / width;
+  const uint within = index - row * width;
+  const uint stream = within / RICHENGINE_MTP_HIDDEN;
+  const uint column = within - stream * RICHENGINE_MTP_HIDDEN;
+  output[index] = streams[index] +
+      injection[row * RICHENGINE_MTP_STREAMS + stream] *
+          branch[ulong(row) * RICHENGINE_MTP_HIDDEN + column];
+}
+
+inline float mtp_rope_angle(int position, uint pair) {
+  const float inverse = pow(kRopeTheta, -float(pair) / 32.0f);
+  return float(position) * inverse;
+}
+
+inline float mtp_rope_normed(float value, device const bfloat *norm,
+                             float scale, uint dim) {
+  return value * scale * (1.0f + float(norm[dim]));
+}
+
+// Split the per-head q/gate projection, RMS-normalize and partially rotate Q,
+// and copy the unnormalized output gate. One 256-thread group per row/head.
+kernel void mtp_attention_q(device const float *qgate [[buffer(0)]],
+                            device const bfloat *norm [[buffer(1)]],
+                            device const int *positions [[buffer(2)]],
+                            device float *query [[buffer(3)]],
+                            device float *gate [[buffer(4)]],
+                            constant MtpForwardParams &p [[buffer(5)]],
+                            uint2 group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float scratch[8];
+  threadgroup float staged[RICHENGINE_MTP_HEAD_DIM];
+  const uint row = group.x;
+  const uint head = group.y;
+  const ulong base = ulong(row) * RICHENGINE_MTP_HEADS *
+                         RICHENGINE_MTP_QGATE_DIM +
+                     ulong(head) * RICHENGINE_MTP_QGATE_DIM;
+  const float value = qgate[base + tid];
+  const float total = mtp_reduce(value * value, scratch, tid, 8u);
+  const float scale = rsqrt(total / float(RICHENGINE_MTP_HEAD_DIM) +
+                            kRmsEpsilon);
+  staged[tid] = mtp_rope_normed(value, norm, scale, tid);
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  float result = staged[tid];
+  if (tid < 32u) {
+    const float angle = mtp_rope_angle(positions[row], tid);
+    result = staged[tid] * cos(angle) - staged[tid + 32u] * sin(angle);
+  } else if (tid < 64u) {
+    const uint pair = tid - 32u;
+    const float angle = mtp_rope_angle(positions[row], pair);
+    result = staged[tid] * cos(angle) + staged[tid - 32u] * sin(angle);
+  }
+  const ulong out = (ulong(row) * RICHENGINE_MTP_HEADS + head) *
+                        RICHENGINE_MTP_HEAD_DIM +
+                    tid;
+  query[out] = result;
+  gate[out] = qgate[base + RICHENGINE_MTP_HEAD_DIM + tid];
+}
+
+// Per-head K RMSNorm and partial RoPE. V has no such processing and is the
+// direct projection output. One 256-thread group per row/KV-head.
+kernel void mtp_attention_k(device const float *keysIn [[buffer(0)]],
+                            device const bfloat *norm [[buffer(1)]],
+                            device const int *positions [[buffer(2)]],
+                            device float *keysOut [[buffer(3)]],
+                            constant MtpForwardParams &p [[buffer(4)]],
+                            uint2 group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float scratch[8];
+  threadgroup float staged[RICHENGINE_MTP_HEAD_DIM];
+  const uint row = group.x;
+  const uint head = group.y;
+  const ulong inBase = (ulong(row) * RICHENGINE_MTP_KV_HEADS + head) *
+                           RICHENGINE_MTP_HEAD_DIM;
+  const float value = keysIn[inBase + tid];
+  const float total = mtp_reduce(value * value, scratch, tid, 8u);
+  const float scale = rsqrt(total / float(RICHENGINE_MTP_HEAD_DIM) +
+                            kRmsEpsilon);
+  staged[tid] = mtp_rope_normed(value, norm, scale, tid);
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  float result = staged[tid];
+  if (tid < 32u) {
+    const float angle = mtp_rope_angle(positions[row], tid);
+    result = staged[tid] * cos(angle) - staged[tid + 32u] * sin(angle);
+  } else if (tid < 64u) {
+    const uint pair = tid - 32u;
+    const float angle = mtp_rope_angle(positions[row], pair);
+    result = staged[tid] * cos(angle) + staged[tid - 32u] * sin(angle);
+  }
+  keysOut[inBase + tid] = result;
+}
+
+// Split the fused indexer projection. Query heads are normalized and rotated;
+// the final key head is copied raw and bypasses both norm and RoPE.
+kernel void mtp_indexer_project(device const float *projection [[buffer(0)]],
+                                device const bfloat *queryNorm [[buffer(1)]],
+                                device const int *positions [[buffer(2)]],
+                                device float *queries [[buffer(3)]],
+                                device float *rawKeys [[buffer(4)]],
+                                constant MtpForwardParams &p [[buffer(5)]],
+                                uint2 group [[threadgroup_position_in_grid]],
+                                uint tid [[thread_index_in_threadgroup]]) {
+  const uint row = group.x;
+  const uint head = group.y;
+  const ulong inputBase = ulong(row) * RICHENGINE_MTP_INDEXER_PROJECTION +
+                          ulong(head) * RICHENGINE_MTP_INDEXER_DIM;
+  if (head == RICHENGINE_MTP_INDEXER_HEADS) {
+    rawKeys[ulong(row) * RICHENGINE_MTP_INDEXER_DIM + tid] =
+        projection[inputBase + tid];
+    return;
+  }
+  threadgroup float scratch[4];
+  threadgroup float staged[RICHENGINE_MTP_INDEXER_DIM];
+  const float value = projection[inputBase + tid];
+  const float total = mtp_reduce(value * value, scratch, tid, 4u);
+  const float scale = rsqrt(total / float(RICHENGINE_MTP_INDEXER_DIM) +
+                            kRmsEpsilon);
+  staged[tid] = mtp_rope_normed(value, queryNorm, scale, tid);
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  float result = staged[tid];
+  if (tid < 32u) {
+    const float angle = mtp_rope_angle(positions[row], tid);
+    result = staged[tid] * cos(angle) - staged[tid + 32u] * sin(angle);
+  } else if (tid < 64u) {
+    const uint pair = tid - 32u;
+    const float angle = mtp_rope_angle(positions[row], pair);
+    result = staged[tid] * cos(angle) + staged[tid - 32u] * sin(angle);
+  }
+  queries[(ulong(row) * RICHENGINE_MTP_INDEXER_HEADS + head) *
+              RICHENGINE_MTP_INDEXER_DIM +
+          tid] = result;
+}
+
+// Mean-pool every complete four-token block, then apply the indexer key norm
+// and rotate at the block's first token position. Incomplete trailing storage
+// is zeroed to match the golden boundary layout.
+kernel void mtp_indexer_pool(device const float *rawKeys [[buffer(0)]],
+                             device const bfloat *keyNorm [[buffer(1)]],
+                             device const int *positions [[buffer(2)]],
+                             device float *blockKeys [[buffer(3)]],
+                             device int *blockPositions [[buffer(4)]],
+                             constant MtpForwardParams &p [[buffer(5)]],
+                             uint block [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+  const uint complete = p.rows / RICHENGINE_MTP_INDEXER_BLOCK;
+  if (block >= complete) {
+    blockKeys[ulong(block) * RICHENGINE_MTP_INDEXER_DIM + tid] = 0.0f;
+    if (tid == 0)
+      blockPositions[block] = 0;
+    return;
+  }
+  threadgroup float scratch[4];
+  threadgroup float staged[RICHENGINE_MTP_INDEXER_DIM];
+  const uint firstToken = block * RICHENGINE_MTP_INDEXER_BLOCK;
+  float mean = 0.0f;
+  for (uint token = firstToken;
+       token < firstToken + RICHENGINE_MTP_INDEXER_BLOCK; ++token)
+    mean += rawKeys[ulong(token) * RICHENGINE_MTP_INDEXER_DIM + tid];
+  mean /= float(RICHENGINE_MTP_INDEXER_BLOCK);
+  const float total = mtp_reduce(mean * mean, scratch, tid, 4u);
+  const float scale = rsqrt(total / float(RICHENGINE_MTP_INDEXER_DIM) +
+                            kRmsEpsilon);
+  staged[tid] = mtp_rope_normed(mean, keyNorm, scale, tid);
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  float result = staged[tid];
+  if (tid < 32u) {
+    const float angle = mtp_rope_angle(positions[firstToken], tid);
+    result = staged[tid] * cos(angle) - staged[tid + 32u] * sin(angle);
+  } else if (tid < 64u) {
+    const uint pair = tid - 32u;
+    const float angle = mtp_rope_angle(positions[firstToken], pair);
+    result = staged[tid] * cos(angle) + staged[tid - 32u] * sin(angle);
+  }
+  blockKeys[ulong(block) * RICHENGINE_MTP_INDEXER_DIM + tid] = result;
+  if (tid == 0)
+    blockPositions[block] = positions[firstToken];
+}
+
+// Exact short-sequence QSA selection. One thread per query row is sufficient
+// for the proof: score complete causal blocks, stable-sort them descending,
+// expand in score-ranked order, then append the causal incomplete tail.
+kernel void mtp_indexer_select(device const float *queries [[buffer(0)]],
+                               device const float *blockKeys [[buffer(1)]],
+                               device float *scores [[buffer(2)]],
+                               device int *completeCounts [[buffer(3)]],
+                               device int *selection [[buffer(4)]],
+                               device int *validCounts [[buffer(5)]],
+                               constant MtpForwardParams &p [[buffer(6)]],
+                               uint row [[thread_position_in_grid]]) {
+  if (row >= p.rows)
+    return;
+  const uint maxBlocks = p.extra;
+  const uint visible = row + 1u;
+  const uint complete = visible / RICHENGINE_MTP_INDEXER_BLOCK;
+  completeCounts[row] = int(complete);
+  device float *rowScores = scores + ulong(row) * maxBlocks;
+  for (uint block = 0; block < maxBlocks; ++block)
+    rowScores[block] = 0.0f;
+
+  float localScores[kMaxProofBlocks];
+  uint order[kMaxProofBlocks];
+  for (uint block = 0; block < complete; ++block) {
+    float score = 0.0f;
+    for (uint head = 0; head < RICHENGINE_MTP_INDEXER_HEADS; ++head) {
+      device const float *query = queries +
+          (ulong(row) * RICHENGINE_MTP_INDEXER_HEADS + head) *
+              RICHENGINE_MTP_INDEXER_DIM;
+      device const float *key = blockKeys +
+          ulong(block) * RICHENGINE_MTP_INDEXER_DIM;
+      float dot = 0.0f;
+      for (uint dim = 0; dim < RICHENGINE_MTP_INDEXER_DIM; ++dim)
+        dot += query[dim] * key[dim];
+      score += max(dot, 0.0f);
+    }
+    score *= rsqrt(float(RICHENGINE_MTP_INDEXER_DIM));
+    localScores[block] = score;
+    rowScores[block] = score;
+    order[block] = block;
+  }
+  // Stable insertion sort: strict greater-than preserves earlier blocks on
+  // ties, matching the oracle's stable descending sort.
+  for (uint i = 1; i < complete; ++i) {
+    const uint value = order[i];
+    uint at = i;
+    while (at > 0 && localScores[value] > localScores[order[at - 1u]]) {
+      order[at] = order[at - 1u];
+      --at;
+    }
+    order[at] = value;
+  }
+
+  device int *selected = selection + ulong(row) * RICHENGINE_MTP_INDEXER_SELECTION;
+  for (uint i = 0; i < RICHENGINE_MTP_INDEXER_SELECTION; ++i)
+    selected[i] = -1;
+  uint count = 0;
+  for (uint slot = 0; slot < complete; ++slot) {
+    const uint first = order[slot] * RICHENGINE_MTP_INDEXER_BLOCK;
+    for (uint offset = 0; offset < RICHENGINE_MTP_INDEXER_BLOCK; ++offset)
+      selected[count++] = int(first + offset);
+  }
+  const uint tailStart = complete * RICHENGINE_MTP_INDEXER_BLOCK;
+  for (uint token = tailStart; token < visible; ++token)
+    selected[count++] = int(token);
+  validCounts[row] = int(count);
+}
+
+// Dense attention over exactly the indexer's selected causal token list. One
+// 256-thread group computes one row/head; the proof sequence is at most 16
+// tokens, so logits and probabilities fit in threadgroup memory.
+kernel void mtp_attention_selected(device const float *queries [[buffer(0)]],
+                                   device const float *keys [[buffer(1)]],
+                                   device const float *values [[buffer(2)]],
+                                   device const float *gates [[buffer(3)]],
+                                   device const int *selection [[buffer(4)]],
+                                   device const int *validCounts [[buffer(5)]],
+                                   device float *probabilities [[buffer(6)]],
+                                   device float *preO [[buffer(7)]],
+                                   constant MtpForwardParams &p [[buffer(8)]],
+                                   uint2 group [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_index_in_threadgroup]]) {
+  threadgroup float scratch[8];
+  threadgroup float logits[RICHENGINE_MTP_PROOF_MAX_TOKENS];
+  threadgroup float probs[RICHENGINE_MTP_PROOF_MAX_TOKENS];
+  const uint row = group.x;
+  const uint head = group.y;
+  const uint tokens = p.rows;
+  if (tid < tokens) {
+    probabilities[(ulong(row) * RICHENGINE_MTP_HEADS + head) * tokens + tid] =
+        0.0f;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+
+  const ulong qbase = (ulong(row) * RICHENGINE_MTP_HEADS + head) *
+                          RICHENGINE_MTP_HEAD_DIM +
+                      tid;
+  const float q = queries[qbase];
+  const uint kvHead = head / (RICHENGINE_MTP_HEADS / RICHENGINE_MTP_KV_HEADS);
+  const int valid = validCounts[row];
+  device const int *selected = selection + ulong(row) *
+      RICHENGINE_MTP_INDEXER_SELECTION;
+  for (int slot = 0; slot < valid; ++slot) {
+    const uint token = uint(selected[slot]);
+    const float key = keys[(ulong(token) * RICHENGINE_MTP_KV_HEADS + kvHead) *
+                               RICHENGINE_MTP_HEAD_DIM +
+                           tid];
+    const float dot = mtp_reduce(q * key, scratch, tid, 8u);
+    if (tid == 0)
+      logits[slot] = dot * rsqrt(float(RICHENGINE_MTP_HEAD_DIM));
+    threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  }
+  if (tid == 0) {
+    float maximum = logits[0];
+    for (int slot = 1; slot < valid; ++slot)
+      maximum = max(maximum, logits[slot]);
+    float denominator = 0.0f;
+    for (int slot = 0; slot < valid; ++slot) {
+      probs[slot] = exp(logits[slot] - maximum);
+      denominator += probs[slot];
+    }
+    for (int slot = 0; slot < valid; ++slot) {
+      probs[slot] /= denominator;
+      const uint token = uint(selected[slot]);
+      probabilities[(ulong(row) * RICHENGINE_MTP_HEADS + head) * tokens +
+                    token] = probs[slot];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+
+  float attended = 0.0f;
+  for (int slot = 0; slot < valid; ++slot) {
+    const uint token = uint(selected[slot]);
+    attended += probs[slot] *
+        values[(ulong(token) * RICHENGINE_MTP_KV_HEADS + kvHead) *
+                   RICHENGINE_MTP_HEAD_DIM +
+               tid];
+  }
+  preO[qbase] = attended * mtp_sigmoid(gates[qbase]);
+}
+
+// Router softmax, stable descending top-10 selection and top-k
+// renormalization. One fp32 serial pass per row matches the oracle contract.
+kernel void mtp_router_select(device const float *logits [[buffer(0)]],
+                              device float *probs [[buffer(1)]],
+                              device uint *experts [[buffer(2)]],
+                              device float *weights [[buffer(3)]],
+                              constant MtpForwardParams &p [[buffer(4)]],
+                              uint row [[thread_position_in_grid]]) {
+  if (row >= p.rows)
+    return;
+  device const float *rowLogits = logits + ulong(row) * RICHENGINE_MTP_EXPERTS;
+  device float *rowProbs = probs + ulong(row) * RICHENGINE_MTP_EXPERTS;
+  float maximum = rowLogits[0];
+  for (uint expert = 1; expert < RICHENGINE_MTP_EXPERTS; ++expert)
+    maximum = max(maximum, rowLogits[expert]);
+  float denominator = 0.0f;
+  for (uint expert = 0; expert < RICHENGINE_MTP_EXPERTS; ++expert) {
+    rowProbs[expert] = exp(rowLogits[expert] - maximum);
+    denominator += rowProbs[expert];
+  }
+  for (uint expert = 0; expert < RICHENGINE_MTP_EXPERTS; ++expert)
+    rowProbs[expert] /= denominator;
+
+  uint order[RICHENGINE_MTP_ROUTES];
+  float selectedSum = 0.0f;
+  for (uint slot = 0; slot < RICHENGINE_MTP_ROUTES; ++slot) {
+    uint best = RICHENGINE_MTP_EXPERTS;
+    for (uint expert = 0; expert < RICHENGINE_MTP_EXPERTS; ++expert) {
+      bool already = false;
+      for (uint prior = 0; prior < slot; ++prior)
+        already = already || order[prior] == expert;
+      if (already)
+        continue;
+      if (best == RICHENGINE_MTP_EXPERTS || rowProbs[expert] > rowProbs[best])
+        best = expert;
+    }
+    order[slot] = best;
+    selectedSum += rowProbs[best];
+  }
+  for (uint slot = 0; slot < RICHENGINE_MTP_ROUTES; ++slot) {
+    const uint index = row * RICHENGINE_MTP_ROUTES + slot;
+    experts[index] = order[slot];
+    weights[index] = rowProbs[order[slot]] / selectedSum;
+  }
+}
+
+inline uint mtp_expert_slot(device const uint *expertIds, uint slots,
+                            uint expert, device uint *status) {
+  for (uint slot = 0; slot < slots; ++slot)
+    if (expertIds[slot] == expert)
+      return slot;
+  status[0] = 1u;
+  return 0u;
+}
+
+// For each routed row/slot and intermediate channel, compute gate and up in
+// one pass over the resident dense BF16 proof expert slice, then store
+// silu(gate)*up. This is a correctness kernel, not a production MoE tile.
+kernel void mtp_expert_gateup(device const float *hidden [[buffer(0)]],
+                              device const bfloat *gateUp [[buffer(1)]],
+                              device const uint *expertIds [[buffer(2)]],
+                              device const uint *selected [[buffer(3)]],
+                              device float *activated [[buffer(4)]],
+                              device uint *status [[buffer(5)]],
+                              constant MtpForwardParams &p [[buffer(6)]],
+                              uint index [[thread_position_in_grid]]) {
+  constexpr uint intermediate = RICHENGINE_MTP_EXPERT_INTERMEDIATE;
+  const uint routes = p.rows * RICHENGINE_MTP_ROUTES;
+  if (index >= routes * intermediate)
+    return;
+  const uint route = index / intermediate;
+  const uint dim = index - route * intermediate;
+  const uint row = route / RICHENGINE_MTP_ROUTES;
+  const uint slot = mtp_expert_slot(expertIds, p.extra, selected[route], status);
+  device const float *x = hidden + ulong(row) * RICHENGINE_MTP_HIDDEN;
+  device const bfloat *base = gateUp +
+      ulong(slot) * RICHENGINE_MTP_EXPERT_FUSED_INTERMEDIATE *
+          RICHENGINE_MTP_HIDDEN;
+  device const bfloat *gate = base + ulong(dim) * RICHENGINE_MTP_HIDDEN;
+  device const bfloat *up = base +
+      ulong(intermediate + dim) * RICHENGINE_MTP_HIDDEN;
+  float gateSum = 0.0f;
+  float upSum = 0.0f;
+  for (uint in = 0; in < RICHENGINE_MTP_HIDDEN; ++in) {
+    const float value = x[in];
+    gateSum += value * float(gate[in]);
+    upSum += value * float(up[in]);
+  }
+  activated[index] = mtp_silu(gateSum) * upSum;
+}
+
+// Routed expert down projection and top-k weighted accumulation. Accumulating
+// in route-slot order is a documented proof reduction order; the tolerance in
+// the harness absorbs this order difference.
+kernel void mtp_expert_down(device const float *activated [[buffer(0)]],
+                            device const bfloat *down [[buffer(1)]],
+                            device const uint *expertIds [[buffer(2)]],
+                            device const uint *selected [[buffer(3)]],
+                            device const float *routeWeights [[buffer(4)]],
+                            device float *routed [[buffer(5)]],
+                            device uint *status [[buffer(6)]],
+                            constant MtpForwardParams &p [[buffer(7)]],
+                            uint index [[thread_position_in_grid]]) {
+  if (index >= p.rows * RICHENGINE_MTP_HIDDEN)
+    return;
+  const uint row = index / RICHENGINE_MTP_HIDDEN;
+  const uint dim = index - row * RICHENGINE_MTP_HIDDEN;
+  float total = 0.0f;
+  for (uint routeSlot = 0; routeSlot < RICHENGINE_MTP_ROUTES; ++routeSlot) {
+    const uint route = row * RICHENGINE_MTP_ROUTES + routeSlot;
+    const uint slot = mtp_expert_slot(expertIds, p.extra, selected[route], status);
+    device const float *x = activated + ulong(route) *
+        RICHENGINE_MTP_EXPERT_INTERMEDIATE;
+    device const bfloat *w = down +
+        (ulong(slot) * RICHENGINE_MTP_HIDDEN + dim) *
+            RICHENGINE_MTP_EXPERT_INTERMEDIATE;
+    float sum = 0.0f;
+    for (uint in = 0; in < RICHENGINE_MTP_EXPERT_INTERMEDIATE; ++in)
+      sum += x[in] * float(w[in]);
+    total += routeWeights[route] * sum;
+  }
+  routed[index] = total;
+}
+
+kernel void mtp_shared_activate(device const float *gate [[buffer(0)]],
+                                device const float *up [[buffer(1)]],
+                                device float *activated [[buffer(2)]],
+                                constant MtpForwardParams &p [[buffer(3)]],
+                                uint index [[thread_position_in_grid]]) {
+  if (index >= p.rows * RICHENGINE_MTP_EXPERT_INTERMEDIATE)
+    return;
+  activated[index] = mtp_silu(gate[index]) * up[index];
+}
+
+// output = routed + sigmoid(scalar logits) * shared down. The scaled shared
+// branch is also written because the oracle exposes it as a stage boundary.
+kernel void mtp_moe_combine(device const float *routed [[buffer(0)]],
+                            device const float *sharedDown [[buffer(1)]],
+                            device const float *scalarLogits [[buffer(2)]],
+                            device float *sharedOutput [[buffer(3)]],
+                            device float *scalarOutput [[buffer(4)]],
+                            device float *output [[buffer(5)]],
+                            constant MtpForwardParams &p [[buffer(6)]],
+                            uint index [[thread_position_in_grid]]) {
+  if (index >= p.rows * RICHENGINE_MTP_HIDDEN)
+    return;
+  const uint row = index / RICHENGINE_MTP_HIDDEN;
+  const float scale = mtp_sigmoid(scalarLogits[row]);
+  if (index % RICHENGINE_MTP_HIDDEN == 0)
+    scalarOutput[row] = scale;
+  const float shared = sharedDown[index] * scale;
+  sharedOutput[index] = shared;
+  output[index] = routed[index] + shared;
+}

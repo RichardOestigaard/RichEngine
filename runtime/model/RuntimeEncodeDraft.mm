@@ -1,5 +1,6 @@
 #include "model/RuntimeImpl.hpp"
 #include "AwakeClock.hpp"
+#include "metal/abi/MtpForward.h"
 
 namespace richengine::model {
 
@@ -62,6 +63,34 @@ namespace richengine::model {
     }
   }
 
+  bool Runtime::Impl::dmtpDraftBatch(
+      std::span<Request *const> entries, uint32_t lanes) const {
+    if (!targetModel.dmtpActive() || !lanes || lanes > entries.size() ||
+        treeDraftCapable())
+      return false;
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      const ops::SamplingPolicy policy = samplingPolicy(*entries[lane]);
+      if (policy.samples() || policy.constrained || policy.penalties.active())
+        return false;
+    }
+    return static_cast<bool>(targetModel.dmtpT1Tokens()) &&
+           static_cast<bool>(targetModel.dmtpHmtpStash());
+  }
+
+  void Runtime::Impl::encodeDmtpDraftInput(
+      CommandGraph &graph, std::span<Request *const> entries, uint32_t lanes) {
+    if (!dmtpDraftBatch(entries, lanes)) return;
+    DmtpDraftInputParams params{};
+    params.lanes = lanes;
+    params.queryRows = geometry.draft.queryRows();
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      params.stateLanes[lane] = entries[lane]->stateLane;
+    graph.add("dmtp_scatter_t1_input",
+              {targetModel.dmtpT1Tokens(),
+               decodeArena->packed(DecodeTensor::DraftInputTokens, kLaneCount)},
+              params, {lanes, 1, 1}, {32, 1, 1});
+  }
+
   void Runtime::Impl::encodeDraftBatchGraph(CommandGraph &graph,
                              std::span<Request *const> entries,
                              std::span<const uint64_t> logicalPositions,
@@ -107,6 +136,11 @@ namespace richengine::model {
     buffers.ropeCos = d(DecodeTensor::DraftRopeCos);
     buffers.ropeSin = d(DecodeTensor::DraftRopeSin);
     buffers.gateScratch = decodeArena->gateScratch();
+    if (dmtpDraftBatch(entries, lanes)) {
+      buffers.dmtpHmtp = targetModel.dmtpHmtpStash();
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        buffers.dmtpStateLanes[lane] = laneEntry(entries, lane).stateLane;
+    }
     bindDraftRings(entries, buffers.persistentKeys, buffers.persistentValues);
     if (geometry.draft.kind == DraftKind::Mtp) {
       // The MTP draft's positions, per-state-lane stream anchors and
@@ -139,42 +173,100 @@ namespace richengine::model {
       buffers.mtp.logits = d(DecodeTensor::MtpLogits);
       buffers.mtp.tokenIn = d(DecodeTensor::MtpTokenIn);
     }
-    std::visit([&](const auto &model) {
-      using DraftModelType = std::decay_t<decltype(model)>;
-      // Every GPU draft whose decode binds the step pack: the V1/DSpark
-      // variants and the DFlash2 width subclasses (its selectors take the
-      // anchor from the draft-input rows the pack staged, like DSpark's).
-      if constexpr (std::is_same_v<DraftModelType, DFlashV1Draft> ||
-                    std::is_same_v<DraftModelType, DSparkDraft> ||
-                    std::is_same_v<DraftModelType, DSplineDraft> ||
-                    std::is_base_of_v<DFlashDraft, DraftModelType>) {
-        model.addDecode(graph, std::move(buffers),
-                        targetModel.vocabularyProjection(),
-                        std::span(cacheLengths).first(lanes), devicePack);
-      } else if constexpr (std::is_same_v<DraftModelType,
-                                          MaxwellMtpDraft> ||
-                           std::is_same_v<DraftModelType,
-                                          NemotronMtpDraft>) {
-        // The MTP chain costs a full decoder layer per pass, so each lane
-        // runs only as deep as its accepted-token EWMA earned — the same
-        // proposalBudget the verify row cap already follows.
-        std::array<uint32_t, kLaneCount> passLimits{};
-        for (uint32_t lane = 0; lane < lanes; ++lane)
-          passLimits[lane] =
-              adaptiveProposals_
-                  ? std::clamp(laneEntry(entries, lane).proposalBudget, 1u,
-                               geometry.draft.proposalLimit())
-                  : geometry.draft.proposalLimit();
-        model.addDecode(graph, std::move(buffers),
-                        targetModel.vocabularyProjection(),
-                        std::span(cacheLengths).first(lanes),
-                        std::span(passLimits).first(lanes));
-      } else {
-        model.addDecode(graph, std::move(buffers),
-                        targetModel.vocabularyProjection(),
-                        std::span(cacheLengths).first(lanes));
+    // The MTP chain costs a full decoder layer per pass, so each lane
+    // runs only as deep as its accepted-token EWMA earned — the same
+    // proposalBudget the verify row cap already follows.
+    std::array<uint32_t, kLaneCount> passLimits{};
+    std::span<const uint32_t> passLimitSpan;
+    if (draftModel->draftKind() == DraftKind::Mtp ||
+        draftModel->draftKind() == DraftKind::NemotronMtp) {
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        passLimits[lane] =
+            adaptiveProposals_
+                ? std::clamp(laneEntry(entries, lane).proposalBudget, 1u,
+                             geometry.draft.proposalLimit())
+                : geometry.draft.proposalLimit();
+      passLimitSpan = std::span(passLimits).first(lanes);
+    }
+    const DSparkDraft *dspark = draftModel->asDSpark();
+    bool useAne = false;
+    if (dspark && aneDspark_ && aneDsparkHandoff_) {
+      ane::DraftBackendFacts facts{
+          .explicitAneEnabled = true,
+          .dsparkLayout = true,
+          .greedy = true,
+          .unconstrained = true,
+          .penaltiesFree = true,
+          .textOnly = true,
+          .lanes = lanes,
+          .artifactLoaded = true,
+          .artifactLaneSupported =
+              lanes == aneDspark_->geometry().lanes,
+          .shadowStateValid =
+              aneDsparkShadowOwner_ == laneEntry(entries, 0).stateLane,
+          .transportHealthy = !aneDsparkHandoff_->retired(),
+          .gpuDraftAvailable = true,
+          .gpuPredraftAvailable = gpuPredraftOn_,
+          .ngramAvailable = true,
+      };
+      for (uint32_t lane = 0; lane < lanes; ++lane) {
+        const Request &entry = laneEntry(entries, lane);
+        const ops::SamplingPolicy policy = samplingPolicy(entry);
+        facts.greedy &= !policy.samples();
+        facts.unconstrained &= entry.constraint == ConstraintMode::None;
+        facts.penaltiesFree &= !policy.penalties.active();
       }
-    }, draftModel);
+      const ane::DraftBackendDecision decision =
+          ane::chooseDraftBackend(facts);
+      useAne = decision.backend == ane::DraftBackend::AneDSpark;
+      if (useAne)
+        ++counters.aneDsparkBatches;
+      else
+        ++counters.aneDsparkFallbacks;
+      if (aneDebug_)
+        fprintf(stderr,
+                "ane-dspark lanes=%u use=%u reason=%.*s owner=%u lane=%u "
+                "healthy=%u shadow=%u width=%u\n",
+                lanes, useAne ? 1 : 0, static_cast<int>(decision.reason.size()),
+                decision.reason.data(), aneDsparkShadowOwner_,
+                laneEntry(entries, 0).stateLane,
+                facts.transportHealthy ? 1 : 0,
+                facts.shadowStateValid ? 1 : 0,
+                facts.artifactLaneSupported ? 1 : 0);
+    }
+    if (!useAne) {
+      draftModel->addDecode(graph, std::move(buffers),
+                            targetModel.vocabularyProjection(),
+                            std::span(cacheLengths).first(lanes), devicePack,
+                            passLimitSpan);
+    } else {
+      const uint32_t queryRows = geometry.draft.queryRows();
+      aneDspark_->addInputConversion(
+          graph, buffers.hidden[0], buffers.ropeCos, buffers.ropeSin,
+          geometry.draft.attentionShape(), lanes, queryRows,
+          std::span(cacheLengths).first(lanes), devicePack);
+      const uint64_t ready = aneDsparkHandoff_->next();
+      const uint64_t done = aneDsparkHandoff_->next();
+      graph.signal(aneDsparkHandoff_->event(), ready);
+      graph.wait(aneDsparkHandoff_->event(), done);
+      aneDsparkHandoff_->queue(
+          ready, done,
+          [this](const metal::SharedEvent &event, uint64_t wait,
+                 uint64_t signal, richengine::ane::Handoff::Report report) {
+            aneDspark_->enqueue(event, wait, signal, std::move(report));
+          });
+      const uint32_t elements =
+          lanes * queryRows * geometry.draft.hiddenSize;
+      graph.add(std::string(ops::kDraftAneFinalBf16),
+                {aneDspark_->memory().finalHidden(), buffers.finalHidden},
+                elements, {(elements + 255) / 256, 1, 1});
+      const ops::LinearPlan headPlan = operators.linear().decodePlan(
+          targetModel.vocabularyProjection(), lanes,
+          ops::LinearEpilogue::None, nullptr, queryRows);
+      dspark->addVocabularyHead(graph, buffers,
+                                targetModel.vocabularyProjection(), headPlan,
+                                {});
+    }
     std::array<uint32_t, kLaneCount> anchors{};
     std::array<ops::SamplingPolicy, kLaneCount> policies{};
     uint32_t treeMask = 0;
@@ -207,29 +299,28 @@ namespace richengine::model {
             laneEntry(entries, lane).stateLane, DecodeTensor::LiLiCorrAnchor);
       lilicorrSelection = &lilicorrBuffers;
     }
-    std::visit([&](const auto &model) {
-      ops::DraftSelectorBuffers selectorBuffers{
-          d(DecodeTensor::Logits), d(DecodeTensor::TopPartialIds),
-          d(DecodeTensor::TopPartialValues), d(DecodeTensor::Candidates),
-          d(DecodeTensor::Unary), d(DecodeTensor::SelectorHidden),
-          d(DecodeTensor::SamplingUniforms), d(DecodeTensor::ProposedTokens),
-          d(DecodeTensor::ProposalProbs), d(DecodeTensor::VerifyConfidence),
-          d(DecodeTensor::TreeNodes),
-          d(DecodeTensor::TreeTokens), d(DecodeTensor::TreeCounts),
-          d(DecodeTensor::DraftInputTokens)};
-      selectorBuffers.lilicorr = lilicorrSelection;
-      model.addSelection(
-          graph, selectorBuffers,
-          std::span(anchors).first(lanes), std::span(policies).first(lanes),
-          treeMask);
-    }, draftModel);
+    ops::DraftSelectorBuffers selectorBuffers{
+        d(DecodeTensor::Logits), d(DecodeTensor::TopPartialIds),
+        d(DecodeTensor::TopPartialValues), d(DecodeTensor::Candidates),
+        d(DecodeTensor::Unary), d(DecodeTensor::SelectorHidden),
+        d(DecodeTensor::SamplingUniforms), d(DecodeTensor::ProposedTokens),
+        d(DecodeTensor::ProposalProbs), d(DecodeTensor::VerifyConfidence),
+        d(DecodeTensor::TreeNodes),
+        d(DecodeTensor::TreeTokens), d(DecodeTensor::TreeCounts),
+        d(DecodeTensor::DraftInputTokens)};
+    selectorBuffers.dmtp = dmtpDraftBatch(entries, lanes);
+    selectorBuffers.lilicorr = lilicorrSelection;
+    draftModel->addSelection(
+        graph, selectorBuffers,
+        std::span(anchors).first(lanes), std::span(policies).first(lanes),
+        treeMask);
     // RICHENGINE_DRAFT_CONF_MIN: the DSpark confidence head rewrites the
     // lane's proposal confidences from the selector's top-candidate mass
     // to the head's own sigmoid, which draft_verify_rows's conf_min
     // prunes on. The GPU predraft's graph scores its proposals the same
     // way, so an adopted predraft's confidences stay valid.
     if (modelPolicy().draftConfMin > 0.0) {
-      if (const auto *dspark = std::get_if<DSparkDraft>(&draftModel)) {
+      if (const auto *dspark = draftModel->asDSpark()) {
         const DSparkDraftWeights &w = dspark->weights();
         // A draft without a confidence head (enable_confidence_head off —
         // Nemotron's DSpark draft) leaves the proposals' selector-mass
@@ -259,7 +350,7 @@ namespace richengine::model {
   void Runtime::Impl::launchDraftPredraft(
       std::span<const DecodeLaneResult> lanes,
       std::span<const ModelBatchItem> items) {
-    if (!gpuPredraftOn_ || std::holds_alternative<NullDraft>(draftModel))
+    if (!gpuPredraftOn_ || draftModel->draftKind() == DraftKind::Null)
       return;
     const uint32_t width = static_cast<uint32_t>(lanes.size());
     GpuPredraft predraft;
@@ -289,7 +380,7 @@ namespace richengine::model {
     }
     static const bool pdTiming = envFlag("RICHENGINE_DECODE_TIMING");
     const auto p0 = richengine::AwakeClock::now();
-    CommandGraph graph;
+    CommandGraph graph = newGraph(GraphSite::DecodeDraft);
     addRopeTables(
         graph, decodeArena->packed(DecodeTensor::Positions, width), 0,
         decodeArena->packed(DecodeTensor::DraftPositions, width),
@@ -298,11 +389,13 @@ namespace richengine::model {
         decodeArena->packed(DecodeTensor::RopeSin, width),
         decodeArena->packed(DecodeTensor::DraftRopeCos, width),
         decodeArena->packed(DecodeTensor::DraftRopeSin, width));
+    encodeDmtpDraftInput(graph, {entries.data(), width}, width);
     encodeDraftInputEmbedding(graph, DecodeTensor::DraftInputTokens,
                          DecodeTensor::DraftHidden0, width, 1,
                          geometry.draft.queryRows());
     encodeDraftBatchGraph(graph, {entries.data(), width},
                           {logicalPositions.data(), width});
+    recordGraph(GraphSite::DecodeDraft, graph);
     const auto p1 = richengine::AwakeClock::now();
     predraft.epoch = arenaEpoch_;
     predraft.lanes = width;
@@ -313,17 +406,13 @@ namespace richengine::model {
     if (predraftOverlap_) {
       if (!predraftEvent_)
         predraftEvent_ = backend.newSharedEvent();
-      const EventStep step{.before = graph.dispatches().size(),
-                           .event = predraftEvent_,
-                           .value = ++predraftEventValue_,
-                           .kind = EventStep::Kind::Signal};
-      const EventStep steps[1] = {step};
-      const metal::Command command{graph.dispatches(),
-                                   std::span<const EventStep>(steps)};
-      predraft.ticket = backend.submitCommandAsync(command);
+      // command() preserves the draft graph's agent handoff events; a
+      // dispatch-only submission would let the selector read stale ANE output.
+      graph.signal(predraftEvent_, ++predraftEventValue_);
+      predraft.ticket = backend.submitCommandAsync(graph.command());
       predraft.waitValue = predraftEventValue_;
     } else {
-      predraft.ticket = backend.submitCommandAsync(graph.dispatches());
+      predraft.ticket = backend.submitCommandAsync(graph.command());
     }
     if (pdTiming) {
       const auto p2 = richengine::AwakeClock::now();
@@ -445,10 +534,23 @@ namespace richengine::model {
       buffers.mtp.keys = dc(DecodeTensor::MtpCtxKeys);
       buffers.mtp.values = dc(DecodeTensor::MtpCtxValues);
     }
-    std::visit([&](const auto &model) {
-      model.addContextCommit(graph, std::move(buffers),
-                             std::span(startPositions).first(lanes));
-    }, draftModel);
+    // The commit consumes a copy: the DSpark ANE shadow updates below
+    // read the same rings after it.
+    draftModel->addContextCommit(graph, buffers,
+                                 std::span(startPositions).first(lanes));
+    if (draftModel->asDSpark() && aneDspark_) {
+      const auto shape = geometry.draft.attentionShape();
+      const uint32_t shadowLanes =
+          std::min(lanes, aneDspark_->geometry().lanes);
+      for (uint32_t layer = 0; layer < geometry.draft.layers; ++layer) {
+        aneDspark_->shadows().addCommitUpdate(
+            graph, layer, buffers.persistentKeys[layer],
+            buffers.persistentValues[layer], buffers.retainedCounts,
+            std::span(startPositions).first(shadowLanes), shape,
+            geometry.draft.queryRows());
+      }
+      aneDsparkShadowOwner_ = laneEntry(entries, 0).stateLane;
+    }
   }
 
   // The chained predraft (B-prime): appended to the committed step's
@@ -465,13 +567,7 @@ namespace richengine::model {
     // its cache lengths and whose selector takes the anchor from the
     // pack-staged draft-input rows instead of the encode's host constants.
     // The DFlash2 width subclasses cover the base via is_base_of.
-    const bool chainable = std::visit([](const auto &model) {
-      using DraftModelType = std::decay_t<decltype(model)>;
-      return std::is_same_v<DraftModelType, DFlashV1Draft> ||
-             std::is_same_v<DraftModelType, DSparkDraft> ||
-             std::is_same_v<DraftModelType, DSplineDraft> ||
-             std::is_base_of_v<DFlashDraft, DraftModelType>;
-    }, draftModel);
+    const bool chainable = draftModel->chainable();
     if (!gpuPredraftOn_ || !chainPredraft_ || !chainable ||
         entries.empty() || entries.size() > kLaneCount)
       return;
@@ -520,6 +616,7 @@ namespace richengine::model {
         decodeArena->packed(DecodeTensor::RopeSin, width),
         decodeArena->packed(DecodeTensor::DraftRopeCos, width),
         decodeArena->packed(DecodeTensor::DraftRopeSin, width));
+    encodeDmtpDraftInput(graph, {entries.data(), width}, width);
     encodeDraftInputEmbedding(graph, DecodeTensor::DraftInputTokens,
                          DecodeTensor::DraftHidden0, width, 1,
                          geometry.draft.queryRows());

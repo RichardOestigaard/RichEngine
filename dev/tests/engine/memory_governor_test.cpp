@@ -3,6 +3,7 @@
 #include "TestModel.hpp"
 #include "engine/memory/MemoryGovernor.hpp"
 #include "engine/memory/MemoryPlan.hpp"
+#include "model/ExpertLookaheadControl.hpp"
 
 #include <cstdlib>
 #include <functional>
@@ -578,6 +579,60 @@ void testRequestInServiceGrowsThroughHostPressure() {
           "the mark of a request in service outlived it");
 }
 
+// Adaptive lookahead uses continuous-dwell hysteresis in both directions.
+// Brief pressure does not reshape decode, brief relief does not end pressure
+// mode, and the explicit overrides never transition.
+void testExpertLookaheadAdaptiveDwell() {
+  using model::ExpertLookaheadController;
+  using model::ExpertLookaheadOverride;
+  using model::ExpertLookaheadTransition;
+  ExpertLookaheadController controller(
+      ExpertLookaheadOverride::Adaptive, 1000.0, 5000.0);
+  require(!controller.active(), "adaptive lookahead started enabled");
+  require(controller.update(false, 0.0) == ExpertLookaheadTransition::None,
+          "normal memory changed the initial adaptive state");
+  require(controller.update(true, 100.0) == ExpertLookaheadTransition::None,
+          "the first pressure sample enabled lookahead");
+  require(controller.update(false, 500.0) == ExpertLookaheadTransition::None,
+          "brief pressure changed the adaptive state");
+  require(controller.update(true, 600.0) == ExpertLookaheadTransition::None &&
+              !controller.active(),
+          "normal dwell did not reset the entrance timer");
+  require(controller.update(true, 1599.0) == ExpertLookaheadTransition::None &&
+              !controller.active(),
+          "pressure inside the entrance dwell enabled lookahead");
+  require(controller.update(true, 1600.0) == ExpertLookaheadTransition::Enabled &&
+              controller.active(),
+          "sustained pressure did not enable lookahead at its dwell");
+  require(controller.update(false, 2000.0) == ExpertLookaheadTransition::None &&
+              controller.active(),
+          "the first normal sample disabled lookahead");
+  require(controller.update(true, 3000.0) == ExpertLookaheadTransition::None &&
+              controller.active(),
+          "pressure inside the exit dwell did not hold lookahead");
+  require(controller.update(false, 3000.0) == ExpertLookaheadTransition::None &&
+              controller.active(),
+          "the exit timer did not restart after pressure relief");
+  require(controller.update(false, 7999.0) == ExpertLookaheadTransition::None &&
+              controller.active(),
+          "normal memory inside the exit dwell disabled lookahead");
+  require(controller.update(false, 8000.0) == ExpertLookaheadTransition::Disabled &&
+              !controller.active(),
+          "sustained normal memory did not disable lookahead at its dwell");
+  const model::ExpertLookaheadSnapshot snapshot = controller.snapshot();
+  require(snapshot.enableTransitions == 1 && snapshot.disableTransitions == 1,
+          "adaptive transition accounting is wrong");
+
+  ExpertLookaheadController forcedOn(ExpertLookaheadOverride::ForcedOn);
+  ExpertLookaheadController forcedOff(ExpertLookaheadOverride::ForcedOff);
+  require(forcedOn.active() && !forcedOff.active(), "explicit lookahead overrides are wrong");
+  require(forcedOn.update(false, 100000.0) == ExpertLookaheadTransition::None &&
+              forcedOn.active() &&
+              forcedOff.update(true, 100000.0) == ExpertLookaheadTransition::None &&
+              !forcedOff.active(),
+          "memory pressure overrode an explicit lookahead override");
+}
+
 } // namespace
 
 int main() {
@@ -593,6 +648,7 @@ int main() {
     testPolicyContinuesHeldBackTarget();
     testExhaustedReclaimWaivesTheHold();
     testRequestInServiceGrowsThroughHostPressure();
+    testExpertLookaheadAdaptiveDwell();
     std::cout << "memory governor tests passed\n";
     return EXIT_SUCCESS;
   } catch (const std::exception &error) {

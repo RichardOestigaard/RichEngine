@@ -607,4 +607,5 @@ class SimpleJob:
     tool_policy = None
     response_history_items = None
     response_format = None
+    response_tools = None
     stop_sequences = ()

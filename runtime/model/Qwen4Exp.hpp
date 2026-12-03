@@ -30,6 +30,7 @@
 #include "ops/MoE.hpp"
 #include "ops/Normalization.hpp"
 
+#include <atomic>
 #include <array>
 #include <cstdint>
 #include <memory>
@@ -56,14 +57,15 @@ namespace richengine::model {
   layout.attentionQkNorm = true;
   // No MLX, oQ or GGUF image plan covers the qwen4exp tensor set; packages
   // are packed at installation.
-  layout.packedOnly = true;
   layout.convolutionTaps = kGdnConvolutionTaps;
   layout.maximumContextTokens = kv::kMaximumLogicalTokens;
   layout.layers = 48;
   layout.hiddenSize = 2560;
   layout.vocabularySize = 248320;
-  // qkv 10240 | z 6144 | beta, alpha 96, to whole 64-column tiles.
-  layout.packedGdnWidth = 16512;
+  // qkv 10240 | z 6144 | beta, alpha 96. The compiled Value48 kernels are
+  // instantiated for the 16640-row padded stride (the qwen3_8 affine tile);
+  // rows past the logical segments are padding no kernel reads.
+  layout.packedGdnWidth = 16640;
   layout.packedFullWidth = 13312;
   layout.convolutionDimension = 10240;
   layout.gdnKeyHeads = 16;
@@ -79,8 +81,8 @@ namespace richengine::model {
   layout.maskToken = 248077;
   layout.stopTokens = {248044, 248046};
   // The DFlash2 draft's target_layer_ids.
-  layout.hiddenCaptureLayers = {3, 17, 31, 47};
-  layout.captureLayerCount = 4;
+  layout.hiddenCaptureLayers = {5, 15, 25, 35, 45};
+  layout.captureLayerCount = 5;
   // The QSA attention core: 24 query heads on 2 KV heads of 256, dense and
   // block-list sparse kernels alike (kv::Core::Kv2Group12H256). The kv
   // layout kvLayout() derives also carries the block index plane and
@@ -206,6 +208,8 @@ struct Qwen4ExpLayerExtras final {
 class SparseRowStore;
 class PackedExpertStore;
 class ExpertArena;
+class ExpertStagingPool;
+struct Qwen4ExpExpertStreamAsync;
 
 // The routed experts' streaming configuration and, when
 // RICHENGINE_QWEN4_EXPERT_STREAM is set, the per-layer infrastructure built
@@ -222,6 +226,22 @@ struct Qwen4ExpExpertStreaming final {
   uint64_t arenaBytes = 0;      // per layer
   std::vector<std::shared_ptr<PackedExpertStore>> stores;
   std::vector<std::shared_ptr<ExpertArena>> arenas;
+  // RICHENGINE_QWEN4_EXPERT_COMPACT_NATIVE: compact per-layer weight views
+  // for streamed expert passes only. Their routed metadata is the valid
+  // (unpadded) expert width; their shared planes are load-time compact
+  // repacks. Resident paths keep the layers' original padded weight views.
+  bool compactNative = false;
+  uint32_t compactValidWidth = 0;
+  std::vector<ops::MoeWeights> compactWeights;
+  // RICHENGINE_QWEN4_EXPERT_D1_STAGING or _EXPERT_HORIZON: one bounded host
+  // staging pool shared by every layer. Prediction reads land here in
+  // arena-consumable plane slices; exact demand adopts completed pieces
+  // without queue-position joins and foreground-reads only missing pieces.
+  std::shared_ptr<ExpertStagingPool> stagingPool;
+  // Event/worker state of the decode pipeline (Qwen4Exp.cpp): route-ready
+  // notifications enqueue exact-demand SSD staging while the same command's
+  // resident-hit expert tiles continue on GPU. Null when streaming is off.
+  std::shared_ptr<Qwen4ExpExpertStreamAsync> async;
 };
 
 // The qwen4exp package's weights: the shared record's layers (each its
@@ -231,6 +251,10 @@ struct Qwen4ExpExpertStreaming final {
 struct Qwen4ExpWeights final : TargetModelWeights {
   std::vector<Qwen4ExpLayerExtras> extras;
   Qwen4ExpExpertStreaming expertStreaming;
+  // Lazily materialized expert-arena chunk bytes, counted beside
+  // actualAllocatedBytes in the memory audit's target category.
+  std::shared_ptr<std::atomic<uint64_t>> expertMaterializedBytes =
+      std::make_shared<std::atomic<uint64_t>>(0);
   // The last mix, which feeds the head in place of a final norm.
   Qwen4HyperWeights finalHyper;
   // The PLE table's native rows of pleHeadDimension values. When

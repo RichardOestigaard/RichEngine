@@ -86,6 +86,11 @@ struct StateCacheSnapshot {
   uint64_t promotionsSkipped = 0;
   uint64_t publications = 0;
   uint64_t evictions = 0;
+  // The production cap on RAM copies, zero for unlimited, and the RAM
+  // victims it has selected. Protected copies can hold the cache above it:
+  // the newest resume point, pins, states in use and checkpoints.
+  uint64_t byteCap = 0;
+  uint64_t capEvictions = 0;
   // Blocks unfinished requests resume from, whether a state is still
   // cached there or not, and valid states at such a block that left all
   // the same.
@@ -114,7 +119,7 @@ enum class PersistStatus : uint8_t {
   Started,
   // The tier takes no more of these writes for now; a later step may.
   Busy,
-  // Nothing to keep: the point is gone, or its conversation went on from it.
+  // Nothing to keep: the point is gone or is not an ordinary restore point.
   Unneeded,
   // The tier cannot keep it: its quota holds nothing to give up, or its
   // writes failed.
@@ -147,8 +152,17 @@ public:
 
   // makeRoom gives up disk copies for a state's write the quota refuses. In
   // a persistent tier every write labels its disk copy (CompositeState::label).
-  StateCache(KvCache &kv, CacheRecency &recency, DiskRoom makeRoom, bool persistent)
-      : kv_(kv), recency_(recency), makeRoom_(std::move(makeRoom)), persistent_(persistent) {}
+  // Sparse restore skeleton granularity: one keeper state per interval.
+  static constexpr uint32_t kSparseIntervalTokens = 8192;
+
+  // residentByteCap bounds the RAM copies after each publication or
+  // promotion. Zero is unlimited. The cap evicts only unpinned ordinary
+  // states; the newest resume point, pins, states in use and checkpoints are
+  // protected, so their own growth can hold the total above the cap.
+  StateCache(KvCache &kv, CacheRecency &recency, DiskRoom makeRoom, bool persistent,
+             uint64_t residentByteCap = 0)
+      : kv_(kv), recency_(recency), makeRoom_(std::move(makeRoom)), persistent_(persistent),
+        residentByteCap_(residentByteCap) {}
   StateCache(const StateCache &) = delete;
   StateCache &operator=(const StateCache &) = delete;
 
@@ -184,13 +198,15 @@ public:
                                         bool checkpoint);
   // Publication identity protects replacement states from stale handles.
   [[nodiscard]] StateCheckpoint checkpointState(uint64_t kvBlock) const noexcept;
-  // Ensures this publication is no longer a disposable checkpoint. Returns
-  // false only when the matching checkpoint is pinned; absent, replaced and
-  // upgraded publications already satisfy the postcondition.
+  // Ensures this publication is no longer a disposable rolling checkpoint.
+  // Returns false only when the matching checkpoint is pinned; absent,
+  // replaced, upgraded and branch-reclassified publications already satisfy
+  // the postcondition.
   bool retireCheckpointState(StateCheckpoint checkpoint) noexcept;
-  // Marks a just-published checkpoint as a conversation branch point. It
-  // remains a checkpoint for accounting, disk behavior and restoration, but
-  // reclaims take it before rolling recovery checkpoints.
+  // Marks a checkpoint as a conversation branch point. It remains a
+  // checkpoint for accounting, disk behavior and restoration, but rolling
+  // retirement no longer applies and reclaims take it before rolling recovery
+  // checkpoints.
   void markBranch(uint64_t kvBlock);
   // An unfinished request's conversation resumes from the state at this
   // block, published or yet to be. Until the handle is released that state
@@ -205,11 +221,15 @@ public:
     return uses_.contains(kvBlock);
   }
   // The blocks of the states in use that either tier holds.
-  [[nodiscard]] std::vector<uint64_t> usedStates() const;
+  // States in use, in a buffer reused across admission batches: callers
+  // only read it until the next call.
+  [[nodiscard]] std::span<const uint64_t> usedStatesView() const;
 
   [[nodiscard]] bool contains(uint64_t kvBlock) const noexcept;
   // An ordinary state, in either tier.
   [[nodiscard]] bool ordinary(uint64_t kvBlock) const noexcept;
+  // A disk copy exists, including one whose write is still in flight.
+  [[nodiscard]] bool onDisk(uint64_t kvBlock) const noexcept;
   // The size of the state at this block; zero without one.
   [[nodiscard]] uint64_t bytes(uint64_t kvBlock) const noexcept;
   // A RAM copy exists.
@@ -314,6 +334,19 @@ private:
   // The order's oldest entry, unless keepResumePoint withholds it.
   [[nodiscard]] std::optional<CacheEvictionCandidate>
   oldestOf(const RecencyOrder &order, bool keepResumePoint) const noexcept;
+  // Sparse-history keeper test of ordinaryCandidate().
+  [[nodiscard]] bool ordinaryKeeper(uint64_t kvBlock) const noexcept;
+  // The ordinary candidate after `after` in victim order. Keeper states scan
+  // last (includeKeepers); skipResumePoint leaves the newest publication out
+  // instead of ending the scan at it.
+  [[nodiscard]] std::optional<CacheEvictionCandidate>
+  ordinaryCandidateAfter(std::optional<CacheEvictionCandidate> after,
+                         bool includeKeepers, bool skipResumePoint) const noexcept;
+  // Enforces residentByteCap_ after a RAM copy arrives. Victims follow the
+  // ordinary-state order and use the tier exactly as pressure reclaim does;
+  // if the one write is busy, an unwritten ordinary state is dropped rather
+  // than letting the cache grow past its production bound.
+  void enforceResidentByteCap();
   [[nodiscard]] static const std::shared_ptr<const CompositeState> &
   copy(const Entry &entry) noexcept {
     return entry.ram ? entry.ram : entry.disk;
@@ -364,6 +397,8 @@ private:
   std::function<void()> completion_;
   std::unordered_map<uint64_t, Entry> entries_;
   RecencyOrder ordinary_;
+  // usedStatesView() scratch, reused rather than allocated per call.
+  mutable std::vector<uint64_t> usedScratch_;
   RecencyOrder checkpoints_;
   RecencyOrder branches_;
   RecencyOrder inUse_;
@@ -381,6 +416,8 @@ private:
   uint32_t pinnedEntries_ = 0;
   uint64_t publications_ = 0;
   uint64_t evictions_ = 0;
+  uint64_t residentByteCap_ = 0;
+  uint64_t capEvictions_ = 0;
   uint64_t checkpointEntries_ = 0;
   uint64_t checkpointBytes_ = 0;
   uint64_t checkpointRetirements_ = 0;

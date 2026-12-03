@@ -6,8 +6,10 @@
 #include "metal/MetalBackend.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string_view>
 
@@ -56,6 +58,10 @@ enum class Format : uint32_t { Int8 = 1, BFloat16 = 2, Int4 = 3, Float8E4M3 = 4 
   }
   return "invalid";
 }
+
+// A page-table slot outside a sliding window. Kernels never read it; the
+// host table writer encodes it as a zero entry.
+inline constexpr uint32_t kAbsentPage = std::numeric_limits<uint32_t>::max();
 
 [[nodiscard]] constexpr std::string_view storageFormatName(Format format) noexcept {
   switch (format) {
@@ -195,10 +201,10 @@ struct Layout final {
   uint32_t altHeadDimension = 0;
   uint64_t altLayerMask = 0;
   // The trailing context window the split kernels mask to (the sliding
-  // layers' window in tokens); zero is full causal attention. Storage
-  // geometry ignores it — a windowed layer's pages are page-identical to a
-  // full layer's — so it travels on the per-layer layout the attention
-  // dispatches take, not on the pool's.
+  // layers' window in tokens); zero is full causal attention. On the pool
+  // layout it also names the storage window once windowedLayers is set; the
+  // per-layer layout the attention dispatches take still carries it for
+  // masking.
   uint32_t windowTokens = 0;
   // The declared attention kernels: attentionCore for the primary geometry,
   // altAttentionCore for the altLayerMask layers (Gemma 4's globals).
@@ -232,6 +238,13 @@ struct Layout final {
   // attention — the _duo kernels only ever run when a plan selects them.
   DuoPolicy duo{};
 
+  // The attention ordinals whose K/V belongs to a sliding-window component
+  // rather than the full-history base component, bit l for attention ordinal
+  // l. Zero keeps the present linear storage: every layer of every block
+  // shares one physical page. The packed-window geometry below is metadata
+  // until the cache and encoder materialize per-component page tables.
+  uint64_t windowedLayers = 0;
+
   [[nodiscard]] constexpr bool isAltLayer(uint32_t layer) const noexcept {
     return layer < 64 && ((altLayerMask >> layer) & 1);
   }
@@ -263,6 +276,79 @@ struct Layout final {
     return altKvHeads && altHeadDimension && attentionLayers <= 64 &&
            !(altLayerMask >> attentionLayers);
   }
+  // Whether an attention ordinal belongs to the sliding-window component.
+  [[nodiscard]] constexpr bool windowed(uint32_t layer) const noexcept {
+    return layer < 64 && ((windowedLayers >> layer) & 1);
+  }
+  [[nodiscard]] constexpr uint32_t windowedLayerCount() const noexcept {
+    return static_cast<uint32_t>(std::popcount(windowedLayers));
+  }
+  // A packed window page has one slot per full-history layer. Full layers
+  // occupy the base unit's slots in attention order; windowed layers are
+  // packed after them in attention order and span one or more window-unit
+  // pages. These functions describe ownership geometry only until packed
+  // storage is enabled; bytesPerModelPage intentionally keeps the current
+  // linear layout.
+  [[nodiscard]] constexpr uint32_t pageSlots() const noexcept {
+    return attentionLayers - windowedLayerCount();
+  }
+  [[nodiscard]] constexpr uint32_t windowUnitPages() const noexcept {
+    const uint32_t slots = pageSlots();
+    const uint32_t windowed = windowedLayerCount();
+    return windowed && slots ? (windowed + slots - 1) / slots : 0;
+  }
+  [[nodiscard]] constexpr uint32_t blockPages() const noexcept {
+    return 1 + windowUnitPages();
+  }
+  [[nodiscard]] constexpr uint32_t windowPages() const noexcept {
+    return windowTokens ? (windowTokens + kPageTokens - 1) / kPageTokens : 0;
+  }
+  // Dense region order: full-history layers first, then windowed layers,
+  // each in attention-ordinal order. Dividing by pageSlots yields the
+  // component page; the remainder is the layer's slot in that page.
+  [[nodiscard]] constexpr uint32_t region(uint32_t layer) const noexcept {
+    const uint64_t below = layer < 64
+        ? windowedLayers & ((uint64_t{1} << layer) - 1)
+        : windowedLayers;
+    const uint32_t windowedBelow =
+        static_cast<uint32_t>(std::popcount(below));
+    return windowed(layer) ? pageSlots() + windowedBelow
+                           : layer - windowedBelow;
+  }
+  [[nodiscard]] constexpr uint32_t blockPage(uint32_t layer) const noexcept {
+    return pageSlots() ? region(layer) / pageSlots() : 0;
+  }
+  [[nodiscard]] constexpr uint32_t slot(uint32_t layer) const noexcept {
+    return pageSlots() ? region(layer) % pageSlots() : 0;
+  }
+  // The prototype's narrow storage contract. LFM3 satisfies it: uniform K/V
+  // geometry across attention kinds, no sparse index plane, and at least one
+  // full-history layer. Heterogeneous slots need per-kind slot sizing and
+  // are deliberately out of scope for the first prototype.
+  [[nodiscard]] constexpr bool packedWindowGeometryValid() const noexcept {
+    if (!windowTokens || !windowedLayers || !pageSlots() || indexDimension)
+      return false;
+    if (attentionLayers >= 64 || (windowedLayers >> attentionLayers))
+      return false;
+    if (!windowUnitPages() || windowedLayerCount() >= attentionLayers)
+      return false;
+    const uint64_t bytes = bytesPerLayerPageAt(0);
+    for (uint32_t layer = 1; layer < attentionLayers; ++layer)
+      if (bytesPerLayerPageAt(layer) != bytes)
+        return false;
+    return true;
+  }
+  // The bytes a packed physical page holds: pageSlots uniform layer slots,
+  // independent of whether the page belongs to a base or window unit.
+  [[nodiscard]] constexpr uint64_t packedWindowBytesPerPage() const noexcept {
+    return uint64_t{pageSlots()} * bytesPerLayerPageAt(0);
+  }
+  // The bytes one physical page of this storage layout holds. Linear layouts
+  // hold every layer; packed-window layouts hold pageSlots layer slots.
+  [[nodiscard]] constexpr uint64_t storageBytesPerPage() const noexcept {
+    return windowedLayers ? packedWindowBytesPerPage() : bytesPerModelPage();
+  }
+
   [[nodiscard]] constexpr bool quantized() const noexcept {
     return format != Format::BFloat16;
   }
@@ -355,7 +441,7 @@ struct Layout final {
       // A layer's region is (data + scales) * 2 for keys and values; align
       // each geometry's regions, not just the primary's.
       const uint32_t altLayer =
-          static_cast<uint32_t>(__builtin_ctzll(altLayerMask));
+          static_cast<uint32_t>(std::countr_zero(altLayerMask));
       const uint64_t altData = dataBytesPerLayerPageAt(altLayer);
       const uint64_t altScale = scaleBytesPerLayerPageAt(altLayer);
       pages = detail::lcm(pages, detail::pagesForAlignedRegion(altData));
@@ -372,7 +458,7 @@ struct Layout final {
   // times the allocation target; a unit larger than that is an extent on its
   // own. These are the smallest and the largest sizes.
   [[nodiscard]] constexpr uint32_t minimumExtentPages() const noexcept {
-    const uint64_t unit = uint64_t{extentAlignmentPages()} * bytesPerModelPage();
+    const uint64_t unit = uint64_t{extentAlignmentPages()} * storageBytesPerPage();
     if (!unit)
       return 0;
     const uint64_t units =
@@ -380,7 +466,7 @@ struct Layout final {
     return static_cast<uint32_t>(units * extentAlignmentPages());
   }
   [[nodiscard]] constexpr uint32_t maximumExtentPages() const noexcept {
-    const uint64_t unit = uint64_t{extentAlignmentPages()} * bytesPerModelPage();
+    const uint64_t unit = uint64_t{extentAlignmentPages()} * storageBytesPerPage();
     if (!unit)
       return 0;
     const uint64_t units = kAllocationExtentTargetBytes * 3 / 2 / unit;
@@ -401,7 +487,7 @@ struct Layout final {
     const uint64_t largest = std::min<uint64_t>(maximumExtentPages(), pages);
     uint64_t best = 0, bestLeft = 0, bestDistance = 0;
     for (uint64_t extent = smallest; extent <= largest; extent += step) {
-      const uint64_t bytes = extent * bytesPerModelPage();
+      const uint64_t bytes = extent * storageBytesPerPage();
       const uint64_t distance = bytes > kAllocationExtentTargetBytes
                                     ? bytes - kAllocationExtentTargetBytes
                                     : kAllocationExtentTargetBytes - bytes;

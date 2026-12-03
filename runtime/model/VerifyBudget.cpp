@@ -15,9 +15,13 @@ constexpr uint32_t kIterations = 16;
 // Qwen3.8-Flash-Next (resident and with 12 GB of experts) and Qwen3.6-35B-A3B
 // (resident and with 4 GB) at its eight-row block; our blocks run sixteen
 // rows, so the last segment extends the measured 4->8 slope linearly to the
-// new maximum and the shape renormalizes on it. The online fit replaces the
-// seed after a lane count's first cycles.
-constexpr std::array<std::array<double, 5>, VerifyBudget::kLanes> kSeed{{
+// new maximum and the shape renormalizes on it. The shapes are normalized
+// within each lane count, not comparable across lane counts, so a wider
+// batch uses the widest measured shape until its own cycles fit rather than
+// an invented lane five-to-eight curve. The online fit replaces the seed
+// after a lane count's first cycles.
+constexpr uint32_t kMeasuredLanes = 4;
+constexpr std::array<std::array<double, 5>, kMeasuredLanes> kSeed{{
     {0.462, 0.531, 0.654, 0.769, 1.0},
     {0.329, 0.382, 0.487, 0.658, 1.0},
     {0.281, 0.325, 0.438, 0.625, 1.0},
@@ -86,7 +90,7 @@ double VerifyBudget::seed(uint32_t lanes, uint32_t rows) {
     throw std::invalid_argument("invalid verify budget rows");
   const double perLane = double(rows) / lanes;
   const std::array<double, 5> knots{1.0, 2.0, 4.0, 8.0, 16.0};
-  const std::array<double, 5> &shape = kSeed[lanes - 1];
+  const std::array<double, 5> &shape = kSeed[std::min(lanes, kMeasuredLanes) - 1];
   uint32_t upper = 1;
   while (upper < 4 && perLane > knots[upper])
     ++upper;

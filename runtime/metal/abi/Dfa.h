@@ -29,6 +29,29 @@
 // per lane in the walk parameters.
 #define RICHENGINE_DFA_EOS_TOKENS 8u
 
+// One DFA lane's sidecar layout, shared byte-for-byte by the host upload and
+// the walk kernels: the accepting bitset first, then the marker mask and the
+// u16 termination-cost table at four-byte-aligned offsets. Keeping these
+// small per-lane sections in one buffer lets the width-8 ABI bind every lane
+// within Metal's 0..30 buffer-index range; the large transition table stays
+// in its own per-lane buffer.
+inline constexpr uint64_t richengine_dfa_align4(uint64_t value) {
+  return (value + 3u) & ~uint64_t{3u};
+}
+
+inline constexpr uint64_t richengine_dfa_marker_offset(uint32_t states) {
+  return richengine_dfa_align4((states + 7u) / 8u);
+}
+
+inline constexpr uint64_t richengine_dfa_cost_offset(uint32_t states) {
+  return richengine_dfa_marker_offset(states) + uint64_t{states} * 32u;
+}
+
+inline constexpr uint64_t richengine_dfa_sidecar_bytes(uint32_t states) {
+  return richengine_dfa_align4(richengine_dfa_cost_offset(states) +
+                               uint64_t{states} * 2u);
+}
+
 // Per state lane, the next round's forced-token span the commit-stage DFA
 // kernels derive on-device (decode_dfa_forced_bytes/_tokens): bytes holds
 // the single-live-byte chain followed from the post-commit state, token_ids

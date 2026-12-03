@@ -21,6 +21,7 @@
 #include "model/WeightStore.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/Embedding.hpp"
+#include "ops/LaneBindings.hpp"
 #include "ops/RowCopy.hpp"
 #include "ops/KernelNames.hpp"
 
@@ -50,7 +51,7 @@ constexpr uint32_t kDecodeTileRows = 8;
 
 WeightFile mtpFile(const NemotronMtpDraftFiles &files) {
   if (const auto *checkpoint =
-          std::get_if<std::reference_wrapper<NemotronMtpCheckpointLoader>>(&files))
+          std::get_if<std::reference_wrapper<DraftCheckpointLoader>>(&files))
     return checkpoint->get().mtp();
   return std::get<PackedNemotronMtpFiles>(files).mtp();
 }
@@ -154,6 +155,7 @@ void NemotronMtpDraft::addDecode(
     metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
     const ops::Projection &vocabularyProjection,
     std::span<const uint32_t> cacheLengths,
+    const metal::MetalBuffer & /*devicePack*/,
     std::span<const uint32_t> passLimits) const {
   const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
   const DFlashDraftLayout &layout = weights_.layout;
@@ -254,10 +256,12 @@ void NemotronMtpDraft::addDecode(
                                  kHidden, 1);
       if (!pass) {
         // Source 1 reads the lane's anchor row — every row is the a0
-        // slot on a one-row dispatch, so the anchor binds four times.
-        graph.add("nmtp_ehtoken",
-                  {eh, embedNormed, weights_.hnorm.buffer, anchor, anchor,
-                   anchor, anchor, eh},
+        // slot on a one-row dispatch, so the anchor binds every lane slot.
+        metal::BufferList ehBindings = {eh, embedNormed,
+                                                      weights_.hnorm.buffer};
+        ops::appendLaneRepeat(ehBindings, anchor);
+        ehBindings.push_back(eh);
+        graph.add("nmtp_ehtoken", ehBindings,
                   NmtpEhTokenParams{kHidden, 1, 1, 0,
                                     weights_.hnorm.rmsEpsilon},
                   {1, 1, 1}, {1024, 1, 1});
@@ -313,26 +317,20 @@ void NemotronMtpDraft::addDecode(
       kvParams.mode = 0;
       kvParams.posStride = stride;
       kvParams.pass = pass;
-      graph.add("nmtp_kv_store",
-                {keys, values, positions, positions,
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentValues[0][lane],
-                 buffers.persistentValues[0][lane],
-                 buffers.persistentValues[0][lane],
-                 buffers.persistentValues[0][lane]},
+      // One lane's ring rows per dispatch: the batch index never leaves
+      // zero, so its key and value rings repeat across every lane slot.
+      metal::BufferList kvBindings = {keys, values, positions,
+                                                    positions};
+      ops::appendLaneRepeat(kvBindings, buffers.persistentKeys[0][lane]);
+      ops::appendLaneRepeat(kvBindings, buffers.persistentValues[0][lane]);
+      graph.add("nmtp_kv_store", kvBindings,
                 kvParams, {1, uint32_t{kvParams.kvHeads}, 1}, {32, 1, 1});
-      graph.add("mtp_attention",
-                {queries, buffers.persistentKeys[0][lane],
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentValues[0][lane],
-                 buffers.persistentValues[0][lane],
-                 buffers.persistentValues[0][lane],
-                 buffers.persistentValues[0][lane], positions, attention},
+      metal::BufferList attentionBindings = {queries};
+      ops::appendLaneRepeat(attentionBindings, buffers.persistentKeys[0][lane]);
+      ops::appendLaneRepeat(attentionBindings, buffers.persistentValues[0][lane]);
+      attentionBindings.insert(attentionBindings.end(),
+                               {positions, attention});
+      graph.add("mtp_attention", attentionBindings,
                 MtpAttentionParams{
                     1, layout.attentionSize / layout.attentionHeadDimension,
                     kvParams.kvHeads, kvParams.headDim, ring, stride, pass},
@@ -461,15 +459,18 @@ void NemotronMtpDraft::addContextCommit(
                       buffers.mtp.embed, rows);
   ops::Normalization::addRms(graph, buffers.mtp.embed, weights_.enorm,
                              buffers.mtp.embedNormed, kHidden, rows);
-  // Anchors for lanes beyond the batch alias lane 0: the kernel only
+  // Anchors for lanes beyond the batch pad lane 0's: the kernel only
   // reads a row's own lane, so the extra bindings are never touched.
-  const auto anchor = [&](uint32_t lane) {
-    return buffers.mtpAnchors[std::min(lane, lanes - 1)];
-  };
-  graph.add("nmtp_ehtoken",
-            {buffers.capturedTargetHidden, buffers.mtp.embedNormed,
-             weights_.hnorm.buffer, anchor(0), anchor(1), anchor(2),
-             anchor(3), buffers.mtp.eh},
+  std::vector<metal::MetalBuffer> liveAnchors;
+  liveAnchors.reserve(lanes);
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    liveAnchors.push_back(buffers.mtpAnchors[lane]);
+  metal::BufferList ehBindings =
+      {buffers.capturedTargetHidden, buffers.mtp.embedNormed,
+       weights_.hnorm.buffer};
+  ops::appendLaneBindings(ehBindings, liveAnchors);
+  ehBindings.push_back(buffers.mtp.eh);
+  graph.add("nmtp_ehtoken", ehBindings,
             NmtpEhTokenParams{kHidden, rows, 0, 0,
                               weights_.hnorm.rmsEpsilon},
             {rows, 1, 1}, {1024, 1, 1});
@@ -506,19 +507,19 @@ void NemotronMtpDraft::addContextCommit(
   kv.mode = 1;
   kv.stride = stride;
   std::copy_n(startPositions.begin(), lanes, kv.startPositions);
-  graph.add("nmtp_kv_store",
-            {buffers.mtp.keys, buffers.mtp.values,
-             buffers.retainedCounts, buffers.retainedCounts,
-             buffers.persistentKeys[0][0], buffers.persistentKeys[0][1],
-             buffers.persistentKeys[0][2], buffers.persistentKeys[0][3],
-             buffers.persistentValues[0][0], buffers.persistentValues[0][1],
-             buffers.persistentValues[0][2], buffers.persistentValues[0][3]},
+  metal::BufferList kvBindings =
+      {buffers.mtp.keys, buffers.mtp.values,
+       buffers.retainedCounts, buffers.retainedCounts};
+  ops::appendLaneBindings(kvBindings, buffers.persistentKeys[0]);
+  ops::appendLaneBindings(kvBindings, buffers.persistentValues[0]);
+  graph.add("nmtp_kv_store", kvBindings,
             kv, {rows, uint32_t{kv.kvHeads}, 1}, {32, 1, 1});
   // The pass-0 anchor of the next decode: each lane's last retained
   // capture row.
-  graph.add("mtp_anchor_commit",
-            {buffers.capturedTargetHidden, buffers.retainedCounts,
-             anchor(0), anchor(1), anchor(2), anchor(3)},
+  metal::BufferList anchorBindings =
+      {buffers.capturedTargetHidden, buffers.retainedCounts};
+  ops::appendLaneBindings(anchorBindings, liveAnchors);
+  graph.add("mtp_anchor_commit", anchorBindings,
             MtpAnchorParams{kHidden, stride, lanes},
             {lanes, 1, 1}, {256, 1, 1});
 }
@@ -554,9 +555,11 @@ void NemotronMtpDraft::addContextPrefill(
           buffers.capturedTargetHidden,
           uint64_t{rowBase} * kHidden * sizeof(uint16_t),
           uint64_t{rows} * kHidden * sizeof(uint16_t));
-      graph.add("nmtp_ehtoken",
-                {captured, buffers.mtp.embedNormed, weights_.hnorm.buffer,
-                 captured, captured, captured, captured, buffers.mtp.eh},
+      metal::BufferList ehBindings =
+          {captured, buffers.mtp.embedNormed, weights_.hnorm.buffer};
+      ops::appendLaneRepeat(ehBindings, captured);
+      ehBindings.push_back(buffers.mtp.eh);
+      graph.add("nmtp_ehtoken", ehBindings,
                 NmtpEhTokenParams{kHidden, rows, 0, 0,
                                   weights_.hnorm.rmsEpsilon},
                 {rows, 1, 1}, {1024, 1, 1});

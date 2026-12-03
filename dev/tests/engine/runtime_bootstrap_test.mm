@@ -20,6 +20,7 @@
 #include <iostream>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <sstream>
 #include <stdexcept>
@@ -35,6 +36,17 @@ using namespace richengine::engine;
 namespace runtime = richengine::engine;
 
 using richengine::test::require;
+
+constexpr uint32_t physicalWidth = model::ExecutionLimits::maximumBatchWidth;
+constexpr int compositeWarmupStep = static_cast<int>(physicalWidth) + 1;
+
+std::vector<int> expectedWarmupCalls(uint32_t width) {
+  std::vector<int> expected{0};
+  for (uint32_t decode = 1; decode <= width; ++decode)
+    expected.push_back(static_cast<int>(decode));
+  expected.push_back(compositeWarmupStep);
+  return expected;
+}
 
 class TemporaryModelRoot final {
 public:
@@ -319,8 +331,12 @@ void testSourceModelConfigs() {
   };
   const SourceModel source;
   const model::ModelDescriptor descriptor = inspect(source);
+  model::DFlashDraftLayout expectedDraft;
+  expectedDraft.blockSize = 8;
+  expectedDraft.headCore = ops::DraftHeadCore::Q32K8D128;
+  expectedDraft.contextCore = ops::DraftContextCore::Hidden5120;
   require(descriptor.name == "Qwen3.8-27B" && descriptor.targetSource == model::TargetSource::Mlx &&
-              !descriptor.hasVision() && descriptor.draft == model::DFlashDraftLayout{},
+              !descriptor.hasVision() && descriptor.draft == expectedDraft,
           "an MLX Qwen3.8-27B made another descriptor");
   static_cast<void>(inspect(source.with(&SourceModel::config, R"("rope_theta":10000000)", R"("rope_theta":1e7)")
                                 .with(&SourceModel::draft, R"("block_size":8)", R"("block_size":8.0)")));
@@ -509,7 +525,7 @@ public:
     return warmup(static_cast<int>(width));
   }
   model::WarmupStepResult warmupCompositeStateRestore() override {
-    return warmup(5);
+    return warmup(compositeWarmupStep);
   }
   model::ModelMemoryActual actualRuntimeMemory() const override {
     return {1, 1};
@@ -539,12 +555,13 @@ private:
 
 class Harness final {
 public:
-  explicit Harness(int throwingStep = -1, bool failReadyWrite = false)
+  explicit Harness(int throwingStep = -1, bool failReadyWrite = false,
+                   uint32_t admissionWidth = 0)
       : backing_(16, 4096, 4), pool_(backing_, 16),
         resources_(pool_, nullptr, nullptr),
         executor_(throwingStep),
         loop_(
-            loopConfig(), resources_, executor_,
+            loopConfig(admissionWidth), resources_, executor_,
             [this, failReadyWrite](std::span<const uint8_t> bytes) {
               if (failReadyWrite) {
                 throw std::runtime_error("injected output failure");
@@ -560,9 +577,10 @@ public:
   const std::vector<uint8_t> &output() const noexcept { return output_; }
 
 private:
-  static engine::NativeLoopConfig loopConfig() {
+  static engine::NativeLoopConfig loopConfig(uint32_t admissionWidth) {
     engine::NativeLoopConfig config;
     config.engine.maxContext = 1024;
+    config.engine.maxBatchWidth = admissionWidth;
     return config;
   }
 
@@ -585,8 +603,8 @@ void testAllNativeWarmupsPrecedeReady() {
   require(report.stage == RuntimeBootstrapStage::Ready && report.memoryAudit.valid &&
               harness.loop().ready() && !harness.output().empty(),
           "successful native bootstrap was incomplete");
-  require(harness.executor().calls == std::vector<int>({0, 1, 2, 3, 4, 5}),
-          "bootstrap did not warm fixed prefill and B1/B2/B3/B4 in order");
+  require(harness.executor().calls == expectedWarmupCalls(physicalWidth),
+          "bootstrap did not warm fixed prefill and every physical decode width in order");
   require(harness.executor().lastPrefillRows == model::ExecutionLimits::prefillTokenBudget,
           "bootstrap memory warmup did not explicitly use maximum prefill rows");
   require(report.warmup.decodeBatches[2] == WarmupStepStatus::Complete,
@@ -599,21 +617,21 @@ RuntimeBootstrapReport warmup(Harness &harness, const EngineMemoryPlan &plan) {
       harness.loop());
 }
 
-void requireReadyWithoutReducingConcurrency(
-    Harness &harness, const RuntimeBootstrapReport &report) {
+void requireReadyAtWidth(Harness &harness, const RuntimeBootstrapReport &report,
+                         uint32_t width) {
   require(report.stage == RuntimeBootstrapStage::Ready && report.memoryAudit.valid &&
               harness.loop().ready(),
-          "memory-limited warmup did not become ready");
+          "capped warmup did not become ready");
   const auto events = protocol::peer::decodeEvents(harness.output());
   require(events.size() == 1, "bootstrap did not emit one complete Ready frame");
   const auto *ready = std::get_if<protocol::ReadyEvent>(&events.front());
-  require(ready && ready->maxConcurrentRequests == 4,
-          "startup budget permanently reduced the advertised concurrency");
+  require(ready && ready->maxConcurrentRequests == width,
+          "Ready did not advertise the resolved admission width");
 }
 
-void testBudgetLimitedWarmupKeepsRuntimeConcurrency() {
+void testBudgetLimitedWarmupNarrowsRuntimeConcurrency() {
   const auto complete = memoryPlan().breakdown();
-  for (uint32_t width : {1U, 2U, 3U}) {
+  for (uint32_t width = 1; width < physicalWidth; ++width) {
     // Enough for the requested lanes' state and the KV runway, with less
     // than one more lane's state to spare. This is a valid single-lane plan.
     const uint64_t ceiling = complete.minimumRequiredBytes +
@@ -622,42 +640,60 @@ void testBudgetLimitedWarmupKeepsRuntimeConcurrency() {
     const EngineMemoryPlan plan = test::requireMemoryPlan(
         device(), test::modelMemoryProfile(2 * kGiB, 1 * kGiB, 1 * kGiB),
         ceiling);
-    Harness harness;
+    require(affordableBatchWidth(plan.breakdown()) == width,
+            "memory affordability did not resolve the test width");
+    Harness harness(-1, false, width);
     const auto report = warmup(harness, plan);
-    requireReadyWithoutReducingConcurrency(harness, report);
-    std::vector<int> expected{0};
-    for (uint32_t lane = 1; lane <= width; ++lane)
-      expected.push_back(static_cast<int>(lane));
-    expected.push_back(5);
-    require(harness.executor().calls == expected,
-            "warmup attempted a decode width that cannot fit the plan");
+    requireReadyAtWidth(harness, report, width);
+    require(harness.executor().calls == expectedWarmupCalls(width),
+            "warmup attempted a decode width outside the admission cap");
     for (uint32_t lane = 0; lane < report.warmup.decodeBatches.size(); ++lane) {
       require(report.warmup.decodeBatches[lane] ==
                   (lane < width ? WarmupStepStatus::Complete
-                                : WarmupStepStatus::MemoryLimited),
-              "budget-skipped decode was reported as measured or pending");
+                                : WarmupStepStatus::Pending),
+              "a width outside the admission cap was not left pending");
     }
+  }
+}
+
+void testConfiguredAdmissionWidthCapsWarmupAndReady() {
+  const EngineMemoryPlan plan = memoryPlan();
+  constexpr uint32_t width = 2;
+  Harness harness(-1, false, width);
+  const auto report = warmup(harness, plan);
+  requireReadyAtWidth(harness, report, width);
+  require(harness.executor().calls == expectedWarmupCalls(width),
+          "a configured admission cap did not bound the warmup ladder");
+  for (uint32_t lane = 0; lane < report.warmup.decodeBatches.size(); ++lane) {
+    require(report.warmup.decodeBatches[lane] ==
+                (lane < width ? WarmupStepStatus::Complete
+                              : WarmupStepStatus::Pending),
+            "a capped warmup width was reported as memory-limited");
   }
 }
 
 void testOptionalAllocationFailuresAreMemoryLimited() {
   const EngineMemoryPlan plan = memoryPlan();
-  for (int deniedWidth : {-1, 2, 3, 4}) {
+  std::vector<int> deniedWidths{-1};
+  for (uint32_t width = 2; width <= physicalWidth; ++width)
+    deniedWidths.push_back(static_cast<int>(width));
+  for (int deniedWidth : deniedWidths) {
     for (bool denyRestore : {false, true}) {
       Harness harness;
       harness.executor().warmupHook = [&](int step, model::WarmupStepResult &) {
-        if (step == deniedWidth || (step == 5 && denyRestore))
+        if (step == deniedWidth || (step == compositeWarmupStep && denyRestore))
           throw metal::MetalAllocationError("injected allocation denial");
       };
       const auto report = warmup(harness, plan);
-      requireReadyWithoutReducingConcurrency(harness, report);
-      const uint32_t completedWidth = deniedWidth < 0 ? 4 : deniedWidth - 1;
+      requireReadyAtWidth(harness, report, physicalWidth);
+      const uint32_t completedWidth =
+          deniedWidth < 0 ? physicalWidth : uint32_t(deniedWidth - 1);
       std::vector<int> expected{0};
       for (uint32_t width = 1; width <= completedWidth; ++width)
         expected.push_back(static_cast<int>(width));
       if (deniedWidth >= 0)
         expected.push_back(deniedWidth);
-      expected.push_back(5);
+      expected.push_back(compositeWarmupStep);
       require(harness.executor().calls == expected,
               "bootstrap retried wider batches after allocation denial");
       for (uint32_t lane = 0; lane < report.warmup.decodeBatches.size(); ++lane) {
@@ -750,21 +786,24 @@ void testWarmupErrorsCannotMasqueradeAsMemoryLimits() {
   enum class Failure {
     Allocation, Backend, General, ZeroTime, InfiniteTime, NanTime
   };
-  constexpr RuntimeBootstrapStage stages[] = {
-      RuntimeBootstrapStage::MaximumPrefill,
-      RuntimeBootstrapStage::DecodeWarmup,
-      RuntimeBootstrapStage::DecodeWarmup,
-      RuntimeBootstrapStage::DecodeWarmup,
-      RuntimeBootstrapStage::DecodeWarmup,
-      RuntimeBootstrapStage::CompositeStateRestore,
-  };
+  std::vector<int> steps{0};
+  std::vector<RuntimeBootstrapStage> stages{
+      RuntimeBootstrapStage::MaximumPrefill};
+  for (uint32_t width = 1; width <= physicalWidth; ++width) {
+    steps.push_back(static_cast<int>(width));
+    stages.push_back(RuntimeBootstrapStage::DecodeWarmup);
+  }
+  steps.push_back(compositeWarmupStep);
+  stages.push_back(RuntimeBootstrapStage::CompositeStateRestore);
   const EngineMemoryPlan plan = memoryPlan();
-  for (int step = 0; step < 6; ++step) {
+  for (size_t stepIndex = 0; stepIndex < steps.size(); ++stepIndex) {
+    const int step = steps[stepIndex];
     for (Failure failure : {Failure::Allocation, Failure::Backend,
                             Failure::General, Failure::ZeroTime,
                             Failure::InfiniteTime, Failure::NanTime}) {
       if (failure == Failure::Allocation &&
-          (step == 2 || step == 3 || step == 4 || step == 5))
+          ((step >= 2 && step <= static_cast<int>(physicalWidth)) ||
+           step == compositeWarmupStep))
         continue; // Only these paths may skip a real allocation refusal.
       Harness harness;
       harness.executor().warmupHook =
@@ -793,7 +832,7 @@ void testWarmupErrorsCannotMasqueradeAsMemoryLimits() {
         static_cast<void>(warmup(harness, plan));
         throw std::runtime_error("invalid warmup announced ready");
       } catch (const RuntimeBootstrapError &error) {
-        require(error.report().stage == stages[step] &&
+        require(error.report().stage == stages[stepIndex] &&
                     (failure == Failure::Allocation ||
                      error.report().resourceFailure == RuntimeResourceFailure::Other) &&
                     !harness.loop().ready() &&
@@ -884,6 +923,65 @@ void testStartupRetryWindowOpensAtFirstFailure() {
   }
 }
 
+class ScopedBatchWidthEnv final {
+public:
+  explicit ScopedBatchWidthEnv(const char *value) {
+    if (const char *existing = std::getenv("RICHENGINE_MAX_BATCH_WIDTH"))
+      previous_ = existing;
+    if (value)
+      setenv("RICHENGINE_MAX_BATCH_WIDTH", value, 1);
+    else
+      unsetenv("RICHENGINE_MAX_BATCH_WIDTH");
+  }
+  ~ScopedBatchWidthEnv() {
+    if (previous_)
+      setenv("RICHENGINE_MAX_BATCH_WIDTH", previous_->c_str(), 1);
+    else
+      unsetenv("RICHENGINE_MAX_BATCH_WIDTH");
+  }
+
+private:
+  std::optional<std::string> previous_;
+};
+
+void testBatchWidthResolutionPrecedenceAndClamps() {
+  const EngineMemoryPlan plan = memoryPlan();
+  const EngineMemoryBreakdown &budget = plan.breakdown();
+  {
+    const ScopedBatchWidthEnv unset(nullptr);
+    const uint32_t automatic = affordableBatchWidth(budget);
+    require(resolveMaximumBatchWidth(0, budget) == automatic &&
+                resolveMaximumBatchWidth(2, budget) == 2 &&
+                resolveMaximumBatchWidth(physicalWidth + 99, budget) ==
+                    physicalWidth,
+            "configured or automatic admission width resolved incorrectly");
+  }
+  {
+    const ScopedBatchWidthEnv narrow("1");
+    require(resolveMaximumBatchWidth(3, budget) == 1,
+            "the environment did not override the configured width");
+  }
+  {
+    const ScopedBatchWidthEnv wide("999999");
+    require(resolveMaximumBatchWidth(0, budget) == physicalWidth,
+            "a wide environment override did not clamp to the ABI width");
+  }
+  for (const char *invalid : {"", "0", "abc", "2x"}) {
+    const ScopedBatchWidthEnv ignored(invalid);
+    require(resolveMaximumBatchWidth(2, budget) == 2,
+            "an invalid environment override did not fall back to config");
+  }
+
+  EngineMemoryBreakdown narrow = budget;
+  const uint64_t runway =
+      kvRunwayPages(narrow.kvExtentPages) * narrow.kvPageBytes;
+  narrow.dynamicBudgetBytes = runway + 2 * narrow.laneStateBytes +
+                              narrow.laneStateBytes / 2;
+  const ScopedBatchWidthEnv unset(nullptr);
+  require(resolveMaximumBatchWidth(0, narrow) == 2,
+          "automatic admission width did not follow memory affordability");
+}
+
 // The disk tier suggestion follows the plan within the host's headroom
 // beyond its reserve and the warning margin; a host with no more than those
 // holds nothing.
@@ -910,8 +1008,12 @@ void testProtocolLimitsFollowTheModel() {
   model::ModelCapabilities capabilities;
   capabilities.vocabularySize = 248320;
   const protocol::ProtocolLimits limits = protocolLimitsFor(capabilities, 4096);
-  require(limits.maxMaskWords == 7760 * 9 && limits.maxSimulationTokens == 8 &&
-              limits.maxTokenBatch == 9 && limits.maxPromptTokens == 4096 &&
+  require(limits.maxMaskWords ==
+                  model::maskWordsPerToken(capabilities.vocabularySize) *
+                      (model::ExecutionLimits::draftQueryRows + 1) &&
+              limits.maxSimulationTokens == model::ExecutionLimits::draftQueryRows &&
+              limits.maxTokenBatch == model::ExecutionLimits::maximumStepTokens &&
+              limits.maxPromptTokens == 4096 &&
               limits.maxLogicalOutputTokens == 4096,
           "the protocol limits do not follow the model and the served context");
 }
@@ -926,7 +1028,8 @@ int main() {
     testSourceModelConfigs();
     testRuntimeCacheIdentityReportsTheLoadedModel();
     testAllNativeWarmupsPrecedeReady();
-    testBudgetLimitedWarmupKeepsRuntimeConcurrency();
+    testBudgetLimitedWarmupNarrowsRuntimeConcurrency();
+    testConfiguredAdmissionWidthCapsWarmupAndReady();
     testOptionalAllocationFailuresAreMemoryLimited();
     testResourceFailureClassificationSurvivesBootstrap();
     testRequiredWarmupPreservesAllocationFailure();
@@ -934,6 +1037,7 @@ int main() {
     testWarmupErrorsCannotMasqueradeAsMemoryLimits();
     testExceptionsMemoryAndReadyWriteAreFailClosed();
     testStartupRetryWindowOpensAtFirstFailure();
+    testBatchWidthResolutionPrecedenceAndClamps();
     testMemoryMayNotHoldBeyondHostHeadroom();
     testProtocolLimitsFollowTheModel();
     std::cout << "native bootstrap tests passed\n";

@@ -9,7 +9,7 @@ from dataclasses import replace
 from server import protocol as wire
 
 _HEADER = struct.Struct("<4sHHHHQI")
-_REQUEST = struct.Struct("<QBBQQIIIIffIffffQBIIIII")
+_REQUEST = struct.Struct("<QBBQQIIIIffIffffQBIIIIII")
 _IMAGE_SPAN = struct.Struct("<IIIIQQI")
 _AUDIO_SPAN = struct.Struct("<IIIQQ")
 _MASK_RESPONSE = struct.Struct("<QQI")
@@ -172,6 +172,7 @@ def _decode_request(payload: bytes) -> wire.RequestFrame:
         flags,
         shared_prefix_tokens,
         branch_boundary_tokens,
+        sparse_count,
     ) = _REQUEST.unpack_from(payload)
     offset = _REQUEST.size
     prompt = _words(payload, offset, prompt_count)
@@ -195,7 +196,10 @@ def _decode_request(payload: bytes) -> wire.RequestFrame:
     offset += pixel_bytes
     mel_bytes = sum(span.mel_bytes for span in audios)
     mel = bytes(payload[offset : offset + mel_bytes])
-    scores = _words(payload, offset + mel_bytes, score_count)
+    offset += mel_bytes
+    sparse = _words(payload, offset, sparse_count)
+    offset += 4 * sparse_count
+    scores = _words(payload, offset, score_count)
     return wire.RequestFrame(
         request_id,
         wire.RequestPriority(priority),
@@ -216,6 +220,8 @@ def _decode_request(payload: bytes) -> wire.RequestFrame:
         wire.RequestFlag(flags),
         shared_prefix_tokens,
         branch_boundary_tokens,
+        (),
+        sparse,
     )
 
 

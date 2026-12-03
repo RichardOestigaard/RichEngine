@@ -23,6 +23,9 @@ namespace richengine::model {
   // The per-head RMS norms on the queries and keys.
   layout.attentionQkNorm = true;
   layout.packedOnly = false;
+  // Uniform MLX Q4/group-64 sources may load as AF4 block images under
+  // preferBlockWeights; the conversion is exact, only the tile order changes.
+  layout.mlxBlockWeights = true;
   layout.convolutionTaps = kGdnConvolutionTaps;
   layout.maximumContextTokens = kv::kMaximumLogicalTokens;
   layout.layers = 32;

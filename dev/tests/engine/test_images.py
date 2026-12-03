@@ -8,7 +8,7 @@ import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
-from server import images
+from server import images, serving
 
 
 def png_bytes(width, height, color=(200, 30, 30)):
@@ -32,6 +32,67 @@ class SmartResizeTest(unittest.TestCase):
 
     def test_small_images_are_upscaled_to_the_minimum_budget(self):
         self.assertEqual(images.smart_resize(64, 64, images.MAX_PIXELS), (256, 256))
+
+    def test_nemotron_half_alignment_boundaries_round_like_hf(self):
+        geometry = images.ImageGeometry(
+            min_pixels=262_144,
+            resize_algorithm=images.RESIZE_NEMOTRON_OMNI,
+        )
+        cases = {
+            # Widths congruent to 16 modulo 32 land on .5 in merge units.
+            (512, 976): (512, 992),
+            (512, 1040): (512, 1056),
+            (512, 1104): (512, 1120),
+            (1040, 512): (1056, 512),
+            # An exactly aligned even patch grid is already merge-aligned.
+            (512, 1024): (512, 1024),
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(
+                    images.smart_resize(*source, 3_407_872, geometry), expected
+                )
+        height, width = images.smart_resize(512, 1040, 3_407_872, geometry)
+        self.assertEqual((height // 32) * (width // 32), 528)
+
+    def test_nemotron_resize_uses_hf_patch_grid_algorithm(self):
+        geometry = images.ImageGeometry(
+            min_pixels=262_144,
+            resize_algorithm=images.RESIZE_NEMOTRON_OMNI,
+        )
+        # 1033 is nearer 1024 than 1056 in 32-pixel units, but HF first
+        # ceil-ish-rounds to 65 patches and then merge-aligns upward to 66.
+        self.assertEqual(
+            images.smart_resize(512, 1033, 3_407_872, geometry), (512, 1056)
+        )
+        # The minimum and maximum branches operate in patch units too.
+        self.assertEqual(
+            images.smart_resize(64, 64, 3_407_872, geometry), (512, 512)
+        )
+        self.assertEqual(
+            images.smart_resize(2880, 1800, 3_407_872, geometry), (2336, 1440)
+        )
+        height, width = images.smart_resize(2880, 1800, 1_000_000, geometry)
+        self.assertEqual(height % 32, 0)
+        self.assertEqual(width % 32, 0)
+        self.assertLessEqual(height * width, 1_000_000)
+        # The HF minimum is soft; the server's smaller scratch cap is hard.
+        self.assertEqual(
+            images.smart_resize(18, 3549, 300_000, geometry), (64, 4672)
+        )
+
+    def test_legacy_nemotron_contract_selects_nemotron_resize(self):
+        spec = serving.VisionSpec(
+            start_token="<img>", end_token="</img>", temporal_patch_size=1
+        )
+        self.assertEqual(
+            spec.resolved_resize_algorithm(), images.RESIZE_NEMOTRON_OMNI
+        )
+
+    def test_qwen_resize_keeps_python_half_even_rounding(self):
+        self.assertEqual(
+            images.smart_resize(512, 1040, images.MAX_PIXELS), (512, 1024)
+        )
 
     def test_serving_cap_bounds_large_images(self):
         height, width = images.smart_resize(2880, 1800, 1_000_000)
@@ -59,6 +120,16 @@ class SmartResizeTest(unittest.TestCase):
 
 
 class PrepareTest(unittest.TestCase):
+    def test_nemotron_boundary_preparation_expands_to_hf_grid(self):
+        geometry = images.ImageGeometry(
+            min_pixels=262_144,
+            resize_algorithm=images.RESIZE_NEMOTRON_OMNI,
+        )
+        prepared = images.prepare(png_bytes(1040, 512), 3_407_872, geometry)
+        self.assertEqual((prepared.grid_height, prepared.grid_width), (32, 66))
+        self.assertEqual(prepared.tokens, 528)
+        self.assertEqual(len(prepared.pixels), 512 * 1056 * 3)
+
     def test_prepare_returns_grid_pixels_and_content_digest(self):
         prepared = images.prepare(png_bytes(64, 64), images.MAX_PIXELS)
         # 64x64 upscales to the 256x256 minimum: a 16x16 patch grid.

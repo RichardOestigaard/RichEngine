@@ -3,7 +3,7 @@ DEV_STAMP = $(VENV)/.dev-requirements-installed
 RELEASE_VERSION ?= $(shell git describe --tags --always)
 
 .PHONY: package package-bottle package-check
-package: install-environment all
+package: install-environment all width8
 	$(PYTHON) dev/tools/package.py --version "$(RELEASE_VERSION)" \
 		--macos-min "$(MACOS_MIN_VERSION)"
 

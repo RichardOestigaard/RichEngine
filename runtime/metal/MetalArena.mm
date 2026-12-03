@@ -179,9 +179,9 @@ std::shared_ptr<HeapArena> MetalBackend::Impl::heapArenaFor(
         return allocation;
     }
 
-MetalBuffer MetalBackend::allocateBuffer(uint64_t bytes,
-                                         BufferStorage storage,
-                                         std::string_view label) {
+MetalBuffer MetalBackend::reserveBuffer(uint64_t bytes,
+                                        BufferStorage storage,
+                                        std::string_view label) {
     checkOperation();
     if (!bytes) throw MetalBackendError("Metal buffer size must be positive");
     if (bytes > impl_->capabilities.maxBufferLengthBytes) {
@@ -193,19 +193,18 @@ MetalBuffer MetalBackend::allocateBuffer(uint64_t bytes,
     allocation->storage = storage;
     if (!label.empty()) allocation->label = checkedNSString(label, "buffer label");
     allocation->residency = impl_->residency;
-    HeapArena::Placement placement;
-    allocation->attach(impl_->newBufferPlaced(bytes, storage,
-                                              allocation->label,
-                                              &placement));
-    allocation->heapArena = std::move(placement.arena);
-    allocation->heap = placement.heap;
-    allocation->heapOffset = placement.offset;
-    allocation->heapSize = placement.size;
-    impl_->sampleDeviceMemory();
     auto result = std::make_shared<MetalBuffer::Impl>();
     result->lengthBytes = bytes;
     result->allocation = std::move(allocation);
     return MetalBuffer(std::move(result));
+}
+
+MetalBuffer MetalBackend::allocateBuffer(uint64_t bytes,
+                                         BufferStorage storage,
+                                         std::string_view label) {
+    MetalBuffer buffer = reserveBuffer(bytes, storage, label);
+    restoreMemory(buffer);
+    return buffer;
 }
 
 MetalBuffer MetalBackend::wrapSharedMemory(void *address, uint64_t bytes,
@@ -550,6 +549,8 @@ CommandTicket MetalBackend::submitBlitAsync(const BlitCommand &command,
                                             CommandCompletion completion) {
     checkOperation();
     checkEvents(command.events, command.operations.size());
+    if (hasHostSteps(command.events))
+        throw MetalBackendError("blit commands do not support host steps");
     Impl::PreparedBlitCommand prepared = impl_->prepareBlit(command.operations);
     return impl_->commitBlit(prepared.operations, command.events,
                              std::move(prepared.retainedAllocations),

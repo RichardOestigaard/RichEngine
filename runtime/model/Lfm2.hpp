@@ -35,6 +35,9 @@ inline constexpr uint64_t kLfm2DefaultAttentionMask =
   // The packed QKV rows hold the query heads alone (no interleaved gate).
   layout.attentionQueryStride = 1;
   layout.attentionQkNorm = true;
+  // Uniform MLX Q4/group-64 sources may load as AF4 block images under
+  // preferBlockWeights; the conversion is exact, only the tile order changes.
+  layout.mlxBlockWeights = true;
   // The conv FIFO keeps taps - 1 rows of the convolution's B*x elements.
   layout.convolutionTaps = 3;
   layout.attentionMask = kLfm2DefaultAttentionMask;

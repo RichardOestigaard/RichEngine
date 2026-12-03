@@ -85,6 +85,7 @@ class LauncherTests(unittest.TestCase):
             "RICHENGINE_PORT",
             "RICHENGINE_API_KEY",
             "RICHENGINE_DEFAULT_REASONING_EFFORT",
+            "RICHENGINE_ENGINE",
             "RICHENGINE_MODELS_DIR",
         ):
             os.environ.pop(name, None)
@@ -478,7 +479,7 @@ class LauncherTests(unittest.TestCase):
                 "port": launcher.PORT,
             }
 
-            def check_install(chosen):
+            def check_install(chosen, **kwargs):
                 self.assertEqual(json.loads(lock_path.read_text()), owner)
 
             def check_exec(binary, argv, environment):
@@ -546,7 +547,11 @@ class LauncherTests(unittest.TestCase):
                         "*",
                     ]
                 )
-            install.assert_called_once_with(selection(launcher.paths.MODELS))
+            # serve passes its arguments along so the install can validate
+            # the thin cache against what the serve reads.
+            install.assert_called_once_with(
+                selection(launcher.paths.MODELS), serve_args=mock.ANY
+            )
             execute.assert_called_once()
             self.assertEqual(
                 {p.name for p in runtime.iterdir()}, {"serve.lock", "serve-8000.lock"}
@@ -858,7 +863,7 @@ class LauncherTests(unittest.TestCase):
                 "launcher.ROOT = Path(sys.argv[1])\n"
                 "launcher.RUNTIME_DIR = launcher.ROOT / 'runtime'\n"
                 "launcher.paths.PYTHON = Path(sys.executable)\n"
-                "launcher._ensure_installed = lambda selection: None\n"
+                "launcher._ensure_installed = lambda selection, **kwargs: None\n"
                 "launcher.model_artifacts.selection_link = lambda *a, **k: launcher.ROOT\n"
                 "launcher.catalog.spawn_refresh = lambda: None\n"
                 "launcher.main(['serve', '--model', 'test/model', '--port', sys.argv[2]])\n"
@@ -1115,6 +1120,56 @@ class LauncherTests(unittest.TestCase):
                 with (runtime / "build.lock").open("a+") as probe:
                     fcntl.flock(probe, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+    def test_width8_selection_builds_the_sibling_and_reaches_the_server(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runtime = Path(temporary)
+            calls = []
+
+            def run(command, **options):
+                calls.append(command)
+                return subprocess.CompletedProcess(command, 0)
+
+            with (
+                mock.patch.object(launcher.paths, "PACKAGED", False),
+                mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+                mock.patch.object(launcher.subprocess, "run", side_effect=run),
+                mock.patch.object(launcher, "_run_held", return_value=0),
+            ):
+                launcher._ensure_installed(
+                    selection(runtime), serve_args=SimpleNamespace(engine="width8")
+                )
+            self.assertIn(["make", "-j4", "all", "width8"], calls)
+
+            for build in ("build", "build-w8"):
+                (runtime / build).mkdir(exist_ok=True)
+                for name in (
+                    "richengine",
+                    "richengine.metallib",
+                    "richengine8.metallib",
+                ):
+                    (runtime / build / name).write_bytes(b"fixture")
+            with mock.patch.object(
+                launcher.paths, "BINARY", runtime / "build/richengine"
+            ):
+                probe = launcher._thin_probe_command(
+                    runtime / "assembly",
+                    SimpleNamespace(engine="width8", weight_layout="auto"),
+                )
+            self.assertEqual(probe[0], str(runtime / "build-w8/richengine"))
+
+            def execute(_binary, argv, _environment):
+                served = api.parse_args(server_arguments(argv))
+                self.assertEqual(served.engine, "width8")
+                self.assertEqual(served.binary, str(launcher.paths.BINARY))
+
+            with (
+                mock.patch.object(launcher, "RUNTIME_DIR", runtime),
+                mock.patch.object(launcher.socket, "socket"),
+                mock.patch.object(launcher, "_ensure_installed"),
+                mock.patch.object(launcher.os, "execve", side_effect=execute),
+            ):
+                launcher.main(["serve", "--model", MODEL_ID, "--engine", "width8"])
+
     def test_source_selection_reaches_installation_and_served_root(self):
         with tempfile.TemporaryDirectory() as temporary:
             runtime = Path(temporary)
@@ -1153,7 +1208,16 @@ class LauncherTests(unittest.TestCase):
                 (chosen.model, chosen.link),
                 (MODEL_ID, runtime / "selected"),
             )
-            root.assert_called_once_with(chosen.models_root, MODEL_ID, **options)
+            # The sticky-thin serve resolves the selection twice: first
+            # plainly, then with thin=True so the served root holds only the
+            # weights the target reads.
+            self.assertEqual(
+                root.call_args_list,
+                [
+                    mock.call(chosen.models_root, MODEL_ID, **options),
+                    mock.call(chosen.models_root, MODEL_ID, **options, thin=True),
+                ],
+            )
             argv = execute.call_args.args[1]
             self.assertEqual(server_arguments(argv)[0], str(runtime / "selected"))
 
@@ -1191,7 +1255,7 @@ class LauncherTests(unittest.TestCase):
                 os.environ.pop("HF_HUB_OFFLINE", None)
                 seen = {}
 
-                def install(selection):
+                def install(selection, **kwargs):
                     seen["installer"] = os.environ.get("HF_HUB_OFFLINE")
 
                 self.refresh.side_effect = lambda: seen.setdefault(
@@ -1291,7 +1355,7 @@ class LauncherTests(unittest.TestCase):
                 mock.patch.object(
                     launcher,
                     "_ensure_installed",
-                    side_effect=lambda _: signal.raise_signal(number),
+                    side_effect=lambda *a, **k: signal.raise_signal(number),
                 ),
             ):
                 self.assertEqual(launcher.main(["serve", "--model", MODEL_ID]), status)

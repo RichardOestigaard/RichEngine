@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -40,21 +41,29 @@ blockImageIdentity(uint64_t blockBegin, uint32_t blockTokens,
 class KvCache final {
 public:
   static constexpr uint32_t pageTokens = kv::kPageTokens;
-  static constexpr uint32_t noPage = std::numeric_limits<uint32_t>::max();
+  static constexpr uint32_t noPage = kv::kAbsentPage;
 
   struct BlockMatch {
     uint64_t id = 0;
     uint32_t physicalPage = noPage;
+    // The block's packed sliding-window unit pages. Empty for the ordinary
+    // linear layout.
+    std::vector<uint32_t> window;
   };
 
   // Root first; noPage marks a disk-only block.
   struct Chain final {
     std::vector<uint64_t> blocks;
     std::vector<uint32_t> pages;
+    // Each block's window unit pages in block order, flattened because the
+    // unit size is fixed for the cache. Empty for the ordinary layout.
+    std::vector<uint32_t> window;
   };
 
-  KvCache(KvPool &pool, CacheRecency &recency)
-      : pool_(pool), recency_(recency), blockOnPage_(pool.pageCount()) {}
+  KvCache(KvPool &pool, CacheRecency &recency, uint32_t windowUnitPages = 0,
+          uint32_t windowPages = 0)
+      : pool_(pool), recency_(recency), blockOnPage_(pool.pageCount()),
+        windowUnitPages_(windowUnitPages), windowPages_(windowPages) {}
   KvCache(const KvCache &) = delete;
   KvCache &operator=(const KvCache &) = delete;
   ~KvCache() noexcept;
@@ -69,7 +78,14 @@ public:
   [[nodiscard]] BlockMatch insert(uint64_t parentBlock,
                                   std::span<const uint32_t> tokens,
                                   uint32_t physicalPage,
+                                  std::span<const uint32_t> windowPages,
                                   ImageIdentity images);
+  [[nodiscard]] BlockMatch insert(uint64_t parentBlock,
+                                  std::span<const uint32_t> tokens,
+                                  uint32_t physicalPage,
+                                  ImageIdentity images) {
+    return insert(parentBlock, tokens, physicalPage, {}, images);
+  }
   // Takes back a disk-only block an earlier process left in a persistent
   // tier, under its id, key and recency; a parent comes back before its
   // children. New ids continue after it. False, taking nothing, when
@@ -107,6 +123,7 @@ public:
   // Tiers. A block in transfer is moving between them and is neither
   // evicted nor replaced until the transfer is cleared.
   [[nodiscard]] uint32_t page(uint64_t blockId) const;
+  [[nodiscard]] std::span<const uint32_t> window(uint64_t blockId) const;
   [[nodiscard]] std::shared_ptr<KvDiskSlot> slot(uint64_t blockId) const;
   [[nodiscard]] bool hasDiskChildren(uint64_t blockId) const;
   // StateCache counts each of its entries in and out, and each entry while
@@ -114,6 +131,16 @@ public:
   // own block and every block above.
   void countState(uint64_t blockId, bool added, bool inUse) noexcept;
   void countStateInUse(uint64_t blockId, bool added) noexcept;
+  // Releases every unpinned window unit while no block is in use. Active
+  // work keeps the whole prototype conservative; recompute adopts a missing
+  // unit back from its writer. Returns the units released.
+  uint32_t releaseInactiveWindowUnits() noexcept;
+  // Releases one block's window unit when nothing can still read it: no
+  // state-tail pins, no direct users, and every active tip at least
+  // marginBlocks past it. The caller guarantees committed GPU work is
+  // complete; tips only move forward, so no future attention reaches back
+  // past a margin of one sliding window. Returns whether it released.
+  bool releaseColdWindowUnit(uint64_t blockId, uint32_t marginBlocks) noexcept;
   // A state sits below the block. Without one, the disk-only blocks below
   // it are never read again.
   [[nodiscard]] bool stateBelow(uint64_t blockId) const;
@@ -137,7 +164,11 @@ public:
   void dropPage(uint64_t blockId);
   // Gives a disk-only block a page whose content follows, by restore or from
   // the request that recomputed it. The parent must be resident.
-  void adoptPage(uint64_t blockId, uint32_t page);
+  void adoptPage(uint64_t blockId, uint32_t page,
+                 std::span<const uint32_t> windowPages);
+  void adoptPage(uint64_t blockId, uint32_t page) {
+    adoptPage(blockId, page, {});
+  }
   // The pool moved pages: the block on each of them, if any, names the page
   // it moved to. It visits only the moved pages.
   void followPages(const KvPageMoves &moves) noexcept;
@@ -187,6 +218,7 @@ private:
     std::array<uint32_t, pageTokens> tokens{};
     ImageIdentity images;
     uint32_t page = noPage;
+    std::vector<uint32_t> window;
     std::shared_ptr<KvDiskSlot> slot;
     uint32_t children = 0;
     uint32_t residentChildren = 0;
@@ -194,6 +226,8 @@ private:
     uint32_t statesBelow = 0;
     uint32_t statesInUseBelow = 0;
     uint32_t activeUsers = 0;
+    // State tails that require this block's sliding-window unit.
+    uint32_t windowPins = 0;
     uint32_t depth = 0;
     uint64_t lastUsed = 0;
     bool transferring = false;
@@ -210,6 +244,11 @@ private:
   void reindex(Block &entry) noexcept;
   void giveDiskCopy(Block &entry, std::shared_ptr<KvDiskSlot> slot) noexcept;
   void inherit(Block &parent, uint64_t lastUsed) noexcept;
+  void checkWindowPages(std::span<const uint32_t> pages) const;
+  void adoptWindow(Block &entry, std::span<const uint32_t> pages);
+  void releaseWindow(Block &entry) noexcept;
+  void retainPages(const Block &entry);
+  void releasePages(const Block &entry);
   // Applies count to every block above this one.
   template <typename Count>
   void countAbove(uint64_t blockId, const Count &count) noexcept;
@@ -236,6 +275,17 @@ private:
   RecencyOrder diskLeaves_;
   RecencyOrder unneeded_;
   uint32_t diskBlocks_ = 0;
+  // Active tips by depth: the shallowest one bounds which window units
+  // can still be read. Incremental so cold-unit release is O(1) instead of
+  // a scan of every block per offered unit.
+  std::vector<uint32_t> activeDepthCounts_;
+  uint32_t activeDepthMin_ = std::numeric_limits<uint32_t>::max();
+  void noteActive(uint32_t depth);
+  void clearActive(uint32_t depth) noexcept;
+  // idlePagesOnChains scratch, reused across admission batches.
+  mutable std::unordered_set<uint64_t> idleScratch_;
+  uint32_t windowUnitPages_ = 0;
+  uint32_t windowPages_ = 0;
 };
 
 } // namespace richengine::engine

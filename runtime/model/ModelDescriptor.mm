@@ -1756,7 +1756,7 @@ ModelDescriptor inspectSourceModel(const std::filesystem::path &root) {
       requireNumbers(v, "vision config", {{"depth", l.depth}, {"hidden_size", l.hiddenSize},
           {"num_heads", l.heads}, {"intermediate_size", l.intermediateSize},
           {"out_hidden_size", l.outputHiddenSize}, {"patch_size", l.patchSize},
-          {"spatial_merge_size", l.spatialMerge}, {"temporal_patch_size", 1},
+          {"spatial_merge_size", l.spatialMerge}, {"temporal_patch_size", 2},
           {"in_channels", 3}, {"num_position_embeddings", l.positionGridSide * l.positionGridSide},
           {"num_registers", l.registers}, {"projector_hidden_size", l.projectorHiddenSize}});
       requireEqual(requireString(v, @"hidden_act", "vision activation"), "gelu_erf", "vision activation");

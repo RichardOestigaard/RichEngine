@@ -38,6 +38,7 @@ REQUEST_FIELDS = (
     "flags",
     "shared_prefix_tokens",
     "branch_boundary_tokens",
+    "sparse_count",
 )
 assert len(REQUEST_FIELDS) == len(p._REQUEST.format) - 1
 OFFSET = dict(
@@ -233,6 +234,13 @@ def mutate_u64(data, offset, value):
     return bytes(result)
 
 
+def audio_event_wire(request_id=91, frame_index=3, pcm=b"", count=None):
+    if count is None:
+        count = len(pcm) // 4
+    payload = p._AUDIO_PCM.pack(request_id, frame_index, count) + pcm
+    return p.serialize_frame(p.Frame(p.FrameType.AUDIO_PCM, payload))
+
+
 def exact_json(size):
     if size < 8:
         raise ValueError("JSON size is too small")
@@ -424,6 +432,7 @@ class ProtocolPythonTests(unittest.TestCase):
                 int(request.flags),
                 request.shared_prefix_tokens,
                 request.branch_boundary_tokens,
+                len(request.sparse_positions),
             )
             + struct.pack(f"<{len(request.prompt_tokens)}I", *request.prompt_tokens)
             + struct.pack(p._IMAGE_SPAN.format, *astuple(span))
@@ -441,6 +450,30 @@ class ProtocolPythonTests(unittest.TestCase):
         )
         self.assertEqual(frame, header + payload)
 
+    def test_segmented_media_serializes_byte_identically(self):
+        image = p.ImageSpan(1, 1, 2, 2, 0x1111222233334444, 0x5555666677778888)
+        audio = p.AudioSpan(2, 1, 8, 0x9999AAAABBBBCCCC, 0xDDDDEEEEFFFF0011)
+        pixels = bytes((index * 7 + 1) & 0xFF for index in range(image.pixel_bytes))
+        mel = bytes((index * 11 + 3) & 0xFF for index in range(audio.mel_bytes))
+        contiguous = replace(
+            example_request(),
+            prompt_tokens=(7, 3, 9, 11),
+            image_spans=(image,),
+            image_pixels=pixels,
+            audio_spans=(audio,),
+            audio_mel=mel,
+        )
+        segmented = replace(
+            contiguous,
+            image_pixels=p.ByteSegments((pixels[:101], pixels[101:2000], pixels[2000:])),
+            audio_mel=p.ByteSegments((mel[:17], mel[17:])),
+        )
+        legacy = bytes(p.serialize_message(contiguous))
+        self.assertEqual(bytes(p.serialize_message(segmented)), legacy)
+        parts = p.serialize_message_segments(segmented)
+        self.assertEqual(b"".join(part.tobytes() for part in parts), legacy)
+        self.assertGreater(len(parts), 5)
+
     def test_request_validation_runs_once(self):
         labels = []
         words = p._words
@@ -451,7 +484,30 @@ class ProtocolPythonTests(unittest.TestCase):
 
         with mock.patch.object(p, "_words", counted):
             p.serialize_message(example_score_request())
-        self.assertEqual(sorted(labels), ["prompt tokens", "score tokens"])
+        self.assertEqual(sorted(labels), ["prompt tokens", "score tokens", "sparse positions"])
+
+
+    def test_sparse_positions_validate(self):
+        base = replace(
+            example_request(),
+            prompt_tokens=(10, 20, 30, 40),
+            constraint=p.ConstraintMode.NONE,
+        )
+        valid = replace(base, sparse_positions=(0, 2, 3, 4))
+        self.assertEqual(decode_client(p.serialize_message(valid)), valid)
+        cases = (
+            replace(base, sparse_positions=(0, 2, 3)),
+            replace(base, sparse_positions=(0, 3, 2, 4)),
+            replace(base, sparse_positions=(1, 2, 3, 3)),
+            replace(base, sparse_positions=(0, 1, 2, 2)),
+        )
+        for invalid in cases:
+            with self.subTest(positions=invalid.sparse_positions):
+                self.assert_protocol_error(
+                    p.FailureClass.REQUEST_ERROR,
+                    p.IssueCode.INVALID_COUNT,
+                    lambda invalid=invalid: p.serialize_message(invalid),
+                )
 
     def test_score_request_rejects_generation_combinations(self):
         base = example_score_request()
@@ -787,6 +843,80 @@ class ProtocolPythonTests(unittest.TestCase):
                 frames.append(step.frame)
         self.assertIsNone(parser.finish())
         self.assertEqual([p.decode_frame(frame) for frame in frames], events)
+
+    def test_audio_pcm_payload_is_exact_bytes(self):
+        for pcm in (b"", bytes(range(256)) * 4):
+            with self.subTest(pcm_bytes=len(pcm)):
+                event = decode_event(audio_event_wire(pcm=pcm))
+                self.assertIs(type(event.pcm), bytes)
+                self.assertEqual(event.pcm, pcm)
+
+    def test_audio_pcm_count_mismatch_is_the_same_fatal_issue(self):
+        pcm = struct.pack("<2f", 1.0, -1.0)
+        issue = self.assert_protocol_error(
+            p.FailureClass.PROTOCOL_FATAL,
+            p.IssueCode.INVALID_PAYLOAD_LENGTH,
+            lambda: decode_event(audio_event_wire(pcm=pcm, count=3)),
+        )
+        self.assertEqual(issue.request_id, 91)
+        self.assertEqual(
+            issue.message, "pcm sample count does not match the binary event payload"
+        )
+
+    def test_complete_audio_frame_leaves_trailing_bytes_unconsumed(self):
+        audio_wire = audio_event_wire(pcm=struct.pack("<4f", 0.0, -0.0, 1.5, 2.5))
+        tokens_wire = native_peer.serialize_event(p.TokensEvent(92, 0, (1,)))
+        stream = audio_wire + tokens_wire
+        parser = p.FrameParser()
+
+        first = parser.consume(stream)
+        self.assertIsNone(first.issue)
+        self.assertEqual(first.consumed_bytes, len(audio_wire))
+        self.assertEqual(first.frame.type, p.FrameType.AUDIO_PCM)
+        self.assertEqual(first.frame.payload, audio_wire[p.FRAME_HEADER_BYTES :])
+
+        second = parser.consume(memoryview(stream)[first.consumed_bytes :])
+        self.assertIsNone(second.issue)
+        self.assertEqual(second.consumed_bytes, len(tokens_wire))
+        self.assertEqual(p.decode_frame(second.frame), p.TokensEvent(92, 0, (1,)))
+        self.assertIsNone(parser.finish())
+
+    def test_audio_frame_parse_is_identical_across_chunk_boundaries(self):
+        pcm = bytes((index * 37 + 11) & 0xFF for index in range(4096))
+        wire = audio_event_wire(pcm=pcm)
+        expected = p.AudioPcmEvent(91, 3, pcm)
+        cuts = (
+            (1, 5, 17, 24, 31, 257),
+            (23, 1, 409, 1024),
+            (24, len(wire) - 24),
+            (25, len(wire) - 25),
+        )
+        for chunks in cuts:
+            with self.subTest(chunks=chunks):
+                parser = p.FrameParser()
+                frames = []
+                offset = 0
+                for size in chunks:
+                    if offset >= len(wire):
+                        break
+                    piece = memoryview(wire)[offset : offset + size]
+                    step = parser.consume(piece)
+                    self.assertIsNone(step.issue)
+                    self.assertEqual(step.consumed_bytes, len(piece))
+                    offset += step.consumed_bytes
+                    if step.frame:
+                        frames.append(step.frame)
+                while offset < len(wire):
+                    piece = memoryview(wire)[offset:]
+                    step = parser.consume(piece)
+                    self.assertIsNone(step.issue)
+                    self.assertEqual(step.consumed_bytes, len(piece))
+                    offset += step.consumed_bytes
+                    if step.frame:
+                        frames.append(step.frame)
+                self.assertIsNone(parser.finish())
+                self.assertEqual(len(frames), 1)
+                self.assertEqual(p.decode_frame(frames[0]), expected)
 
     def test_header_failures_are_protocol_fatal(self):
         valid = native_peer.serialize_event(engine_events()["tokens"])

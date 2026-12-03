@@ -69,6 +69,12 @@ bool transferPending(const TokenAdmission &admission) noexcept {
   return admission.failure == TokenAdmissionFailure::Pending;
 }
 
+// Sparse prefill compacts a non-contiguous original prompt, so its KV and
+// recurrent state cannot represent the exact-token cache identity.
+bool exactCacheIdentity(const EngineRequest &request) noexcept {
+  return request.sparsePositions.empty();
+}
+
 // What a KV target lacked when it could not be allocated.
 std::string pageShortfall(const TokenAdmission &admission) {
   return "additional_pages=" + std::to_string(admission.additionalPages) +
@@ -90,7 +96,9 @@ Engine::Engine(EngineConfig config, Cache &cache, model::Model &model,
       resourceWaitTimeoutMilliseconds_(
           testConfig().resourceWaitTimeoutMilliseconds.value_or(kResourceWaitTimeoutMilliseconds)),
       cache_(cache), writeBehind_(cache), model_(model), events_(events),
-      scheduler_(config_.decodeShare) {
+      scheduler_(config_.decodeShare,
+                 normalizedMaximumBatchWidth(config_.maxBatchWidth)) {
+  config_.maxBatchWidth = normalizedMaximumBatchWidth(config_.maxBatchWidth);
   if (!config_.maxContext || !config_.vocabularySize) {
     throw std::invalid_argument("context and vocabulary sizes must be positive");
   }
@@ -105,7 +113,27 @@ void Engine::submit(EngineRequest value) {
   const auto outOfVocabulary = [&](uint32_t token) {
     return token >= config_.vocabularySize;
   };
-  if (value.prompt.size() + value.maxNewTokens > config_.maxContext) {
+  if (!value.sparsePositions.empty()) {
+    if (value.sparsePositions.size() != value.prompt.size() ||
+        std::adjacent_find(value.sparsePositions.begin(),
+                           value.sparsePositions.end(),
+                           [](uint32_t left, uint32_t right) {
+                             return right <= left;
+                           }) != value.sparsePositions.end()) {
+      throw std::invalid_argument(
+          "sparse positions must strictly increase per prompt token");
+    }
+    if (!value.scoreTokens.empty() || !value.images.empty() ||
+        !value.audio.empty()) {
+      throw std::invalid_argument(
+          "sparse prefill requests are text-only generation");
+    }
+  }
+  const uint64_t ropePromptTokens =
+      value.sparsePositions.empty()
+          ? value.prompt.size()
+          : uint64_t{value.sparsePositions.back()} + 1;
+  if (ropePromptTokens + value.maxNewTokens > config_.maxContext) {
     throw std::invalid_argument("request exceeds the context window");
   }
   if (value.sharedPrefixTokens > value.prompt.size()) {
@@ -514,6 +542,7 @@ std::optional<double> Engine::nextWakeupMilliseconds() const {
 EngineSnapshot Engine::snapshot() const {
   EngineSnapshot result = counters_;
   result.maximumContextTokens = config_.maxContext;
+  result.maximumBatchWidth = config_.maxBatchWidth;
   result.scheduler = scheduler_.snapshot();
   result.resources = cache_.snapshot();
   result.writeBehind = writeBehind_.snapshot();
@@ -594,7 +623,7 @@ bool Engine::admitQueued(double now) {
   // date: none for a request that ignores the cache, which is ranked by its
   // whole prompt.
   const auto cachedTokens = [&](Request &active) -> uint32_t {
-    if (active.skipCache)
+    if (active.skipCache || !exactCacheIdentity(active.request))
       return 0;
     if (active.admissionProbe)
       cache_.refresh(*active.admissionProbe, active.exactTokens, active.mediaSpans);
@@ -611,24 +640,14 @@ bool Engine::admitQueued(double now) {
   // probed, to tell a prefix wait: a request waiting for a prefix would
   // leave the freed lane to the suspended one, which would resume into it
   // and replay for nothing.
-  // Experimental admission control: the compiled ABI fixes the physical
-  // width, while RICHENGINE_MAX_BATCH_WIDTH can only narrow admission below
-  // it. Widths 5-7 therefore run inside a width-8 build with padded lanes.
-  static const uint32_t admissionWidth = [] {
-    const char *text = std::getenv("RICHENGINE_MAX_BATCH_WIDTH");
-    const uint32_t physical = model::ExecutionLimits::maximumBatchWidth;
-    if (!text || !*text)
-      return physical;
-    char *end = nullptr;
-    const unsigned long parsed = std::strtoul(text, &end, 10);
-    if (end == text || *end != '\0' || parsed == 0)
-      return physical;
-    return uint32_t(std::min<unsigned long>(parsed, physical));
-  }();
-  const bool lanesFull =
-      std::count_if(requests_.begin(), requests_.end(), [](const auto &entry) {
-        return entry.second.lane.has_value();
-      }) >= admissionWidth;
+  // The bootstrap resolves admission width once; the engine consumes that
+  // config and never re-reads the process environment while serving.
+  const auto lanesFull = [&] {
+    return std::count_if(requests_.begin(), requests_.end(),
+                         [](const auto &entry) {
+                           return entry.second.lane.has_value();
+                         }) >= config_.maxBatchWidth;
+  };
   bool laneSought = false;
   const auto waitForLane = [&](uint64_t id, Request &active) {
     if (!laneSought && !pendingSharedPrefill(active, cachedTokens(active))) {
@@ -667,7 +686,7 @@ bool Engine::admitQueued(double now) {
         const bool suspended = scheduler_.suspended(id);
         if (!suspended && belowRunnable(active))
           queue(id);
-        else if (lanesFull && !suspended ? waitForLane(id, active) : admit(active, now))
+        else if (lanesFull() && !suspended ? waitForLane(id, active) : admit(active, now))
           return true;
       }
       held = active.refusedMemory;
@@ -701,7 +720,7 @@ bool Engine::admitQueued(double now) {
       queue(id);
       continue;
     }
-    if (lanesFull) {
+    if (lanesFull()) {
       if (waitForLane(id, active))
         return true;
       continue;
@@ -717,13 +736,19 @@ bool Engine::admitQueued(double now) {
   }
   bool progressed = false;
   while (!candidates.empty()) {
-    const auto selected = scheduler_.prefillAdmissionOrder(candidates);
+    const auto selected =
+        scheduler_.prefillAdmissionOrder(candidates, config_.maxBatchWidth);
     if (selected.empty())
       break;
     for (uint64_t id : selected) {
       if (positions.at(id) >= open)
         continue;
-      progressed = admit(request(id), now) || progressed;
+      if (lanesFull()) {
+        if (waitForLane(id, request(id)))
+          return true;
+      } else {
+        progressed = admit(request(id), now) || progressed;
+      }
       std::erase_if(candidates, [id](const auto &value) {
         return value.requestId == id;
       });
@@ -761,6 +786,8 @@ uint32_t Engine::promptReplayBoundary(const Request &active) noexcept {
 
 uint32_t Engine::sharedPrefillBoundary(const Request &left,
                                        const Request &right) {
+  if (!exactCacheIdentity(left.request) || !exactCacheIdentity(right.request))
+    return 0;
   // The comparison spans generated history too, not just prompts: a sibling
   // turn's rendered prompt contains the earlier generation's tokens, so a
   // junction can be planned at a page boundary inside that shared suffix
@@ -801,7 +828,7 @@ uint32_t Engine::sharedPrefillBoundary(const Request &left,
 bool Engine::pendingSharedPrefill(const Request &active,
                                   uint32_t resumeBoundary) const {
   // A request that ignores the cache uses no producer's state.
-  if (active.skipCache)
+  if (active.skipCache || !exactCacheIdentity(active.request))
     return false;
   for (const auto &[id, peer] : requests_) {
     if (!peer.lane || peer.request.priority > active.request.priority)
@@ -828,7 +855,7 @@ bool Engine::admit(Request &active, double now) {
   ModelRequest modelRequest = active.request.modelView();
   modelRequest.prompt = active.exactTokens;
   CacheLookup lookup =
-      active.skipCache
+      active.skipCache || !exactCacheIdentity(active.request)
           ? CacheLookup{}
           : cache_.lookup(modelRequest.prompt, active.mediaSpans,
                           active.admissionProbe ? &*active.admissionProbe
@@ -1120,6 +1147,8 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
   if (!active.stateBoundaries.empty() || active.stateBoundaryCursor != 0) {
     throw std::logic_error("request already has a composite-state plan");
   }
+  if (!exactCacheIdentity(active.request))
+    return pendingDraftStatePlan(active, stateBoundary);
 
   const uint32_t latestReplayBoundary = replayStateBoundary(active);
   // A score-only lane dies at its readout: it decodes nothing, resumes
@@ -1149,9 +1178,11 @@ DraftContextPlan Engine::configureDraftStatePlan(Request &active,
                      Request::StateBoundaryKind::Reusable);
   // A prefix other requests will share is a junction they have not reached
   // yet: keeping its state now spares the first of them recomputing it.
+  // Unlike an ordinary junction's, its gain is the whole shared head on every
+  // later request, so it needs only to lie past this request's resume point.
   const uint32_t sharedJunction = active.request.sharedPrefixTokens /
                                   KvCache::pageTokens * KvCache::pageTokens;
-  if (sharedJunction >= stateBoundary + junctionGain)
+  if (sharedJunction > stateBoundary)
     addStateBoundary(active, stateBoundary, sharedJunction,
                      Request::StateBoundaryKind::Reusable);
   // A branch point names where the final user turn begins. Its state is a
@@ -1222,6 +1253,7 @@ bool Engine::addSharedPrefillBoundaries(Request &active, uint32_t after) {
     // until the pass ends. A request that ignores the cache uses no junction.
     if (id == active.request.id || peer.lane || scheduler_.suspended(id) ||
         peer.finalized || peer.skipCache ||
+        !exactCacheIdentity(peer.request) ||
         peer.request.priority < active.request.priority)
       continue;
     changed = addStateBoundary(active, after, sharedPrefillBoundary(active, peer),
@@ -1257,6 +1289,8 @@ void Engine::discardPendingStateBoundaries(Request &active) noexcept {
 
 uint64_t Engine::decodeCaptureBoundary(const Request &active,
                                        uint64_t position) const {
+  if (!exactCacheIdentity(active.request))
+    return 0;
   const uint64_t boundary =
       (position / KvCache::pageTokens + 1) * KvCache::pageTokens;
   if (boundary > position + model_.decodeAdmissionTokens())
@@ -1290,6 +1324,8 @@ bool Engine::retireCheckpoint(Request &active) {
 
 void Engine::publishReachedStateBoundaries(Request &active,
                                            uint32_t promptProcessed, double now) {
+  if (!exactCacheIdentity(active.request))
+    return;
   bool materialized = false;
   while (active.stateBoundaryCursor < active.stateBoundaries.size() &&
          active.stateBoundaries[active.stateBoundaryCursor].tokens <=
@@ -1320,6 +1356,11 @@ void Engine::publishReachedStateBoundaries(Request &active,
     if (replay)
       active.replayPoint = cache_.useState(block);
     if (cache_.reuseCompositeState(block, checkpoint)) {
+      // A branch boundary can reach a checkpoint a lane already published.
+      // Reuse keeps that publication, but the branch point leaves the rolling
+      // replacement chain even though its publication identity does not change.
+      if (branch)
+        cache_.markBranchCheckpoint(block);
       ++counters_.deduplicatedStatePublications;
     } else {
       // The previous recovery point retires here or after the publication.
@@ -1368,7 +1409,10 @@ void Engine::publishReachedStateBoundaries(Request &active,
           cache_.publishCompositeState(block, std::move(state), checkpoint);
         ++publications;
       } else if (cache_.reuseStoredState(block, checkpoint)) {
-        // No cache slot takes a RAM copy of a state already on disk.
+        // No cache slot takes a RAM copy of a state already on disk. The
+        // branch reclassification is the same as for resident reuse above.
+        if (branch)
+          cache_.markBranchCheckpoint(block);
         ++counters_.deduplicatedStatePublications;
       } else if (model_.canSnapshotToDisk() &&
                  (branch ? cache_.publishBranchStateToDisk(
@@ -1399,8 +1443,12 @@ void Engine::publishReachedStateBoundaries(Request &active,
     // after this lane advances or finishes.
     active.latestCheckpoint = rolling ? cache_.checkpointState(block)
                                       : StateCheckpoint{};
-    if (!checkpoint)
-      writeBehind_.published(block, objective.tokens, now);
+    if (!checkpoint) {
+      const uint32_t sharedHead =
+          active.request.sharedPrefixTokens / KvCache::pageTokens * KvCache::pageTokens;
+      writeBehind_.published(block, objective.tokens, now,
+                             objective.tokens == sharedHead);
+    }
   }
   // Late siblings can extend the remaining plan only where both target and
   // draft states are complete, never at an arbitrary in-flight chunk boundary.
@@ -1470,6 +1518,8 @@ Engine::Prepared Engine::prepare(BatchPlan &plan,
     const PageTableView pageTable = cache_.pageTable(active.request.id);
     item.pageTable = pageTable.pages;
     item.pageTableOwner = pageTable.owner;
+    item.windowPageTable = pageTable.windowPages;
+    item.windowPageTableOwner = pageTable.windowOwner;
     item.pageTableRevision = pageTable.revision;
     item.pageTableFirstChanged = pageTable.firstChanged;
     item.requestTokens = active.exactTokens;
@@ -1694,6 +1744,8 @@ bool Engine::trySubmitAheadDecode(const Pending &retired,
     const PageTableView pageTable = cache_.pageTable(active.request.id);
     item.pageTable = pageTable.pages;
     item.pageTableOwner = pageTable.owner;
+    item.windowPageTable = pageTable.windowPages;
+    item.windowPageTableOwner = pageTable.windowOwner;
     item.pageTableRevision = pageTable.revision;
     item.pageTableFirstChanged = pageTable.firstChanged;
     if (tuning().suffixReplay && !active.skipCache)
@@ -1750,38 +1802,6 @@ Engine::Request *Engine::laneToYield() {
 
 uint64_t Engine::kvCapacity(uint64_t requestId) const {
   return uint64_t{cache_.pageTable(requestId).pages.size()} * KvCache::pageTokens;
-}
-
-bool Engine::preemptBelow(RequestPriority priority, double now) {
-  // The lane that yields first has the lowest priority of all residents.
-  Request *const victim = laneToYield();
-  if (!victim || victim->request.priority <= priority)
-    return false;
-  suspendLane(*victim, kvCapacity(victim->request.id), metal::AllocationFailure::None,
-              StateFailure::ConcurrencyLimit, now);
-  // What the lane held is free: an earlier failure may fit now.
-  allocationFailed_ = false;
-  ++counters_.prioritySuspensions;
-  signalResourceProgress();
-  return true;
-}
-
-bool Engine::anotherResident(uint64_t requestId) const {
-  return std::any_of(requests_.begin(), requests_.end(), [&](const auto &entry) {
-    return entry.first != requestId && entry.second.lane;
-  });
-}
-
-Engine::Verdict Engine::judge(const Denial &denial, uint64_t requestId) const {
-  if (denial.pending)
-    return Verdict::Wait;
-  // Pages held by resident lanes come back when they finish, and memory the
-  // host refuses when its pressure lifts; only a lane that cannot fit on its
-  // own has hit the capacity.
-  if (anotherResident(requestId) ||
-      denial.allocationFailure == metal::AllocationFailure::HostPressure)
-    return Verdict::Yield;
-  return Verdict::Fail;
 }
 
 template <class Attempt>
@@ -1842,188 +1862,6 @@ auto Engine::allocate(Attempt &&attempt, bool inService, ReclaimClass upTo,
       allocationFailed_ = true;
   }
   return result;
-}
-
-bool Engine::growthPaused() const {
-  return config_.growthPaused && config_.growthPaused();
-}
-
-// The reclaim step for a lane's state the engine's limit refused. The pooled
-// buffers a lane starts from stay for its activation to take: idle model
-// memory beyond them goes first (a pooled buffer, else the idle vision
-// arena, else one rebuildable cache entry), then one empty extent, or else
-// one victim of the cache with the extent it empties.
-// A host refusal comes to neither step but to the reuse path (allocate()):
-// the pressure controller owns that shrink, and evicting for an allocator
-// that refuses all the same would drain the cache before macOS can
-// acknowledge any reclaimed bytes.
-CacheReclaimResult Engine::reclaimForState(ReclaimClass upTo) {
-  if (reclaimIdleState(true))
-    return {true, 0};
-  const CacheReclaimResult reclaimed =
-      cache_.reclaimOne(CacheReclaimMode::ReleaseExtents, upTo);
-  if (reclaimed.madeProgress)
-    signalResourceProgress();
-  return reclaimed;
-}
-
-// The reclaim step for KV pages the engine's limit refused. Allocated extents
-// stay for the pages to reuse; idle state memory goes first, then the cache
-// gives up what covers the shortfall in one step.
-CacheReclaimResult Engine::reclaimForKv(uint32_t pages, ReclaimClass upTo) {
-  if (reclaimIdleState(false))
-    return {true, 0};
-  const CacheReclaimResult reclaimed =
-      cache_.reclaimForPages(pages, CacheReclaimMode::KeepExtents, upTo);
-  if (reclaimed.madeProgress)
-    signalResourceProgress();
-  return reclaimed;
-}
-
-bool Engine::reclaimIdleState(bool keepLane) noexcept {
-  if (!model_.reclaimIdleState(keepLane, model::IdleMemory::BuffersThenCaches))
-    return false;
-  signalResourceProgress();
-  return true;
-}
-
-// While growth is paused a lane short of state buffers takes a cached
-// state's, as a request short of pages takes idle cached pages below:
-// evicting the state returns its cell and ring to the pool the lane draws
-// from, and nothing is allocated. A state goes only when those in RAM cover
-// what the pool lacks; otherwise the cache survives, and the request grows
-// if it is in service and waits if it is not.
-CacheReclaimResult Engine::reuseCachedStateWhilePaused(ReclaimClass upTo) {
-  if (reclaimIdleState(true))
-    return {true, 0};
-  const uint32_t lacked = model_.statesToActivate();
-  if (!lacked || cache_.evictableStates(upTo) < lacked)
-    return {};
-  const CacheReclaimResult reused = cache_.reclaimStateForLane(upTo);
-  if (reused.madeProgress)
-    signalResourceProgress();
-  return reused;
-}
-
-// Host pressure pauses growth, and the pressure controller owns the shrink.
-// Extents that stay allocated are outside that accounting: a request short
-// of pages takes idle cached pages before it grows or waits. Cache is only
-// evicted when the pages the request's class may take can actually cover
-// the shortfall: never those a request holds, nor, for a start a resident
-// lane holds back, the idle KV that states in use restore through
-// (Cache::reusablePages). Otherwise it survives for later hits, and the
-// request grows if it is in service and waits if it is not. Only KV goes: a
-// state's buffers give no page while the host refuses growth, unless the
-// state sits on the leaf that goes next (CacheReclaimMode::ReusePages). A
-// reclaim that must wait for the transfer in flight makes the request wait
-// with it, as it does without the pause. Idle model state goes first, but
-// not the pooled buffers the next lane starts from: they would not let this
-// request grow, and the paced pass keeps them for the next one.
-CacheReclaimResult Engine::reuseCachedPagesWhilePaused(const TokenAdmission &admission,
-                                                       ReclaimClass upTo) {
-  if (reclaimIdleState(true))
-    return {true, 0};
-  if (cache_.reusablePages(upTo) < admission.additionalPages)
-    return {};
-  const CacheReclaimResult reused =
-      cache_.reclaimForPages(admission.additionalPages, CacheReclaimMode::ReusePages, upTo);
-  if (reused.madeProgress)
-    signalResourceProgress();
-  return reused;
-}
-
-void Engine::suspendLane(Request &active, uint64_t workEnd, metal::AllocationFailure failure,
-                         StateFailure reason, double now) {
-  if (!active.lane || scheduler_.suspended(active.request.id)) {
-    throw std::logic_error("request cannot be suspended");
-  }
-  vacateLane(active, true);
-  active.resumeKvTargetTokens = workEnd;
-  active.replayTokens = static_cast<uint32_t>(active.exactTokens.size());
-  scheduler_.suspendForResources(active.request.id);
-  deferResourceRetry(active, now, {.allocationFailure = failure}, reason);
-}
-
-void Engine::suspendForGrowth(Request &active, uint64_t workEnd,
-                              metal::AllocationFailure failure, double now) {
-  suspendLane(active, workEnd, failure, StateFailure::MemoryPressure, now);
-  // Without its lane it waits for the memory of every lane resident now,
-  // also those admitted while it waited to grow.
-  active.resourceWait.admittedBefore = admissions_;
-  // Resident lanes drain before admission resumes. Growth the host refused
-  // resumes when its pressure lifts; any other limit only once memory is
-  // freed, so it counts as a failure the drain waits out.
-  drainEndMilliseconds_ = now + resourceWaitTimeoutMilliseconds_;
-  allocationFailed_ = failure != metal::AllocationFailure::HostPressure;
-  ++counters_.resourceSuspensions;
-}
-
-MemoryReclaimResult Engine::reclaimMemory(const MemoryReclaimDirective &directive) {
-  if (!pending_.empty())
-    throw std::logic_error("memory reclaim requested while a command is in flight");
-  if (cache_.pollTransfers())
-    signalResourceProgress();
-
-  const bool keep = !directive.critical;
-  uint64_t released = 0;
-  // A reclaim step may free memory that stays in the engine, pages of an
-  // extent that stays or buffers that refill the lane's footprint, and a
-  // waiting request may fit in it all the same.
-  bool reclaimed = false;
-  // Pages whose copies are being written count toward the target. A
-  // critical directive has none: it takes everything it may.
-  const auto targetUnmet = [&] {
-    return directive.critical || released + cache_.pendingBytes() < directive.targetBytes;
-  };
-  // Evicted states park their buffers in the model's pool, which a pass
-  // returns to the host at once, or uses to refill the buffers it keeps.
-  const auto releaseIdle = [&] {
-    while (const uint64_t idle = model_.reclaimIdleState(keep, model::IdleMemory::Buffers))
-      released += idle;
-  };
-  releaseIdle();
-  // Caches the model can rebuild go only toward a byte target or under
-  // critical pressure: an untargeted pass keeps the embedding rows and the
-  // vision encoder.
-  const auto reclaimModelCaches = [&] {
-    while (targetUnmet()) {
-      const uint64_t cache =
-          model_.reclaimIdleState(keep, model::IdleMemory::BuffersThenCaches);
-      if (!cache)
-        break;
-      released += cache;
-    }
-  };
-  reclaimModelCaches();
-  if (directive.critical) {
-    const CacheReclaimResult evicted = cache_.evictAll();
-    reclaimed = evicted.madeProgress;
-    released += evicted.reclaimedBytes;
-    releaseIdle();
-  } else {
-    // Even a zero-byte directive releases completely empty KV extents.
-    released += cache_.releaseEmptyExtents(keep);
-    while (targetUnmet()) {
-      const CacheReclaimResult step =
-          cache_.reclaimOne(CacheReclaimMode::ReleaseExtents, ReclaimClass::InUse,
-                            directive.keepResumePoint, keep);
-      if (!step.madeProgress)
-        break;
-      reclaimed = true;
-      released += step.reclaimedBytes;
-      releaseIdle();
-    }
-  }
-  // Image rows only an evicted state held are ordinary cache entries now.
-  reclaimModelCaches();
-  if (released || reclaimed)
-    signalResourceProgress();
-  if (!directive.critical && !directive.targetBytes)
-    return {released, ReclaimOutcome::Untargeted};
-  if (!targetUnmet())
-    return {released, ReclaimOutcome::Met};
-  return {released, cache_.transfersInFlight() ? ReclaimOutcome::Pending
-                                               : ReclaimOutcome::Exhausted};
 }
 
 void Engine::apply(const BatchPlan &plan,
@@ -2096,8 +1934,10 @@ void Engine::apply(const BatchPlan &plan,
         counters_.resourceReplayTokens += result.consumedPromptTokens;
       if (promptProcessed == active.replayTokens)
         active.replaying = false;
-      cache_.publishCommittedBlocks(active.request.id, active.exactTokens,
-                                    promptProcessed, active.mediaSpans);
+      if (exactCacheIdentity(active.request)) {
+        cache_.publishCommittedBlocks(active.request.id, active.exactTokens,
+                                      promptProcessed, active.mediaSpans);
+      }
       publishReachedStateBoundaries(active, promptProcessed, now);
       // Recovery may replay an already reported prefix, including generated
       // history.
@@ -2127,12 +1967,14 @@ void Engine::apply(const BatchPlan &plan,
       const uint32_t storedTokens =
           static_cast<uint32_t>(active.exactTokens.size()) -
           result.outputTokensWithoutKv;
-      cache_.publishCommittedBlocks(active.request.id, active.exactTokens,
-                                    storedTokens, active.mediaSpans);
+      if (exactCacheIdentity(active.request)) {
+        cache_.publishCommittedBlocks(active.request.id, active.exactTokens,
+                                      storedTokens, active.mediaSpans);
+      }
       // SuffixReplay during decode: the step that crossed a whole page left
       // the state at that boundary in a pooled cell. Publishing it lets a
       // follow-up turn resume there instead of replaying the reply.
-      if (result.capturedState) {
+      if (result.capturedState && exactCacheIdentity(active.request)) {
         const uint64_t block = cache_.blockAt(
             active.request.id, static_cast<uint32_t>(result.capturedBoundary));
         if (!block)
@@ -2147,6 +1989,12 @@ void Engine::apply(const BatchPlan &plan,
             block, static_cast<uint32_t>(result.capturedBoundary), now);
       }
     }
+    // Both publication paths reach here only after the batch ticket's
+    // wait(): its command completed on the GPU, and in-order execution
+    // covers anything pipelined ahead of it. In-flight work is positional
+    // beyond the committed frontier, so its window never reaches the units
+    // this scan drops. State publications above already pinned their tails.
+    cache_.releaseColdWindowUnits(active.request.id);
     const uint64_t completionTokens =
         active.exactTokens.size() - active.promptTokens;
     const bool scoring = !active.request.scoreTokens.empty();
@@ -2216,159 +2064,6 @@ void Engine::apply(const BatchPlan &plan,
       armNextStateBoundary(active);
     }
   }
-}
-
-bool Engine::inFlight(uint64_t id) const {
-  return std::any_of(
-      pending_.begin(), pending_.end(), [id](const Pending &pending) {
-        return std::any_of(pending.plan.items.begin(), pending.plan.items.end(),
-                           [id](const BatchItem &item) {
-                             return item.requestId == id;
-                           });
-      });
-}
-
-void Engine::settle(Request &active, LaneEnd end) {
-  if (active.finalized)
-    return;
-  if (active.restore || inFlight(active.request.id)) {
-    if (!active.pendingEnd)
-      active.pendingEnd = std::move(end);
-    if (!active.restore)
-      for (Pending &pending : pending_)
-        pending.ticket->abandonMask(active.request.id);
-    else if (active.restore->ticket)
-      active.restore->ticket->cancel();
-    return;
-  }
-  if (end.outcome == LaneOutcome::Cancelled)
-    finish(active, EngineFinishReason::Cancelled, {});
-  else
-    finishFailure(active, std::move(end));
-}
-
-Engine::LaneEnd Engine::deadlineEnd() {
-  return {LaneOutcome::DeadlineExceeded, std::string(kDeadlineExceededMessage)};
-}
-
-Engine::LaneEnd Engine::capacityExhausted(std::string_view what,
-                                          metal::AllocationFailure failure,
-                                          std::string_view detail) {
-  std::string message = "could not allocate " + std::string(what) + ": " +
-                        metal::allocationFailureName(failure);
-  if (!detail.empty())
-    message += " (" + std::string(detail) + ")";
-  // A lone lane judge failed: only other limits fit it.
-  message += "; the request does not fit in the memory this server may use, even after "
-             "every cached prefix was evicted: restart the server with a larger "
-             "--max-memory or a smaller --max-context";
-  return {LaneOutcome::CapacityExhausted, std::move(message)};
-}
-
-void Engine::finish(Request &active, EngineFinishReason reason,
-                    std::span<const float> optionLogits) {
-  if (reason == EngineFinishReason::Cancelled) {
-    scheduler_.cancel(active.request.id);
-  }
-  active.finalized = true;
-  const auto completionTokens =
-      static_cast<uint32_t>(active.exactTokens.size() - active.promptTokens);
-  events_.completed(active.request.id, reason, active.promptTokens,
-                    completionTokens, active.draftedTokens,
-                    active.acceptedDraftTokens, optionLogits);
-  if (reason == EngineFinishReason::Cancelled) {
-    ++counters_.cancelled;
-  } else {
-    ++counters_.completed;
-  }
-  // SuffixReplay: leave a resumable state at the generation's last full
-  // page, so a follow-up turn sharing this conversation resumes there
-  // instead of replaying every generated token through the recurrent
-  // layers. snapshot() captures committed state at its own page-aligned
-  // boundary, so the publication matches the block it names. Best effort:
-  // a missing block or a pool without a free cell leaves nothing.
-  if (active.lane && tuning().suffixReplay) {
-    const uint32_t boundary = static_cast<uint32_t>(active.exactTokens.size()) /
-                              KvCache::pageTokens * KvCache::pageTokens;
-    if (boundary) {
-      try {
-        const uint64_t block = cache_.blockAt(active.request.id, boundary);
-        // snapshot() requires the lane's committed length to be
-        // page-aligned, so only an end on the boundary can publish here;
-        // mid-reply boundaries are covered by the decode-time capture
-        // (ModelBatchItem::stateCapture, published in apply()).
-        if (block && boundary == active.exactTokens.size() &&
-            !cache_.reuseCompositeState(block, false)) {
-          std::shared_ptr<const CompositeState> state =
-              model_.snapshot(active.request.id);
-          if (state)
-            cache_.publishCompositeState(block, std::move(state), false);
-        }
-      } catch (const std::exception &) {
-      }
-    }
-  }
-  release(active);
-}
-
-void Engine::finishFailure(Request &active, LaneEnd end) {
-  scheduler_.fail(active.request.id);
-  active.finalized = true;
-  events_.failed(active.request.id, end.outcome, std::move(end.message));
-  ++counters_.failed;
-  release(active);
-}
-
-void Engine::vacateLane(Request &active, bool keepContinuation) {
-  const uint64_t id = active.request.id;
-  discardPendingStateBoundaries(active);
-  scheduler_.setPrefillBoundary(id, std::nullopt);
-  if (keepContinuation)
-    model_.suspend(id);
-  else
-    model_.end(id);
-  cache_.endRequest(id);
-  active.lane.reset();
-}
-
-void Engine::release(Request &active) {
-  active.resourceWait = {};
-  active.maskRequestedMilliseconds.reset();
-  if (active.lane || scheduler_.suspended(active.request.id)) {
-    // A resident lane gives its memory back: what failed for want of it may
-    // fit now, so the recovery drain ends and the next attempt finds out.
-    if (active.lane)
-      allocationFailed_ = false;
-    vacateLane(active, false);
-    signalResourceProgress();
-  }
-  // Every end comes here; this request's use of its replay point ends,
-  // after endRequest, so that the point is stamped newer than its KV tail.
-  active.replayPoint.reset();
-}
-
-void Engine::sweepTerminal() {
-  for (auto iterator = requests_.begin(); iterator != requests_.end();) {
-    const uint64_t id = iterator->first;
-    Request &active = iterator->second;
-    // Scheduler::expireDeadlines is the only source of a Failed phase on an
-    // unfinalized request.
-    if (scheduler_.phase(id) == Phase::Failed && !active.finalized)
-      settle(active, deadlineEnd());
-    if (!active.finalized) {
-      ++iterator;
-      continue;
-    }
-    scheduler_.remove(id);
-    iterator = requests_.erase(iterator);
-  }
-}
-
-Engine::Request &Engine::request(uint64_t id) {
-  auto found = requests_.find(id);
-  if (found == requests_.end())
-    throw std::out_of_range("unknown request");
-  return found->second;
 }
 
 } // namespace richengine::engine

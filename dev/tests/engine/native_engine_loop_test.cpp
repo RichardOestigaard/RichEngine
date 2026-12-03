@@ -8,11 +8,12 @@
 #include "TestStatus.hpp"
 #include "engine/cache/Cache.hpp"
 #include "engine/memory/MemoryControl.hpp"
-#include "engine/wire/NativeRuntime.hpp"
+#include "wire/NativeRuntime.hpp"
 #include "engine/ReleasableMemory.hpp"
 #include "metal/CommandWatchdog.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstdlib>
 #include <iostream>
@@ -943,21 +944,24 @@ void testOutOfVocabularyTokensStayRequestScoped() {
           "invalid tokens reached admission or prevented subsequent completion");
 }
 
+protocol::ReadyEvent announcedReady(const engine::NativeLoopConfig &config) {
+  LoopFixture fixture(config);
+  fixture.loop.announceReady();
+  const auto announced = fixture.events();
+  const auto *ready = announced.size() == 1
+                          ? std::get_if<protocol::ReadyEvent>(&announced.front())
+                          : nullptr;
+  require(ready, "announceReady did not send exactly one Ready event");
+  return *ready;
+}
+
 // Whether Ready announces vision for an engine admitting images of up to
 // `maxImagePatches` patches.
 bool announcedVision(uint32_t maxImagePatches) {
   engine::NativeLoopConfig config;
   config.engine.maxContext = 1024;
   config.engine.maxImagePatches = maxImagePatches;
-  LoopFixture fixture(config);
-  engine::NativeRuntime &loop = fixture.loop;
-  loop.announceReady();
-  const auto announced = fixture.events();
-  const auto *ready = announced.size() == 1
-                          ? std::get_if<protocol::ReadyEvent>(&announced.front())
-                          : nullptr;
-  require(ready, "announceReady did not send exactly one Ready event");
-  return ready->vision;
+  return announcedReady(config).vision;
 }
 
 void testReadyAnnouncesVisionWhenImagesAreAdmitted() {
@@ -965,6 +969,41 @@ void testReadyAnnouncesVisionWhenImagesAreAdmitted() {
           "Ready did not announce vision for an engine that admits images");
   require(!announcedVision(0),
           "Ready announced vision for an engine serving without it");
+}
+
+void testConfiguredBatchWidthCapsAdmissionAndReady() {
+  constexpr uint32_t physical = model::ExecutionLimits::maximumBatchWidth;
+  const std::array<std::pair<uint32_t, uint32_t>, 4> cases{{
+      {0, physical},
+      {1, 1},
+      {2, 2},
+      {physical + 9, physical},
+  }};
+  for (const auto [configured, width] : cases) {
+    engine::NativeLoopConfig config;
+    config.engine.maxContext = 1024;
+    config.engine.maxBatchWidth = configured;
+    require(announcedReady(config).maxConcurrentRequests == width,
+            "Ready did not announce the resolved admission width");
+
+    LoopFixture fixture(config, {.pages = 512});
+    engine::NativeRuntime &loop = fixture.loop;
+    loop.announceReady();
+    const uint32_t count = width + 2;
+    for (uint32_t index = 0; index < count; ++index) {
+      auto frame = request(index + 1);
+      // Distinct first tokens keep these requests out of one shared prefix.
+      frame.promptTokens.front() += 1000 * (index + 1);
+      require(loop.receive(protocol::peer::serialize(frame)),
+              "capped admission request failed");
+    }
+    runUntilIdle(loop);
+    const EngineSnapshot snapshot = loop.snapshot();
+    require(snapshot.maximumBatchWidth == width &&
+                fixture.executor.widestBatch <= width &&
+                snapshot.completed == count,
+            "admission width did not cap the engine's batches");
+  }
 }
 
 // Without vision, or past the server's per-image patch cap, an image request
@@ -1787,6 +1826,7 @@ int main() {
     testEngineFailureNamesItsReason();
     testOutOfVocabularyTokensStayRequestScoped();
     testReadyAnnouncesVisionWhenImagesAreAdmitted();
+    testConfiguredBatchWidthCapsAdmissionAndReady();
     testImageRequestBeyondVisionStaysRequestScoped();
     testStepTokensFitTheWire();
     testScoreRequestCompletesAfterFullPrompt();

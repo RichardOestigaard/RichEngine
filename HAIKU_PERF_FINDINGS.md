@@ -62,8 +62,8 @@ Scope: Python server layer and C++/ObjC++ Metal runtime.
 ### Already lean (skip)
 
 - CRC32C uses ARM intrinsics. `runtime/model/Crc32c.hpp`
-- Hand-written JSON quoting only. `runtime/engine/wire/Json.hpp`
-- Binary frame protocol. `runtime/engine/wire/Protocol.cpp`
+- Hand-written JSON quoting only. `runtime/Json.hpp`
+- Binary frame protocol. `runtime/wire/Protocol.cpp`
 - Do not add nlohmann, simdjson, or rapidjson.
 
 ### Hash maps

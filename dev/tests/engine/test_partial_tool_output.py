@@ -1095,6 +1095,33 @@ class TextAfterToolCallTests(unittest.TestCase):
             ],
         )
 
+    def test_an_undeclared_tool_call_is_text_in_every_protocol(self):
+        # A call of a tool the request does not declare is no call: the
+        # client reads the text the model wrote, and a declared call after
+        # it still reads.
+        undeclared = (
+            "<tool_call>\n<function=search>\n<parameter=query>\nx\n"
+            "</parameter>\n</function>\n</tool_call>"
+        )
+        text = "Let me check.\n" + undeclared + "\n" + weather_call("Paris")
+        for path, output in (
+            ("/v1/chat/completions", chat_output),
+            ("/v1/responses", responses_output),
+            ("/v1/messages", messages_output),
+        ):
+            for stream in (False, True):
+                with self.subTest(path=path, stream=stream):
+                    status, payload = respond(path, text, stream, False)
+                    self.assertEqual(status, 200, payload)
+                    items, _ = output(payload, stream)
+                    kinds = [kind for kind, _ in items]
+                    # Exactly one call: the declared one.
+                    self.assertEqual(kinds.count("call"), 1, items)
+                    self.assertIn(("call", '{"city":"Paris"}'), items)
+                    texted = "".join(value for kind, value in items if kind == "text")
+                    self.assertIn("<function=search>", texted)
+                    self.assertIn("Let me check.", texted)
+
     def test_thinking_only_output_ends_with_an_empty_text_block_in_both_modes(self):
         for path, output in (
             ("/v1/responses", responses_output),

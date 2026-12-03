@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -49,6 +50,11 @@ struct ModelMemoryFootprint final {
   // The prefill FFN's Neural Engine split (ops::AneFfn::plannedBytes); zero
   // without one.
   uint64_t aneFfnBytes = 0;
+  // A pure dense target (Granite's attention-only layout) carries no
+  // recurrent lane cells. With a Null draft the lane state is legitimately
+  // zero bytes; the validation below only requires nonzero lane state when
+  // one of the two contributors exists.
+  bool targetHasRecurrentState = true;
 };
 
 struct ModelMemoryProfile final {
@@ -56,6 +62,9 @@ struct ModelMemoryProfile final {
   uint32_t maximumContextTokens = 0;
   kv::Layout targetKvLayout;
   ModelMemoryFootprint footprint;
+  // Primary-geometry attention layers attend over this trailing window;
+  // zero is full causal. Storage still charges them linearly today.
+  uint32_t slidingWindowTokens = 0;
 
   [[nodiscard]] std::optional<std::string> validationError() const;
   [[nodiscard]] uint64_t fixedRuntimeBytes() const;
@@ -156,6 +165,28 @@ struct EngineMemoryBreakdown {
   [[nodiscard]] std::string toStatusJson() const;
   [[nodiscard]] std::string describe() const;
 };
+
+// How many lanes' per-lane state fits the elastic budget after the warmup KV
+// runway. This affordability estimate is intentionally conservative: it does
+// not lend the shared decode, planner-cache, or volatile-pool slack to lane
+// admission. The result is always clamped to at least one lane and at most
+// the compiled ABI width.
+[[nodiscard]] inline uint32_t
+affordableBatchWidth(const EngineMemoryBreakdown &breakdown) noexcept {
+  const uint32_t physical = breakdown.maximumBatchWidth;
+  if (!breakdown.laneStateBytes || !breakdown.kvPageBytes)
+    return 1;
+  const uint64_t runwayPages = kvRunwayPages(breakdown.kvExtentPages);
+  if (runwayPages >
+      std::numeric_limits<uint64_t>::max() / breakdown.kvPageBytes)
+    return 1;
+  const uint64_t runwayBytes = runwayPages * breakdown.kvPageBytes;
+  const uint64_t available = breakdown.dynamicBudgetBytes > runwayBytes
+                                 ? breakdown.dynamicBudgetBytes - runwayBytes
+                                 : 0;
+  const uint64_t lanes = available / breakdown.laneStateBytes;
+  return static_cast<uint32_t>(std::clamp<uint64_t>(lanes, 1, physical));
+}
 
 struct BudgetValidationStatus {
   bool valid = false;

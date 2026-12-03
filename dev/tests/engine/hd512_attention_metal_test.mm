@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -186,7 +187,7 @@ Case makeCase(id<MTLDevice> device, Format format, uint32_t committed,
   data.params = {committed, rows, data.stride, pages,
                  richengine_kv_layer(data.extentPages, data.dataBytes,
                                      data.scaleBytes, kLayer),
-                 splits, 0.0f};
+                 splits, 0.0f, 0, 0};
 
   std::mt19937 random(seed);
   const auto code = [&] {
@@ -353,10 +354,16 @@ struct Scratch {
   id<MTLBuffer> output;
 };
 
-Scratch makeScratch(id<MTLDevice> device, uint64_t slots, uint64_t outElements) {
-  return {makeBuffer(device, slots * kFused * kDim * sizeof(BFloat16Bits)),
-          makeBuffer(device, slots * kFused * 2 * sizeof(float)),
+Scratch makeScratch(id<MTLDevice> device, uint64_t slots, uint64_t outElements,
+                    uint64_t fusedRows = kFused) {
+  return {makeBuffer(device, slots * fusedRows * kDim * sizeof(BFloat16Bits)),
+          makeBuffer(device, slots * fusedRows * 2 * sizeof(float)),
           makeBuffer(device, outElements * sizeof(BFloat16Bits))};
+}
+
+void poisonScratch(const Scratch &scratch) {
+  std::memset(scratch.partials.contents, 0xFF, scratch.partials.length);
+  std::memset(scratch.statistics.contents, 0xFF, scratch.statistics.length);
 }
 
 // Encode one prefill/canvas split (and, when reduce is set, the shared
@@ -403,6 +410,7 @@ std::vector<uint16_t> runPrefill(id<MTLCommandQueue> queue,
   auto scratch =
       makeScratch(queue.device, slots, uint64_t{kKvHeads} * data.stride *
                                            kGroup * kDim);
+  poisonScratch(scratch);
   id<MTLCommandBuffer> command = [queue commandBuffer];
   id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
   encodePrefillSplit(encoder, split, data, scratch, windowedSlot, canvas);
@@ -435,12 +443,15 @@ std::vector<uint16_t> runVerify(id<MTLCommandQueue> queue,
                     uint64_t{row} * kGroup + g) *
                        kDim +
                    d] = source[data.queryIndex(head, row, g, d)];
-  auto scratch = makeScratch(queue.device, slots, lanes * laneElements);
+  constexpr uint32_t verifyFused = kVerifyRows * kGroup;
+  auto scratch =
+      makeScratch(queue.device, slots, lanes * laneElements, verifyFused);
+  poisonScratch(scratch);
   std::array<VerifyAttentionParams, 4> params{};
   for (uint32_t lane = 0; lane < lanes; ++lane)
     params[lane] = {data.committed, data.params.page_table_entries,
                     data.params.kv, data.splits, data.splits,
-                    kVerifyRows, kVerifyRows, 0.0f};
+                    kVerifyRows, kVerifyRows, 0.0f, 0, 0};
   id<MTLCommandBuffer> command = [queue commandBuffer];
   id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
   [encoder setComputePipelineState:split];
@@ -465,7 +476,7 @@ std::vector<uint16_t> runVerify(id<MTLCommandQueue> queue,
   [encoder setBytes:params.data()
               length:sizeof(VerifyAttentionParams) * params.size()
              atIndex:3];
-  [encoder dispatchThreadgroups:MTLSizeMake(kKvHeads, kFused, lanes)
+  [encoder dispatchThreadgroups:MTLSizeMake(kKvHeads, verifyFused, lanes)
           threadsPerThreadgroup:MTLSizeMake(kDim, 1, 1)];
   [encoder endEncoding];
   finish(command);
@@ -498,6 +509,17 @@ Comparison compare(const std::vector<uint16_t> &a,
   }
   result.cosine = dot / std::sqrt(asq * bsq);
   return result;
+}
+
+uint64_t fingerprintBits(const std::vector<uint16_t> &values,
+                         uint64_t hash = 14695981039346656037ull) {
+  for (const uint16_t value : values) {
+    hash ^= value & 0xff;
+    hash *= 1099511628211ull;
+    hash ^= value >> 8;
+    hash *= 1099511628211ull;
+  }
+  return hash;
 }
 
 // µs per split-dispatch iteration, `iterations` encoded back to back in one
@@ -681,6 +703,33 @@ int main(int argc, char **argv) {
       require(compare(va, vb).mismatched == 0,
               "verify swa hd512_m2 output differs");
       std::cout << "parity q8 swa canvas+verify: bitwise identical\n";
+      }
+    }
+
+    // Cross-metallib fingerprint of the windowed dead-split case: at 8192
+    // committed tokens, window 1024 and 32 splits, 24 of the 29 written
+    // splits cover only pages below row zero's window. Scratch is poisoned,
+    // so a reduce that still reads an elided slot consumes NaNs instead of
+    // the zero partials the baseline wrote there.
+    {
+      auto data = makeCase(device, Format::Int8, 8192, 64, 32, 0x5a11);
+      data.window = 1024;
+      const auto prefillTwo = tryMakePipeline(
+          device, library,
+          std::string(richengine::ops::kPrefillAttention) + "_q8_split_swa_hd512_m2");
+      const auto verifyTwo = tryMakePipeline(
+          device, library, std::string(richengine::ops::kVerifyAttentionQ8SplitSwaHd512M2));
+      if (!prefillTwo || !verifyTwo) {
+        printf("skipped q8 swa fingerprint: kernel exceeds the device's threadgroup memory\n");
+      } else {
+        const auto pb = runPrefill(queue, prefillTwo, prefillReduce, data,
+                                   true, false);
+        const auto vb = runVerify(queue, verifyTwo, verifyReduce, data, 2, true);
+        uint64_t fingerprint = fingerprintBits(pb);
+        fingerprint = fingerprintBits(vb, fingerprint);
+        std::cout << "swa fingerprint committed=8192 window=1024 splits=32: 0x"
+                  << std::hex << std::setw(16) << std::setfill('0')
+                  << fingerprint << std::dec << "\n";
       }
     }
 

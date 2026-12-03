@@ -8,6 +8,7 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/abi/Mtp.h"
 #include "metal/abi/Sampling.h"
+#include "metal/kernels/common/lane_bindings.h"
 
 // The NeoX half-split rotary of a head row whose float4s one lane each of
 // a 32-lane group holds: lane l holds dims 4l..4l+3 and pairs with
@@ -70,25 +71,9 @@ inline void mtp_store_head(device bfloat *out, float4 v, uint lane) {
   out[lane * 4 + 3] = bfloat(v.w);
 }
 
-// The lanes' ring buffers, one layer of keys and values, as four
-// buffer-pair arguments like the draft attention kernels'.
-struct MtpLanes {
-  device bfloat *k0;
-  device bfloat *k1;
-  device bfloat *k2;
-  device bfloat *k3;
-  device bfloat *v0;
-  device bfloat *v1;
-  device bfloat *v2;
-  device bfloat *v3;
-};
-
-inline device bfloat *mtp_lane_key(thread const MtpLanes &l, uint lane) {
-  return lane == 0 ? l.k0 : lane == 1 ? l.k1 : lane == 2 ? l.k2 : l.k3;
-}
-inline device bfloat *mtp_lane_value(thread const MtpLanes &l, uint lane) {
-  return lane == 0 ? l.v0 : lane == 1 ? l.v1 : lane == 2 ? l.v2 : l.v3;
-}
+// The lanes' ring buffers, one layer of keys and values, bind one buffer
+// per physical lane (ops::appendLaneBindings) and select by lane with the
+// width-aware lane_bindings.h macros, like the draft attention kernels'.
 
 // The flat token list the embedding gather reads. Mode 0 is the decode
 // anchor (the packed draft input's row 0 of each lane); mode 2 a prefill
@@ -129,12 +114,11 @@ inline float mtp_group_sum(float v, uint lane, uint sg,
 kernel void mtp_ehtoken(device const bfloat *captured [[buffer(0)]],
                         device const bfloat *embed [[buffer(1)]],
                         device const float *hnorm [[buffer(2)]],
-                        device const bfloat *a0 [[buffer(3)]],
-                        device const bfloat *a1 [[buffer(4)]],
-                        device const bfloat *a2 [[buffer(5)]],
-                        device const bfloat *a3 [[buffer(6)]],
-                        device bfloat *eh [[buffer(7)]],
-                        constant MtpEhTokenParams &p [[buffer(8)]],
+                        RICHENGINE_LANE_BUFFER_ARGS(device const bfloat *, a, 3),
+                        device bfloat *eh
+                            [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+                        constant MtpEhTokenParams &p
+                            [[buffer(4 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
                         uint2 group [[threadgroup_position_in_grid]],
                         uint tid [[thread_index_in_threadgroup]],
                         uint lane [[thread_index_in_simdgroup]],
@@ -143,8 +127,7 @@ kernel void mtp_ehtoken(device const bfloat *captured [[buffer(0)]],
   const uint row = group.x, s = group.y;
   if (row >= p.rows) return;
   const uint width = p.streams * p.hidden;
-  device const bfloat *anchor =
-      row == 0 ? a0 : row == 1 ? a1 : row == 2 ? a2 : a3;
+  device const bfloat *anchor = RICHENGINE_LANE_SELECT(row, a);
   device const bfloat *stream =
       (p.source ? anchor : captured) +
       ulong(p.source ? 0 : p.sourceBase + row) * width + s * p.hidden;
@@ -211,21 +194,15 @@ kernel void mtp_kv_store(device const bfloat *queries [[buffer(0)]],
                          device const uint *positions [[buffer(5)]],
                          device const uint *retained [[buffer(6)]],
                          device bfloat *outQueries [[buffer(7)]],
-                         device bfloat *keys0 [[buffer(8)]],
-                         device bfloat *keys1 [[buffer(9)]],
-                         device bfloat *keys2 [[buffer(10)]],
-                         device bfloat *keys3 [[buffer(11)]],
-                         device bfloat *values0 [[buffer(12)]],
-                         device bfloat *values1 [[buffer(13)]],
-                         device bfloat *values2 [[buffer(14)]],
-                         device bfloat *values3 [[buffer(15)]],
-                         constant MtpKvStoreParams &p [[buffer(16)]],
+                         RICHENGINE_LANE_BUFFER_ARGS(device bfloat *, keys, 8),
+                         RICHENGINE_LANE_BUFFER_ARGS(device bfloat *, values,
+                                                     8 + RICHENGINE_MAXIMUM_BATCH_WIDTH),
+                         constant MtpKvStoreParams &p
+                             [[buffer(8 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
                          uint2 group [[threadgroup_position_in_grid]],
                          uint lane [[thread_index_in_simdgroup]]) {
   const uint row = group.x, head = group.y;
   if (row >= p.rows) return;
-  const MtpLanes rings{keys0, keys1, keys2, keys3,
-                      values0, values1, values2, values3};
   uint batch = row, position = 0;
   if (p.mode == 0) {
     position = positions[batch * p.posStride] - 1 + p.pass;
@@ -255,12 +232,12 @@ kernel void mtp_kv_store(device const bfloat *queries [[buffer(0)]],
   k = mtp_head_norm(k, keyNorm, p.headDim, p.rmsEps, lane);
   k = mtp_head_rope(k, p.headDim, p.rotaryPairs, p.ropeTheta,
                     float(position), lane);
-  mtp_store_head(mtp_lane_key(rings, batch) +
+  mtp_store_head(RICHENGINE_LANE_SELECT(batch, keys) +
                      (ulong(kv) * p.ring + slot) * p.headDim,
                  k, lane);
   device const bfloat *vsrc =
       values + ulong(row) * p.kvHeads * p.headDim + kv * p.headDim + lane * 4;
-  device bfloat *vout = mtp_lane_value(rings, batch) +
+  device bfloat *vout = RICHENGINE_LANE_SELECT(batch, values) +
       ulong(kv) * p.ring * p.headDim + lane * 4 * p.ring + slot;
   vout[0] = vsrc[0];
   vout[p.ring] = vsrc[1];
@@ -306,26 +283,22 @@ kernel void mtp_kv_store_prefill(device const bfloat *keys [[buffer(0)]],
 // output dims it owns; the online softmax folds each tile into the
 // running max and sum.
 kernel void mtp_attention(device const bfloat *queries [[buffer(0)]],
-                          device bfloat *keys0 [[buffer(1)]],
-                          device bfloat *keys1 [[buffer(2)]],
-                          device bfloat *keys2 [[buffer(3)]],
-                          device bfloat *keys3 [[buffer(4)]],
-                          device bfloat *values0 [[buffer(5)]],
-                          device bfloat *values1 [[buffer(6)]],
-                          device bfloat *values2 [[buffer(7)]],
-                          device bfloat *values3 [[buffer(8)]],
-                          device const uint *positions [[buffer(9)]],
-                          device bfloat *out [[buffer(10)]],
-                          constant MtpAttentionParams &p [[buffer(11)]],
+                          RICHENGINE_LANE_BUFFER_ARGS(device bfloat *, keys, 1),
+                          RICHENGINE_LANE_BUFFER_ARGS(device bfloat *, values,
+                                                      1 + RICHENGINE_MAXIMUM_BATCH_WIDTH),
+                          device const uint *positions
+                              [[buffer(1 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+                          device bfloat *out
+                              [[buffer(2 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+                          constant MtpAttentionParams &p
+                              [[buffer(3 + 2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
                           uint2 group [[threadgroup_position_in_grid]],
                           uint lane [[thread_index_in_simdgroup]]) {
   threadgroup float q[128];
   const uint batch = group.x, head = group.y;
   const uint kv = head / (p.heads / p.kvHeads);
-  const MtpLanes rings{keys0, keys1, keys2, keys3,
-                      values0, values1, values2, values3};
-  device const bfloat *rk = mtp_lane_key(rings, batch);
-  device const bfloat *rv = mtp_lane_value(rings, batch);
+  device const bfloat *rk = RICHENGINE_LANE_SELECT(batch, keys);
+  device const bfloat *rv = RICHENGINE_LANE_SELECT(batch, values);
   const uint length = positions[batch * p.posStride] + p.pass;
   {
     device const bfloat *src = queries + ulong(batch) * p.heads * p.headDim +
@@ -511,19 +484,16 @@ kernel void mtp_argmax(device const float *logits [[buffer(0)]],
 // lane's slot.
 kernel void mtp_anchor_commit(device const bfloat *captured [[buffer(0)]],
                               device const uint *retained [[buffer(1)]],
-                              device bfloat *a0 [[buffer(2)]],
-                              device bfloat *a1 [[buffer(3)]],
-                              device bfloat *a2 [[buffer(4)]],
-                              device bfloat *a3 [[buffer(5)]],
-                              constant MtpAnchorParams &p [[buffer(6)]],
+                              RICHENGINE_LANE_BUFFER_ARGS(device bfloat *, a, 2),
+                              constant MtpAnchorParams &p
+                                  [[buffer(2 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
                               uint group [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]]) {
   if (group >= p.lanes) return;
-  const MtpLanes lanes{a0, a1, a2, a3, a0, a1, a2, a3};
   device const bfloat *src =
       captured +
       (ulong(group) * p.sourceStride + retained[group] - 1) * p.width;
-  device bfloat *dst = mtp_lane_key(lanes, group);
+  device bfloat *dst = RICHENGINE_LANE_SELECT(group, a);
   for (uint i = tid; i < p.width; i += 256) dst[i] = src[i];
 }
 

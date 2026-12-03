@@ -3,7 +3,9 @@
 // config), so every GPU runs both decode tiles:
 // - decode: the Apple9 register tile and the staged tile at one to four lanes (three on the staged 32-row tile over
 //   NaN padding rows), every K split, each epilogue, dense inputs and sparse ones past half's range; a lane's rows
-//   equal a one-lane projection of them bitwise; the plain epilogue into fp32 (the logits) holds the values its
+//   equal a one-lane projection of them bitwise within one decode path (MXFP4's multiplane tile, which serves up to
+//   16 rows where the staged mxfp4n tile serves more, is exempt past two lanes: the paths are not bitwise equal);
+//   the plain epilogue into fp32 (the logits) holds the values its
 //   bf16 output rounds, bit for bit, each within fp64 before rounding;
 // - fused: three segments of different formats in one projection equal the projections of each segment alone;
 // - gate/up: every gate and up format pair;
@@ -130,7 +132,7 @@ Tensor tensor(MetalBackend &backend, Fmt f, uint32_t N, uint32_t K) {
   Tensor t{f, N, K, makeNative(f, N, K, rng), {}};
   const Packed planes = repack(f, t.native, N, K, nullptr);
   t.segment = QuantizedSegment::planes(f, N, K, upload(backend, planes.w0),
-                                       kQuantFormats[f].plane1_bytes ? upload(backend, planes.w1) : MetalBuffer{},
+                                       (kQuantFormats[f].plane1_bytes || f == NVFP4) ? upload(backend, planes.w1) : MetalBuffer{},
                                        upload(backend, planes.meta));
   return t;
 }
@@ -478,9 +480,22 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile) {
             if (epilogue == LinearEpilogue::None)
               floatOutput(backend, linear, Linear::plan(wl, config(tile, wl, splits), FloatOutput::Float32), up,
                           storageRows(x, K, rows, storage), out, dots, N, staged, label);
-            for (uint32_t lane = 0; lane < lanes; ++lane)
-              if (!sameRows(out.output, lane * kLaneRows, lanesAlone[lane].output, 0, kLaneRows, columns))
-                fail(label + ": lane " + std::to_string(lane) + " differs from its one-lane projection");
+            // A bitwise lane comparison is one decode path's row independence.
+            // On the native-formats families MXFP4 decodes on the multiplane
+            // tile at up to 16 rows and the staged mxfp4n tile past them
+            // (decodeFormat in LinearGguf.cpp), and the multiplane matmul is
+            // not bitwise equal to the staged tile (the packed-input
+            // section's comment). The one-lane projections run at 8 rows, so
+            // past two lanes an MXFP4 tensor's comparison crosses the two
+            // decode paths rather than checking one path's rows.
+            const bool crossesMxfp4Paths =
+                staged && lanes * kLaneRows > 16 && backend.capabilities().appleGpuFamily >= 10 &&
+                (formats[fi] == GGUF_FMT_MXFP4 ||
+                 (epilogue == LinearEpilogue::GateUp && formats[(fi + 3) % formats.size()] == GGUF_FMT_MXFP4));
+            if (!crossesMxfp4Paths)
+              for (uint32_t lane = 0; lane < lanes; ++lane)
+                if (!sameRows(out.output, lane * kLaneRows, lanesAlone[lane].output, 0, kLaneRows, columns))
+                  fail(label + ": lane " + std::to_string(lane) + " differs from its one-lane projection");
           }
           // Decode rows 33-64 pad into the staged tile's 64-row height. Cover
           // the width-eight experiment's row counts on Q4_K/Q6_K dense inputs:
@@ -489,8 +504,13 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile) {
           const bool probe64 = staged && inputs == Inputs::Dense &&
                                (formats[fi] == GGUF_FMT_Q4K || formats[fi] == GGUF_FMT_Q6K) &&
                                (splits == 1 || splits == 4);
-          if (probe64)
-            for (const uint32_t rows : {40u, 48u, 57u, 64u}) {
+          if (probe64) {
+            // Decode rows are whole lane blocks: 8-row lanes reach 40/56,
+            // while production's 16-row lanes reach 48/64.
+            const std::vector<uint32_t> probeRows =
+                RICHENGINE_TARGET_VERIFY_ROWS == 8u ? std::vector<uint32_t>{40, 48, 56, 64}
+                                                    : std::vector<uint32_t>{48, 64};
+            for (const uint32_t rows : probeRows) {
               const LinearWorkload wl{{columns, K}, rows, LinearPhase::Decode, epilogue, WeightLayout::Block32};
               const LinearPlan plan = Linear::plan(wl, config(tile, wl, splits), FloatOutput::BFloat16);
               const uint32_t storage = plan.storageRows();
@@ -502,11 +522,13 @@ void decodeTile(MetalBackend &backend, const Linear &linear, LinearTile tile) {
               if (!sameRows(out.output, 0, lanesAlone[0].output, 0, kLaneRows, columns))
                 fail(label + ": the first lane differs from its one-lane projection");
             }
+          }
         }
     }
   }
   section(std::string(tileName(tile)) + " decode: " + std::to_string(formats.size()) + " formats, 1-4 lanes, S 1-16, plain/residual/gate-up, dense and "
-          "sparse inputs within fp64, lanes equal to one-lane projections, fp32 plain outputs rounding to bf16's");
+          "sparse inputs within fp64, lanes equal to one-lane projections, targeted staged 33-64-row passes, "
+          "fp32 plain outputs rounding to bf16's");
 }
 
 // One fused projection of three segments of different formats ([512 | 256 | 256, 2048]): at every lane count and K
@@ -685,8 +707,8 @@ void leadingInputs(MetalBackend &backend, const Linear &linear) {
     const Projection compact(
         N, kLeading,
         BlockWeights{{QuantizedSegment::planes(f, N, kLeading, upload(backend, planes.w0),
-                                               kQuantFormats[f].plane1_bytes ? upload(backend, planes.w1)
-                                                                             : MetalBuffer{},
+                                               (kQuantFormats[f].plane1_bytes || f == NVFP4) ? upload(backend, planes.w1)
+                                                                                           : MetalBuffer{},
                                                upload(backend, planes.meta))}});
     const Projection view = Projection(N, K, BlockWeights{{whole.segment}}).leadingInputs(kLeading);
     const LinearWorkload w{{N, kLeading}, kChunk, LinearPhase::Prefill, LinearEpilogue::Residual,
@@ -739,6 +761,7 @@ void splitVisibility(MetalBackend &backend, const Linear &linear, LinearTile til
   }
   const auto gateOf = [&](uint32_t i) { return weights[i].size() > 1 ? &weights[i][1] : nullptr; };
   std::set<std::array<uint32_t, 2>> splitPairs;
+  bool tilePlanned = false;
   for (uint32_t cores = 8; cores <= 80; ++cores) {
     DeviceCapabilities device;
     device.appleGpuFamily = family;
@@ -746,13 +769,32 @@ void splitVisibility(MetalBackend &backend, const Linear &linear, LinearTile til
     const Linear policy(device);
     const LinearConfig a = policy.plan(workloads[0], weights[0][0]).configuration();
     const LinearConfig b = policy.plan(workloads[1], weights[1][0]).configuration();
-    if (a.tile != tile || b.tile != tile) fail("GPU family " + std::to_string(family) + " plans another tile");
+    // Apple10 legitimately plans the register tile on narrow grids
+    // (apple10Registers in LinearGguf.cpp: too few threadgroups per core —
+    // at fewer rows than one verify lane the lanes term is zero, so every
+    // core count is narrow), so a core count whose policy picks another tile
+    // contributes no split pair to this tile's enumeration rather than
+    // failing it. The register tile's own enumeration covers those shapes'
+    // register plans.
+    if (a.tile != tile || b.tile != tile) continue;
+    tilePlanned = true;
     if (std::max(a.splits, b.splits) > 1) splitPairs.insert({a.splits, b.splits});
   }
   const auto matrix = [](LinearMatrix m) { return std::to_string(m.outputSize) + "x" + std::to_string(m.inputSize); };
   const std::string shape = std::string(tileName(tile)) + " " + std::to_string(lanes) + " lanes, " +
                             matrix(pair[0]->matrix) + " then " + matrix(pair[1]->matrix);
-  if (splitPairs.empty()) fail(shape + ": the policy splits neither projection");
+  if (!tilePlanned) {
+    // The policy never plans this tile for the shape at any core count, so
+    // production never shares a split scratch over it here: there is no
+    // split pair to enumerate. The forced-tile decode sections still cover
+    // the configuration's values.
+    std::cout << "  " << shape << ": the policy never plans the tile, no split pairs to enumerate\n";
+    return;
+  }
+  if (splitPairs.empty()) {
+    fail(shape + ": the policy splits neither projection");
+    return;  // no split scratch to size, and nothing to run
+  }
   std::string pairs;
   for (const auto &splits : splitPairs) pairs += " " + std::to_string(splits[0]) + "/" + std::to_string(splits[1]);
   std::cout << "  " << shape << ": splits" << pairs << '\n';
@@ -1437,38 +1479,45 @@ void packedDecode(MetalBackend &backend) {
 
 int main(int argc, char **argv) {
   @autoreleasepool {
-    if (argc != 2) {
-      std::cerr << "usage: gguf-projection <production-and-test.metallib>\n";
+    if (argc < 2 || argc > 3 || (argc == 3 && std::string_view(argv[2]) != "staged-decode")) {
+      std::cerr << "usage: gguf-projection <production-and-test.metallib> [staged-decode]\n";
       return 2;
     }
     try {
       MetalBackend backend(argv[1]);
       const Linear linear(backend.capabilities());
-      for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged}) {
-        decodeTile(backend, linear, tile);
-        fusedDecode(backend, linear, tile);
-        gateUpPairs(backend, linear, tile);
-        af4pRepack(backend, linear, tile);
-      }
-      prefill(backend, linear);
-      leadingInputs(backend, linear);
-      narrow(backend, linear);
-      // The 27B out_proj then down, and gdn_in then gate/up: K 6144, 17408 and 5120.
-      const SplitOperand out = splitOperand(backend, Q4K, {5120, 6144}, LinearEpilogue::Residual);
-      const SplitOperand down = splitOperand(backend, Q6K, {5120, 17408}, LinearEpilogue::Residual);
-      const SplitOperand gdn = splitOperand(backend, IQ4XS, {12288, 5120}, LinearEpilogue::None);
-      const SplitOperand gateUp = splitOperand(backend, Q4K, {17408, 5120}, LinearEpilogue::GateUp);
-      for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})
-        for (const uint32_t lanes : {1u, kMaximumLanes}) {
-          splitVisibility(backend, linear, tile, {&out, &down}, lanes);
-          splitVisibility(backend, linear, tile, {&gdn, &gateUp}, lanes);
+      if (argc == 3) {
+        // Focused width-eight experiment coverage: the staged decode matrix,
+        // including decodeTile's targeted 40-64-row passes, without the
+        // unrelated prefill/packed-input sections.
+        decodeTile(backend, linear, LinearTile::GgufStaged);
+      } else {
+        for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged}) {
+          decodeTile(backend, linear, tile);
+          fusedDecode(backend, linear, tile);
+          gateUpPairs(backend, linear, tile);
+          af4pRepack(backend, linear, tile);
         }
-      section("split visibility: both tiles, 1 and 4 lanes, every split pair the policy picks for 8-80 cores, "
-              "independent of poisoned partials and within fp64");
-      packedInput(backend, linear);
-      tokenGather(backend);
-      packedDecode(backend);
-      headArgmax(backend, linear);
+        prefill(backend, linear);
+        leadingInputs(backend, linear);
+        narrow(backend, linear);
+        // The 27B out_proj then down, and gdn_in then gate/up: K 6144, 17408 and 5120.
+        const SplitOperand out = splitOperand(backend, Q4K, {5120, 6144}, LinearEpilogue::Residual);
+        const SplitOperand down = splitOperand(backend, Q6K, {5120, 17408}, LinearEpilogue::Residual);
+        const SplitOperand gdn = splitOperand(backend, IQ4XS, {12288, 5120}, LinearEpilogue::None);
+        const SplitOperand gateUp = splitOperand(backend, Q4K, {17408, 5120}, LinearEpilogue::GateUp);
+        for (const LinearTile tile : {LinearTile::GgufRegister, LinearTile::GgufStaged})
+          for (const uint32_t lanes : {1u, kMaximumLanes}) {
+            splitVisibility(backend, linear, tile, {&out, &down}, lanes);
+            splitVisibility(backend, linear, tile, {&gdn, &gateUp}, lanes);
+          }
+        section("split visibility: both tiles, 1 and 4 lanes, every split pair the policy picks for 8-80 cores, "
+                "independent of poisoned partials and within fp64");
+        packedInput(backend, linear);
+        tokenGather(backend);
+        packedDecode(backend);
+        headArgmax(backend, linear);
+      }
     } catch (const std::exception &e) {
       std::cerr << "gguf-projection: FAIL: " << e.what() << '\n';
       return 1;

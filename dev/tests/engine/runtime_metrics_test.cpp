@@ -1,6 +1,6 @@
 #include "ScopedTestConfig.hpp"
 #include "TestChecks.hpp"
-#include "engine/wire/Status.hpp"
+#include "wire/Status.hpp"
 
 #include <cmath>
 #include <cstdlib>

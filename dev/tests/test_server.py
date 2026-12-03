@@ -173,6 +173,9 @@ class FakeTokenizer:
     def convert_tokens_to_ids(self, token):
         return 26 if token == "</think>" else None
 
+    def get_vocab(self):
+        return self.backend_tokenizer.get_vocab()
+
 
 class EndFailTokenizer(FakeTokenizer):
     def __init__(self):
@@ -1002,6 +1005,160 @@ class ServerTest(unittest.TestCase):
                 raise AssertionError(f"SSE event mismatch: {event} != {data['type']}")
             events.append(data)
         return events
+
+    def _post_in_thread(self, harness, body=None):
+        if body is None:
+            body = self.body()
+        result = []
+
+        def run():
+            try:
+                result.append(
+                    harness.request("POST", "/v1/chat/completions", body)
+                )
+            except BaseException as error:
+                result.append(error)
+
+        thread = threading.Thread(target=run, daemon=True)
+        thread.start()
+        return thread, result
+
+    @staticmethod
+    def _join_thread(thread, result):
+        thread.join(2)
+        if thread.is_alive():
+            raise AssertionError("request thread did not finish")
+        if isinstance(result[0], BaseException):
+            raise result[0]
+        return result[0]
+
+    def test_drain_lets_started_request_finish_and_rejects_new(self):
+        plan = Plan([[4], [5]], block=True)
+        runtime = FakeRuntime(plan)
+        harness = self.harness(runtime)
+        thread, result = self._post_in_thread(harness)
+        self.assertTrue(plan.started.wait(1))
+
+        drain_thread = threading.Thread(
+            target=harness.backend.drain, args=(2,), daemon=True
+        )
+        drain_thread.start()
+        deadline = time.monotonic() + 1
+        while not harness.backend.is_closing() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(harness.backend.is_closing())
+        self.assertEqual(harness.request("GET", "/ready")[0], 503)
+        status, _content_type, payload = harness.request(
+            "POST", "/v1/chat/completions", self.body()
+        )
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(payload)["error"]["code"], "server_shutdown")
+        self.assertFalse(runtime.calls[0].cancel_requested)
+
+        plan.release.set()
+        status, _content_type, _payload = self._join_thread(thread, result)
+        self.assertEqual(status, 200)
+        drain_thread.join(2)
+        self.assertFalse(drain_thread.is_alive())
+        self.assertTrue(runtime.closed)
+
+    def test_drain_lets_started_stream_finish(self):
+        plan = Plan([[4], [5]], block=True)
+        runtime = FakeRuntime(plan)
+        harness = self.harness(runtime)
+        thread, result = self._post_in_thread(harness, self.body(stream=True))
+        self.assertTrue(plan.started.wait(1))
+
+        drain_thread = threading.Thread(
+            target=harness.backend.drain, args=(2,), daemon=True
+        )
+        drain_thread.start()
+        plan.release.set()
+        status, content_type, payload = self._join_thread(thread, result)
+        self.assertEqual((status, content_type), (200, "text/event-stream"))
+        events = [
+            line[6:]
+            for line in payload.decode().splitlines()
+            if line.startswith("data: ")
+        ]
+        self.assertEqual(events[-1], "[DONE]")
+        self.assertNotIn("server_shutdown", payload.decode())
+        drain_thread.join(2)
+        self.assertFalse(drain_thread.is_alive())
+
+    def test_drain_fails_request_waiting_for_native_admission(self):
+        plan = Plan([[4]], before_start=True)
+        runtime = FakeRuntime(plan)
+        harness = self.harness(runtime)
+        thread, result = self._post_in_thread(harness)
+        deadline = time.monotonic() + 1
+        while not runtime.calls and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertTrue(runtime.calls)
+
+        harness.backend.begin_drain()
+        status, _content_type, payload = self._join_thread(thread, result)
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(payload)["error"]["code"], "server_shutdown")
+        self.assertTrue(runtime.calls[0].cancel_requested)
+
+    def test_drain_timeout_forces_started_request(self):
+        plan = Plan([[4], [5]], block=True)
+        runtime = FakeRuntime(plan)
+        harness = self.harness(runtime)
+        thread, result = self._post_in_thread(harness)
+        self.assertTrue(plan.started.wait(1))
+
+        harness.backend.drain(0.02)
+        status, _content_type, payload = self._join_thread(thread, result)
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(payload)["error"]["code"], "server_shutdown")
+        self.assertTrue(runtime.calls[0].cancel_requested)
+        self.assertTrue(runtime.closed)
+
+    def test_close_still_cancels_started_request_immediately(self):
+        plan = Plan([[4], [5]], block=True)
+        runtime = FakeRuntime(plan)
+        harness = self.harness(runtime)
+        thread, result = self._post_in_thread(harness)
+        self.assertTrue(plan.started.wait(1))
+
+        harness.backend.close()
+        status, _content_type, payload = self._join_thread(thread, result)
+        self.assertEqual(status, 503)
+        self.assertEqual(json.loads(payload)["error"]["code"], "server_shutdown")
+        self.assertTrue(runtime.calls[0].cancel_requested)
+
+    def test_preparation_waiter_fails_promptly_when_shutdown_starts(self):
+        closing = threading.Event()
+        backend = SimpleNamespace(is_closing=closing.is_set)
+        app = make_frontend(
+            FakeTokenizer(), backend, "test-model", 128, 10, 1, vision=True
+        )
+        self.assertTrue(app.preparation_slots.acquire(timeout=1))
+        errors = []
+
+        def wait_for_preparation():
+            try:
+                with app._preparation(FOREVER):
+                    pass
+            except BaseException as error:
+                errors.append(error)
+
+        thread = threading.Thread(target=wait_for_preparation, daemon=True)
+        thread.start()
+        deadline = time.monotonic() + 1
+        while not app.preparation_waiting and time.monotonic() < deadline:
+            time.sleep(0.005)
+        self.assertEqual(app.preparation_waiting, 1)
+
+        closing.set()
+        thread.join(1)
+        app.preparation_slots.release()
+        self.assertFalse(thread.is_alive())
+        self.assertIsInstance(errors[0], api.APIError)
+        self.assertEqual(errors[0].code, "server_shutdown")
+        self.assertEqual(app.preparation_waiting, 0)
 
     def test_callback_streamer_emits_no_space_text_before_end(self):
         for raw_tokens in (
@@ -2729,11 +2886,11 @@ class ServerTest(unittest.TestCase):
             return super().convert_tokens_to_ids(token)
 
     @staticmethod
-    def _png_data_url(color=(200, 30, 30)):
+    def _png_data_url(color=(200, 30, 30), size=(64, 64)):
         from PIL import Image
 
         buffer = io.BytesIO()
-        Image.new("RGB", (64, 64), color).save(buffer, format="PNG")
+        Image.new("RGB", size, color).save(buffer, format="PNG")
         return "data:image/png;base64," + base64.b64encode(buffer.getvalue()).decode()
 
     def _image_message(self, url=None):
@@ -2781,6 +2938,27 @@ class ServerTest(unittest.TestCase):
         )
         self.assertEqual(harness.app.images.stats()["entries"], 1)
         self.assertEqual(runtime.requests[1].frame.image_spans, request.image_spans)
+
+    def test_large_image_pixels_stay_segmented_until_native_submission(self):
+        runtime = FakeRuntime(Plan([[4]]))
+        harness = self.harness(
+            runtime, tokenizer=self.ImagePadTokenizer(), max_context=1024
+        )
+        status, _, payload = harness.request(
+            "POST",
+            "/v1/chat/completions",
+            self.body(
+                messages=[
+                    self._image_message(self._png_data_url(size=(512, 512)))
+                ]
+            ),
+        )
+        self.assertEqual(status, 200, payload)
+        request = runtime.requests[0].frame
+        self.assertIsInstance(request.image_pixels, native_wire.ByteSegments)
+        self.assertEqual(len(request.image_pixels), 512 * 512 * 3)
+        self.assertEqual(bytes(request.image_pixels)[:3], bytes((200, 30, 30)))
+        self.assertEqual(len(request.image_pixels.parts), 1)
 
     def test_image_positions_ignore_quoted_vision_tokens(self):
         from tokenizers import pre_tokenizers
@@ -4629,6 +4807,76 @@ class ServerTest(unittest.TestCase):
                 with self.assertRaises(SystemExit):
                     api.parse_args([*required, "--port", value])
 
+    def test_shutdown_timeout_argument_defaults_to_abort_and_validates_sign(self):
+        model = "community/custom-richengine"
+        package = api.ROOT / "install/models" / model
+        required = [
+            str(package),
+            "--tokenizer",
+            str(package / "tokenizer"),
+            "--model",
+            model,
+        ]
+        self.assertEqual(api.parse_args(required).shutdown_timeout, 0.0)
+        args = api.parse_args([*required, "--shutdown-timeout", "2.5"])
+        self.assertEqual(args.shutdown_timeout, 2.5)
+        with mock.patch("sys.stderr"):
+            for value in ("-1", "nan", "inf", "x"):
+                with self.assertRaises(SystemExit):
+                    api.parse_args([*required, "--shutdown-timeout", value])
+
+    def test_width8_engine_selects_complete_sibling_and_falls_back(self):
+        model = "community/custom-richengine"
+        package = api.ROOT / "install/models" / model
+        required = [
+            str(package),
+            "--tokenizer",
+            str(package / "tokenizer"),
+            "--model",
+            model,
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for build in ("build", "build-w8"):
+                (root / build).mkdir()
+                for name in (
+                    "richengine",
+                    "richengine.metallib",
+                    "richengine8.metallib",
+                ):
+                    (root / build / name).write_bytes(b"fixture")
+            binary = root / "build/richengine"
+            width8_args = api.parse_args(
+                [*required, "--binary", str(binary), "--engine", "width8"]
+            )
+            self.assertEqual(
+                hosting._native_command(width8_args)[0],
+                str(root / "build-w8/richengine"),
+            )
+            # Width four remains exact, and an incomplete width8 sibling is
+            # never a serving failure: it falls back to the production binary.
+            width4_args = api.parse_args([*required, "--binary", str(binary)])
+            self.assertEqual(hosting._native_command(width4_args)[0], str(binary))
+            (root / "build-w8/richengine8.metallib").unlink()
+            self.assertEqual(hosting._native_command(width8_args)[0], str(binary))
+
+    def test_width8_engine_packaged_layout_selects_nested_sibling(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            engine = Path(temporary) / "engine"
+            wide = engine / "w8"
+            wide.mkdir(parents=True)
+            for directory in (engine, wide):
+                for name in (
+                    "richengine",
+                    "richengine.metallib",
+                    "richengine8.metallib",
+                ):
+                    (directory / name).write_bytes(b"fixture")
+            selected = hosting._engine_binary(
+                str(engine / "richengine"), Path("/missing"), "width8"
+            )
+            self.assertEqual(selected, str(wide / "richengine"))
+
     def test_public_ids_are_stable_and_unique_across_app_instances(self):
         tokenizer = FakeTokenizer()
         first_backend = backend_api.NativeBackend(
@@ -4695,8 +4943,6 @@ class ServerTest(unittest.TestCase):
                 return signal.SIG_DFL
             handlers[signum] = handler
             self.assertIn(signum, (signal.SIGTERM, signal.SIGINT))
-            if handler is not signal.SIG_IGN:
-                self.assertEqual(signum, signal.SIGINT)
 
         host.close.side_effect = lambda: closing_handlers.append(dict(handlers))
 
@@ -4721,12 +4967,15 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(
             handlers, {signal.SIGTERM: signal.SIG_IGN, signal.SIGINT: signal.SIG_IGN}
         )
-        # While the engine exits gracefully, a second Ctrl+C stops it now.
+        # While the engine exits gracefully, a second stop signal kills it and
+        # exits without waiting for the rest of cleanup.
         (closing,) = closing_handlers
-        self.assertIs(closing[signal.SIGTERM], signal.SIG_IGN)
+        self.assertIs(closing[signal.SIGTERM], closing[signal.SIGINT])
         runtime.kill.assert_not_called()
-        closing[signal.SIGINT](signal.SIGINT, None)
+        with mock.patch.object(api.os, "_exit") as exit_now:
+            closing[signal.SIGINT](signal.SIGINT, None)
         runtime.kill.assert_called_once_with()
+        exit_now.assert_called_once_with(128 + signal.SIGINT)
         host.load_initial.assert_called_once_with()
         host.close.assert_called_once_with()
         server.serve_forever.assert_called_once()
@@ -4928,6 +5177,32 @@ class ServerTest(unittest.TestCase):
         server.server_close.assert_called_once_with()
         host.close.assert_called_once_with()
         self.assertIn("Error · late", stderr.getvalue())
+
+    def test_main_drains_before_close_after_interrupt_with_timeout(self):
+        args = main_args(shutdown_timeout=2.5)
+        host = mock.Mock()
+        host.app = mock.Mock(model="test-model", max_context=131072, vision=False)
+        server = mock.Mock(server_port=8000)
+        server.serve_forever.side_effect = KeyboardInterrupt
+        events = []
+        server.stop_accepting.side_effect = lambda: events.append("stop_accepting")
+        host.drain.side_effect = lambda timeout: events.append(("drain", timeout))
+        host.close.side_effect = lambda: events.append("close")
+        server.server_close.side_effect = lambda: events.append("server_close")
+        with (
+            mock.patch.object(api, "parse_args", return_value=args),
+            mock.patch.object(api, "ModelHost", return_value=host),
+            mock.patch.object(api, "FrontendServer", return_value=server),
+            mock.patch.object(api.signal, "signal"),
+            mock.patch.object(api, "print_status"),
+        ):
+            api.main()
+        host.drain.assert_called_once_with(2.5)
+        host.close.assert_called_once_with()
+        self.assertEqual(
+            events,
+            ["stop_accepting", ("drain", 2.5), "close", "server_close"],
+        )
 
     def test_build_rejects_an_unservable_chat_template_and_closes_native(self):
         with (
@@ -6754,7 +7029,9 @@ class ServerTest(unittest.TestCase):
         named = {"type": "function", "function": {"name": "weather"}}
         cases = (
             ([4], {"tool_choice": "required"}, []),
-            ([16], {"tool_choice": named}, ["time"]),
+            # A named choice declares only its tool: a call of any other is
+            # not a call, whatever the model wrote, but its text.
+            ([16], {"tool_choice": named}, []),
             ([5, 16], {"parallel_tool_calls": False}, ["weather", "time"]),
         )
         for batch, extra, names in cases:

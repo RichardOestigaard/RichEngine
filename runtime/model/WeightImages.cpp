@@ -57,7 +57,8 @@ bool WeightImages::restore() {
     ++restored_;
   }
   released_ = restored_ < images_.size();
-  if (!released_ && postRestore_) postRestore_();
+  if (!released_)
+    for (const auto &hook : postRestore_) hook();
   return !released_;
 }
 

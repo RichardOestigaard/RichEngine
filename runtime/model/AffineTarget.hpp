@@ -68,12 +68,15 @@ struct AffineArchHooks final {
 class AffineTargetLoader final {
 public:
   // preferBlockWeights plans the images' projections as AF4 block sections
-  // (model/AffineToBlock.hpp) instead of affine tiles: the reader must be
-  // AffineBlockTargetFormat (model/TargetLoader.hpp), which loadDenseWeights
-  // picks under the same flag.
+  // (model/AffineToBlock.hpp) instead of affine tiles. TargetLoader.hpp reads
+  // this flag and selects AffineBlockTargetFormat for the converted image.
   AffineTargetLoader(WeightImages &images, const std::filesystem::path &directory,
                      const TargetLayout &layout, bool preferBlockWeights = false);
   ~AffineTargetLoader();
+  // Whether this loader's plan converted its projections to AF4 blocks.
+  // TargetLoader.hpp's format selection reads it, so every architecture's
+  // ordinary loader entry can serve either layout.
+  [[nodiscard]] bool prefersBlockWeights() const noexcept { return preferBlockWeights_; }
   [[nodiscard]] WeightFile layer(uint32_t index);
   [[nodiscard]] WeightFile head();
   [[nodiscard]] WeightFile embedding();
@@ -86,6 +89,7 @@ private:
   WeightImages &images_;
   std::filesystem::path directory_;                  // <package>/target
   std::shared_ptr<affine::PlannedCheckpoint> planned_; // layers, head, embedding
+  bool preferBlockWeights_ = false;
   // -1 unchecked, 1 read the cache, 0 write it.
   int8_t packed_ = -1;
   std::filesystem::path packedDirectory_;

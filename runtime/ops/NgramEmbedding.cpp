@@ -82,6 +82,23 @@ void NgramEmbedding::addHistory(metal::CommandGraph &graph,
             {shape.history(), groups(shape.width()), 1}, {kThreads, 1, 1});
 }
 
+
+void NgramEmbedding::addConvolutionTree(
+    metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,
+    metal::MetalBuffer historyIn, metal::MetalBuffer taps,
+    metal::MetalBuffer gated, metal::MetalBuffer streams,
+    metal::MetalBuffer treeNodes, metal::MetalBuffer treeMasks,
+    NgramShape shape, uint32_t rows) {
+  if (!rows || rows > RICHENGINE_TREE_VERIFY_NODES)
+    throw std::invalid_argument("invalid tree PLE convolution rows");
+  const NgramEmbeddingParams params = ngramParams(shape, rows, false);
+  graph.add("ngram_embedding_conv_tree",
+            {std::move(convolutionInput), std::move(historyIn),
+             std::move(taps), std::move(gated), std::move(streams),
+             std::move(treeNodes), std::move(treeMasks)},
+            params, {rows, groups(shape.width()), 1}, {kThreads, 1, 1});
+}
+
 void NgramEmbedding::addCommit(metal::CommandGraph &graph,
                                metal::MetalBuffer convolutionInput,
                                metal::MetalBuffer historyIn,
@@ -108,6 +125,34 @@ void NgramEmbedding::addHash(metal::CommandGraph &graph,
   graph.add(std::string(kNgramEmbeddingHash),
             {std::move(tokens), std::move(before), std::move(indices)}, params,
             {groups(params.rows), 1, 1}, {kThreads, 1, 1});
+}
+
+
+void NgramEmbedding::addCommitTree(
+    metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,
+    metal::MetalBuffer historyIn, metal::MetalBuffer historyOut,
+    metal::MetalBuffer retainedPath, metal::MetalBuffer retained,
+    NgramShape shape) {
+  const NgramEmbeddingParams params =
+      ngramParams(shape, RICHENGINE_TARGET_VERIFY_ROWS, false);
+  graph.add("ngram_embedding_commit_tree",
+            {std::move(convolutionInput), std::move(historyIn),
+             std::move(historyOut), std::move(retainedPath),
+             std::move(retained)},
+            params, {shape.history(), groups(shape.width()), 1},
+            {kThreads, 1, 1});
+}
+
+void NgramEmbedding::addHashTree(
+    metal::CommandGraph &graph, metal::MetalBuffer tokens,
+    metal::MetalBuffer before, metal::MetalBuffer indices,
+    metal::MetalBuffer treeNodes, metal::MetalBuffer treeMasks,
+    const NgramHashParams &params, uint32_t heads) {
+  (void)heads;
+  graph.add("ngram_embedding_hash_tree",
+            {std::move(tokens), std::move(before), std::move(indices),
+             std::move(treeNodes), std::move(treeMasks)},
+            params, {params.rows, 1, 1}, {1, 1, 1});
 }
 
 } // namespace richengine::ops

@@ -1,9 +1,10 @@
 #include "ops/DraftAttention.hpp"
 
 #include "Tuning.hpp"
-#include "model/ModelPolicy.hpp"
+#include "ModelPolicy.hpp"
 
 #include "metal/abi/DraftAttention.h"
+#include "metal/abi/StepPack.h"
 #include "ops/KernelNames.hpp"
 #include "ops/LaneBindings.hpp"
 #include "ops/draft_cores/DraftCores.hpp"
@@ -335,7 +336,7 @@ void DraftAttention::addDecode(
                                    buffers.attentionSinks ? 1u : 0u};
   std::copy(cacheLengths.begin(), cacheLengths.end(),
             std::begin(params.cache_length));
-  std::vector<metal::MetalBuffer> bindings{buffers.groupedQueries};
+  metal::BufferList bindings{buffers.groupedQueries};
   bindings.reserve(2 * kMaximumLanes + 4);
   appendLaneBindings(bindings, buffers.persistentKeys,
                      buffers.persistentValues);
@@ -376,6 +377,128 @@ void DraftAttention::addDecode(
                      {shape.kvHeads * rowTiles, lanes, 1});
 }
 
+void DraftAttention::addAneInputConversion(
+    metal::CommandGraph &graph, DraftAneInputBuffers buffers,
+    DraftAttentionShape shape, uint32_t lanes, uint32_t queryRows,
+    uint32_t ringModulus, std::span<const uint32_t> cacheLengths) {
+  requireLanes(lanes);
+  if (cacheLengths.size() != lanes || !queryRows || queryRows > kRows ||
+      ringModulus > kWindow || shape.slidingWindow > ringModulus)
+    throw std::invalid_argument("invalid draft ANE input conversion geometry");
+  const uint64_t rows = uint64_t{lanes} * queryRows;
+  const uint32_t embeddedElements =
+      static_cast<uint32_t>(rows * shape.hiddenSize);
+  const uint32_t ropeElements =
+      static_cast<uint32_t>(rows * (shape.headDimension / 2));
+  const uint32_t contextElements =
+      static_cast<uint32_t>(uint64_t{lanes} * ringModulus);
+  const uint32_t blockElements =
+      static_cast<uint32_t>(uint64_t{lanes} * queryRows * queryRows);
+  requireBuffer(buffers.sourceEmbedded, uint64_t{embeddedElements} * 2);
+  requireBuffer(buffers.embedded, uint64_t{embeddedElements} * 2);
+  requireBuffer(buffers.sourceRopeCos, uint64_t{ropeElements} * 4);
+  requireBuffer(buffers.sourceRopeSin, uint64_t{ropeElements} * 4);
+  requireBuffer(buffers.ropeCos, uint64_t{ropeElements} * 2);
+  requireBuffer(buffers.ropeSin, uint64_t{ropeElements} * 2);
+  requireBuffer(buffers.contextMask, uint64_t{contextElements} * 2);
+  requireBuffer(buffers.blockMask, uint64_t{blockElements} * 2);
+  if (buffers.devicePack)
+    requireBuffer(buffers.devicePack,
+                  uint64_t{lanes} * sizeof(DecodeStepPackLane));
+
+  graph.add(std::string(kDraftAneEmbeddedFp16),
+            {std::move(buffers.sourceEmbedded), buffers.embedded},
+            embeddedElements, {phaseGroups(embeddedElements), 1, 1});
+  graph.add(std::string(kDraftAneRopeFp16),
+            {std::move(buffers.sourceRopeCos), buffers.ropeCos}, ropeElements,
+            {phaseGroups(ropeElements), 1, 1});
+  graph.add(std::string(kDraftAneRopeFp16),
+            {std::move(buffers.sourceRopeSin), buffers.ropeSin}, ropeElements,
+            {phaseGroups(ropeElements), 1, 1});
+  graph.add(std::string(kDraftAneZeroFp16), {buffers.blockMask}, blockElements,
+            {phaseGroups(blockElements), 1, 1});
+
+  DraftAneMaskParams params{};
+  params.ring_modulus = ringModulus;
+  params.window = shape.slidingWindow;
+  params.lanes = lanes;
+  params.device_pack = buffers.devicePack ? 1 : 0;
+  std::copy(cacheLengths.begin(), cacheLengths.end(),
+            std::begin(params.cache_length));
+  graph.add(std::string(kDraftAneContextMask),
+            {std::move(buffers.contextMask),
+             buffers.devicePack ? std::move(buffers.devicePack)
+                                : std::move(buffers.embedded)},
+            params, {phaseGroups(contextElements), 1, 1});
+}
+
+void DraftAttention::addAneShadowPrefill(
+    metal::CommandGraph &graph, metal::MetalBuffer keys,
+    metal::MetalBuffer values, metal::MetalBuffer shadowKeys,
+    metal::MetalBuffer shadowValues, uint32_t tokens,
+    uint32_t startPosition, DraftAttentionShape shape,
+    uint32_t shadowModulus) {
+  static_cast<void>(kernelShape(shape));
+  if (!tokens || !shadowModulus || shadowModulus > kWindow)
+    throw std::invalid_argument("invalid draft ANE shadow prefill geometry");
+  requireBuffer(keys, ringBytes(shape));
+  requireBuffer(values, ringBytes(shape));
+  const uint64_t shadowBytes =
+      uint64_t{shape.kvHeads} * shadowModulus * shape.headDimension * 2;
+  requireBuffer(shadowKeys, shadowBytes);
+  requireBuffer(shadowValues, shadowBytes);
+  const DraftAneShadowPrefillParams params{tokens, startPosition, shadowModulus};
+  graph.add(headKernelName(headKernel(shape), kPrefillDraftAneShadow),
+            {std::move(keys), std::move(values), std::move(shadowKeys),
+             std::move(shadowValues)},
+            params, {uint64_t{tokens} * shape.kvHeads, 1, 1});
+}
+
+void DraftAttention::addAneShadowCommit(
+    metal::CommandGraph &graph,
+    std::span<const metal::MetalBuffer> persistentKeys,
+    std::span<const metal::MetalBuffer> persistentValues,
+    metal::MetalBuffer shadowKeys, metal::MetalBuffer shadowValues,
+    metal::MetalBuffer retainedCounts,
+    std::span<const uint32_t> startPositions, DraftAttentionShape shape,
+    uint32_t shadowModulus, uint32_t queryRows) {
+  const auto lanes = static_cast<uint32_t>(startPositions.size());
+  requireLanes(lanes);
+  if (!queryRows || queryRows > kRows || queryRows % 8)
+    throw std::invalid_argument("invalid draft query rows");
+  static_cast<void>(kernelShape(shape));
+  if (persistentKeys.size() != kMaximumLanes ||
+      persistentValues.size() != kMaximumLanes)
+    throw std::invalid_argument("invalid draft ANE shadow commit geometry");
+  requireBuffer(retainedCounts, uint64_t{lanes} * sizeof(uint32_t));
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    requireBuffer(persistentKeys[lane], ringBytes(shape));
+    requireBuffer(persistentValues[lane], ringBytes(shape));
+  }
+  if (!shadowModulus || shadowModulus > kWindow)
+    throw std::invalid_argument("invalid draft ANE shadow modulus");
+  const uint64_t shadowBytes =
+      uint64_t{shape.kvHeads} * shadowModulus * shape.headDimension * 2;
+  // One layer's packed shadow rows: [lane][head][slot][dim] for keys and
+  // [lane][head][dim][slot] for values. The caller passes one layer slice.
+  requireBuffer(shadowKeys, uint64_t{lanes} * shadowBytes);
+  requireBuffer(shadowValues, uint64_t{lanes} * shadowBytes);
+  DraftAneShadowCommitParams params{};
+  params.query_rows = queryRows;
+  params.shadow_modulus = shadowModulus;
+  std::copy(startPositions.begin(), startPositions.end(),
+            std::begin(params.start_position));
+  metal::BufferList bindings;
+  bindings.reserve(2 * kMaximumLanes + 3);
+  appendLaneBindings(bindings, persistentKeys, persistentValues);
+  bindings.push_back(std::move(shadowKeys));
+  bindings.push_back(std::move(shadowValues));
+  bindings.push_back(std::move(retainedCounts));
+  graph.add(headKernelName(headKernel(shape), kDraftAneShadowCommit),
+            std::move(bindings), params,
+            {uint64_t{lanes} * queryRows * shape.kvHeads, 1, 1});
+}
+
 void DraftAttention::addResidual(metal::CommandGraph &graph,
                                  metal::MetalBuffer input,
                                  metal::MetalBuffer residual,
@@ -389,6 +512,36 @@ void DraftAttention::addResidual(metal::CommandGraph &graph,
   graph.add(std::string(kDraftResidualAdd), {std::move(input), std::move(residual), std::move(output)},
             static_cast<uint32_t>(elements),
             {phaseGroups(elements), plan.lanes(), 1});
+}
+
+void DraftAttention::addAneShadowRebuild(
+    metal::CommandGraph &graph,
+    std::span<const metal::MetalBuffer> persistentKeys,
+    std::span<const metal::MetalBuffer> persistentValues,
+    metal::MetalBuffer shadowKeys, metal::MetalBuffer shadowValues,
+    uint32_t lanes, DraftAttentionShape shape, uint32_t shadowModulus) {
+  requireLanes(lanes);
+  static_cast<void>(kernelShape(shape));
+  if (persistentKeys.size() != kMaximumLanes ||
+      persistentValues.size() != kMaximumLanes)
+    throw std::invalid_argument("invalid draft ANE shadow rebuild geometry");
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    requireBuffer(persistentKeys[lane], ringBytes(shape));
+    requireBuffer(persistentValues[lane], ringBytes(shape));
+  }
+  if (shadowModulus != kWindow)
+    throw std::invalid_argument("compacted ANE shadows cannot rebuild without lane positions");
+  requireBuffer(shadowKeys, uint64_t{lanes} * ringBytes(shape));
+  requireBuffer(shadowValues, uint64_t{lanes} * ringBytes(shape));
+  const uint32_t elements = static_cast<uint32_t>(ringBytes(shape) / 2);
+  const DraftAneShadowRebuildParams params{elements, lanes};
+  metal::BufferList bindings;
+  bindings.reserve(2 * kMaximumLanes + 2);
+  appendLaneBindings(bindings, persistentKeys, persistentValues);
+  bindings.push_back(std::move(shadowKeys));
+  bindings.push_back(std::move(shadowValues));
+  graph.add(std::string(kDraftAneShadowRebuild), std::move(bindings), params,
+            {phaseGroups(uint64_t{elements} * lanes), 1, 1});
 }
 
 void DraftAttention::addContextPrefill(
@@ -439,7 +592,7 @@ void DraftAttention::addContextCommit(
   params.query_rows = queryRows;
   std::copy(startPositions.begin(), startPositions.end(),
             std::begin(params.start_position));
-  std::vector<metal::MetalBuffer> bindings{
+  metal::BufferList bindings{
       std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
       std::move(ropeSin)};
   bindings.reserve(2 * kMaximumLanes + 5);

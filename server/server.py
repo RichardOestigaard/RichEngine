@@ -15,6 +15,7 @@ import threading
 import time
 import weakref
 from collections import deque
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1433,7 +1434,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, TimeoutError):
             pass
 
-    def _next_event(self, job, on_idle=None):
+    def _next_event(self, job, on_idle=None, *, wait=True):
         while True:
             if self._client_disconnected():
                 self.app.backend.cancel(job)
@@ -1443,8 +1444,15 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 self.app.backend.cancel(job)
                 raise APIError(504, "request timed out", "request_timeout")
             try:
-                event = job.events.get(timeout=min(remaining, CLIENT_DISCONNECT_POLL))
+                if wait:
+                    event = job.events.get(
+                        timeout=min(remaining, CLIENT_DISCONNECT_POLL)
+                    )
+                else:
+                    event = job.events.get(block=False)
             except queue.Empty:
+                if not wait:
+                    return None
                 event = None
             # A queued failure takes precedence over a keepalive: until headers
             # are sent, the caller can still return its HTTP error status.
@@ -1643,8 +1651,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 append(field, guard.prefix)
                 guard.prefix = None
 
-        while result is None:
-            kind, value = self._next_event(job, on_idle)
+        def consume(kind, value):
+            nonlocal result, stopped
             if kind == "start" and (
                 on_start is not None and (guard is None or guard.attempts == 0)
             ):
@@ -1666,13 +1674,35 @@ class FrontendHandler(BaseHTTPRequestHandler):
                     on_audio(value)
             elif kind == "done":
                 result = value
+
+        while result is None:
+            event = self._next_event(job, on_idle)
+            with self._sse_batch():
+                # Only the backlog present as this iteration starts joins its
+                # write; arrivals while it is processed start the next one.
+                qsize = getattr(job.events, "qsize", None)
+                ready = qsize() if qsize is not None else 0
+                while event is not None and result is None:
+                    consume(*event)
+                    if result is None:
+                        if ready <= 0:
+                            break
+                        ready -= 1
+                        event = self._next_event(job, on_idle, wait=False)
         for field, text in splitter.finish():
             if guard is not None and field == "content":
                 guard.text += text
             append(field, text)
-        content_text, tool_calls, events = self._finalize_content(
-            "".join(content), job, result.reason == "length", projector
+        cut_in_call = (
+            projector is not None
+            and projector.in_call
+            and result.stop_sequence is not None
         )
+        content_text, tool_calls, events = self._finalize_content(
+            "".join(content), job, result.reason == "length" or cut_in_call, projector
+        )
+        if projector is not None and projector.rejections:
+            self.app.rejected_calls.add(projector.rejections)
         publish(events)
         if guard is not None and stopped is None:
             stopped = self._guard_check(job, guard, projector, flush_hold)
@@ -2155,22 +2185,23 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 ),
             )
             result = collected.result
-            sequencer.finish(result.reason == "length", collected.reasoning_open)
-            send(
-                "message_delta",
-                {
-                    "delta": {
-                        "stop_reason": anthropic_stop(
-                            result,
-                            collected.tool_calls,
-                            job.output_clamped_to_context,
-                        ),
-                        "stop_sequence": result.stop_sequence,
+            with self._sse_batch():
+                sequencer.finish(result.reason == "length", collected.reasoning_open)
+                send(
+                    "message_delta",
+                    {
+                        "delta": {
+                            "stop_reason": anthropic_stop(
+                                result,
+                                collected.tool_calls,
+                                job.output_clamped_to_context,
+                            ),
+                            "stop_sequence": result.stop_sequence,
+                        },
+                        "usage": {"output_tokens": result.completion_tokens},
                     },
-                    "usage": {"output_tokens": result.completion_tokens},
-                },
-            )
-            send("message_stop", {})
+                )
+                send("message_stop", {})
 
         def send_error(error):
             send(
@@ -2220,9 +2251,29 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self._response_started = True
 
+    @contextmanager
+    def _sse_batch(self):
+        batch = getattr(self, "_sse_batch_frames", None)
+        if batch is not None:
+            yield
+            return
+        batch = self._sse_batch_frames = []
+        try:
+            yield
+        finally:
+            self._sse_batch_frames = None
+            if batch:
+                self.wfile.write(b"".join(batch))
+                self.wfile.flush()
+                self._last_sse_write = time.monotonic()
+
     def _write_sse(self, frame):
-        self.wfile.write(frame)
-        self.wfile.flush()
+        batch = getattr(self, "_sse_batch_frames", None)
+        if batch is not None:
+            batch.append(frame)
+        else:
+            self.wfile.write(frame)
+            self.wfile.flush()
         self._last_sse_write = time.monotonic()
 
     def _sse(self, payload):
@@ -2250,17 +2301,18 @@ class FrontendHandler(BaseHTTPRequestHandler):
         self._write_sse(b"\n")
 
     def _sse_error(self, error):
-        self._sse(
-            {
-                "error": {
-                    "message": error.message,
-                    "type": error.protocol_type(),
-                    "param": None,
-                    "code": error.code,
+        with self._sse_batch():
+            self._sse(
+                {
+                    "error": {
+                        "message": error.message,
+                        "type": error.protocol_type(),
+                        "param": None,
+                        "code": error.code,
+                    }
                 }
-            }
-        )
-        self._sse("[DONE]")
+            )
+            self._sse("[DONE]")
 
     def _guarded_stream(self, job, run, send_error):
         try:
@@ -2441,7 +2493,8 @@ class FrontendHandler(BaseHTTPRequestHandler):
             )
             result = collected.result
             incomplete = result.reason == "length"
-            sequencer.finish(incomplete, collected.reasoning_open)
+            with self._sse_batch():
+                sequencer.finish(incomplete, collected.reasoning_open)
             status = "incomplete" if incomplete else "completed"
             response = responses_response(
                 self.app.response_model, job, status, output, result=result
@@ -2534,18 +2587,21 @@ class FrontendHandler(BaseHTTPRequestHandler):
                 on_audio=audio_delta,
             )
             result = collected.result
-            self._sse(
-                chunk(
-                    empty,
-                    finish_reason(result, collected.tool_calls),
-                    timings=timings_dict(result),
-                )
-            )
-            if stream_options.get("include_usage"):
+            with self._sse_batch():
                 self._sse(
-                    chunk(empty, usage=usage_dict(result, job), metrics=result.metrics)
+                    chunk(
+                        empty,
+                        finish_reason(result, collected.tool_calls),
+                        timings=timings_dict(result),
+                    )
                 )
-            self._sse("[DONE]")
+                if stream_options.get("include_usage"):
+                    self._sse(
+                        chunk(
+                            empty, usage=usage_dict(result, job), metrics=result.metrics
+                        )
+                    )
+                self._sse("[DONE]")
 
         self._guarded_stream(job, run, self._sse_error)
 
@@ -2957,6 +3013,7 @@ class FrontendServer(ThreadingHTTPServer):
             address = path
         # A UNIX socket's hold on its path, from its bind until it closes.
         self._claim = None
+        self._claim_lock = threading.Lock()
         self.allowed_hosts = {
             host.lower().rstrip(".")
             for host in (
@@ -3084,10 +3141,19 @@ class FrontendServer(ThreadingHTTPServer):
         self.connections.release(request)
         super().shutdown_request(request)
 
+    def stop_accepting(self):
+        """Close the listener now, leaving admitted connections to finish."""
+        with self._claim_lock:
+            claim = self._claim
+            self._claim = None
+        # socket.close is idempotent; server_close may follow a graceful stop.
+        self.socket.close()
+        if claim is not None:
+            claim.close()
+
     def server_close(self):
+        self.stop_accepting()
         super().server_close()
-        if self._claim is not None:
-            self._claim.close()
         self.refused.stop()
         self.connections.idle.wait(min(2.0, HTTP_IO_TIMEOUT))
         self.workers.stop()
@@ -3116,6 +3182,18 @@ def _parse_model_id(value):
     return value
 
 
+def _parse_shutdown_timeout(value):
+    try:
+        seconds = float(value)
+    except ValueError:
+        seconds = -1.0
+    if not 0 <= seconds < float("inf"):
+        raise argparse.ArgumentTypeError(
+            "must be a non-negative shutdown grace period in seconds"
+        )
+    return seconds
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -3128,6 +3206,14 @@ def parse_args(argv=None):
     parser.add_argument("--tokenizer")
     parser.add_argument("--model", type=_parse_model_id, metavar="OWNER/REPO")
     parser.add_argument("--port", type=int, default=8000)
+    parser.add_argument(
+        "--shutdown-timeout",
+        type=_parse_shutdown_timeout,
+        default=0.0,
+        metavar="SECONDS",
+        help="grace period for started requests after the first stop signal; "
+        "0 aborts them immediately (default: 0)",
+    )
     parser.add_argument("--binary", default=str(ROOT / "build" / "richengine"))
     serve_options.add_serve_arguments(parser)
     args = parser.parse_args(argv)
@@ -3169,11 +3255,27 @@ def main():
     _more_files()
     server = None
     host = None
+    interrupted = False
+    serving = False
     # A server started in the background from a non-interactive shell inherits
     # SIGINT as ignored and Python then leaves it alone; install both stop
     # signals explicitly so scripts and supervisors can interrupt it.
     signal.signal(signal.SIGTERM, _interrupt)
     signal.signal(signal.SIGINT, _interrupt)
+
+    # A second stop signal during shutdown is the forced path: SIGKILL live
+    # engines, then leave without waiting for the rest of cleanup. The closure
+    # reads host late, while the resident is assigned below.
+    def _kill_engines():
+        for resident in getattr(host, "hosts", [host]):
+            runtime = getattr(resident, "runtime", None)
+            if runtime is not None:
+                runtime.kill()
+
+    def _force_exit(signum, _frame):
+        _kill_engines()
+        os._exit(128 + signum)
+
     try:
         # The launcher blocks both across its exec: one sent while this module
         # imported arrives here and ends the startup cleanly.
@@ -3238,6 +3340,7 @@ def main():
                 f"Next · {dim(f'open {address} or connect an agent:')} "
                 + accent("richengine opencode / claude / codex / hermes / pi")
             )
+        serving = True
         server.serve_forever()
     except (
         engine_runtime.EngineRuntimeError,
@@ -3250,32 +3353,32 @@ def main():
         print_status(f"Error · unable to start HTTP server: {error}", error=True)
         raise SystemExit(1) from None
     except KeyboardInterrupt:
-        pass
+        interrupted = True
+        # Close the reentry window before cleanup proper: another stop signal
+        # from here on is forced, not a second graceful interrupt.
+        signal.signal(signal.SIGTERM, _force_exit)
+        signal.signal(signal.SIGINT, _force_exit)
     finally:
-        # main owns this process. Keep stop signals idempotent through child
-        # cleanup and interpreter teardown, including after this function
-        # returns, except that a second Ctrl+C during cleanup stops the engine
-        # without waiting for its graceful exit.
-        def _kill_engines(*_):
-            # A resident may already be torn down; only live runtimes die.
-            for resident in getattr(host, "hosts", [host]):
-                runtime = getattr(resident, "runtime", None)
-                if runtime is not None:
-                    runtime.kill()
-
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        signal.signal(
-            signal.SIGINT,
-            signal.SIG_IGN
-            if host is None or host.runtime is None
-            else _kill_engines,
-        )
+        # main owns this process. The first stop signal has already unwound
+        # serving; a second one during the drain or engine cleanup is the
+        # forced path and leaves at once, after SIGKILLing live engines.
+        signal.signal(signal.SIGTERM, _force_exit)
+        signal.signal(signal.SIGINT, _force_exit)
         try:
+            if server is not None and serving:
+                server.stop_accepting()
             if host is not None:
-                if host.backend is not None:
-                    print_status(f"Stopping · {dim('releasing engine resources')}")
-                host.close()
+                try:
+                    timeout = getattr(args, "shutdown_timeout", 0.0)
+                    if interrupted and serving and timeout > 0:
+                        print_status(f"Stopping · {dim('draining active requests')}")
+                        host.drain(timeout)
+                finally:
+                    if host.backend is not None:
+                        print_status(f"Stopping · {dim('releasing engine resources')}")
+                    host.close()
         finally:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
             signal.signal(signal.SIGINT, signal.SIG_IGN)
             if server is not None:
                 server.server_close()

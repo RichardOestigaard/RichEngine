@@ -25,6 +25,22 @@
 #include "metal/kernels/common/sgmatrix.h"
 #include "metal/kernels/common/split_reduce.h"
 
+// Per-dispatch GGUF format specialization, matching the streamed staged
+// expert kernels: register decode instantiates every runtime-format branch
+// otherwise, whose register pressure can cap the pipeline below four
+// simdgroups. Plain names remain the diagnostic runtime-format path.
+constant uint kSgMoeFormat0 [[function_constant(RICHENGINE_GGUF_FORMAT_FUNCTION_CONSTANT_BASE)]];
+constant uint kSgMoeFormat1 [[function_constant(RICHENGINE_GGUF_FORMAT_FUNCTION_CONSTANT_BASE + 1)]];
+template <class Body>
+inline void sg_moe_formats2(uint format, Body body) {
+  if (is_function_constant_defined(kSgMoeFormat0)) {
+    if (kSgMoeFormat1 != kSgMoeFormat0 && format == kSgMoeFormat1)
+      return quant_format_switch(kSgMoeFormat1, body);
+    return quant_format_switch(kSgMoeFormat0, body);
+  }
+  quant_format_switch(format, body);
+}
+
 namespace gguf_sg {
 
 template <class F> struct Shape {
@@ -92,18 +108,32 @@ inline bfloat2 operand(typename F::Chunk ch, uint f, threadgroup const bfloat2 *
 template <class F> struct CoefSource {
   typename F::Meta meta;
   typename F::Chunk chunk;
+  typename F::Payload payload;
 };
-template <class F>
+template <class F, bool Ragged = false>
 inline CoefSource<F> coefficient_source(device uchar *w0, device uchar *w1, device uchar *meta, uint plane_tile,
-                                        uint groups, uint column, uint u, uint j) {
+                                        uint groups, uint column, uint u, uint j, uint row_span = QUANT_TILE_ROWS) {
   typedef Shape<F> S;
   const uint g = u * 2 * S::UnitSpans + j / S::CG;
-  const uint units = groups / F::MetaGroups;
+  // Compact expert planes may end inside a wide meta unit (qwen4exp's 640
+  // inputs inside the 256-input Q4_K unit). The compact layout stores that
+  // boundary unit whole, so the plane's meta-unit stride is the ceiling.
+  // Coefficients of its padding groups are never used; clamp their payload
+  // reads to the last valid group because only the meta unit is guaranteed
+  // to exist. Valid groups are never clamped.
+  uint gl = g;
+  uint units = groups / F::MetaGroups;
+  if constexpr (Ragged) {
+    gl = min(g, groups - 1);
+    units = (groups + F::MetaGroups - 1) / F::MetaGroups;
+  }
   CoefSource<F> src;
-  src.meta = F::loadMeta(meta + ((ulong(plane_tile) * units + g / F::MetaGroups) * QUANT_TILE_ROWS + column) * F::MetaBytes);
-  if constexpr (F::ScaleInChunk) {
-    const ulong at = (ulong(plane_tile) * groups + g) * QUANT_TILE_ROWS + column;
-    src.chunk = F::loadChunk(w0 + at * F::P0, w1 + at * F::P1, 0);
+  src.meta = F::loadMeta(meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS +
+                                  ulong(gl / F::MetaGroups) * row_span + column) * F::MetaBytes);
+  if constexpr (F::ScaleInChunk || F::Id == GGUF_FMT_NVFP4) {
+    const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS + ulong(gl) * row_span + column;
+    if constexpr (F::ScaleInChunk) src.chunk = F::loadChunk(w0 + at * F::P0, w1 + at * F::P1, 0);
+    if constexpr (F::Id == GGUF_FMT_NVFP4) src.payload = {uint4(0), *((device float *)w1)};
   }
   return src;
 }
@@ -116,7 +146,7 @@ template <class F> inline Coef<F> coefficient(CoefSource<F> src, uint u, uint j)
   const uint g = u * 2 * S::UnitSpans + j / S::CG, h = j % S::CG;
   QuantCoef k;
   if constexpr (F::ScaleInChunk) k = F::coef(src.meta, src.chunk);
-  else k = F::coef(src.meta, ushort(g % F::MetaGroups));
+  else k = quant_coef<F>(src.meta, ushort(g % F::MetaGroups), src.payload);
   const float s = h ? k.s.y : k.s.x, m = h ? k.m.y : k.m.x;
   if constexpr (S::HasMin && S::Seeded) return float2(s, m * (-1.0f / kZeroPointOffset));
   else if constexpr (S::HasMin) return float2(s, fma(-128.0f, s, m));
@@ -128,25 +158,38 @@ template <class F> inline Coef<F> coefficient(CoefSource<F> src, uint u, uint j)
 // `row0` shifts the weight columns' plane addressing alone (the MoE expert
 // kernels' row0: a routed expert's first row in the planes' tile-major
 // image, not necessarily a tile boundary); 0 for whole-tensor segments.
-template <class F, uint L, GgufEpilogue Ep, class Out>
+template <class F, uint L, GgufEpilogue Ep, class Out, bool Ragged = false>
 inline void decode(device const bfloat *table, device const float *sums, device uchar *w0,
                    device uchar *w1, device uchar *meta, device Out *out,
                    device coherent(device) float *partials, device atomic_uint *counters,
                    device const bfloat *aux, const GgufDecodeParams p, uint row0, uint2 tg, uint tid, uint sg,
                    uint lane, threadgroup const bfloat2 *lut, threadgroup Coef<F> *coefs,
-                   threadgroup uint *arrival) {
+                   threadgroup uint *arrival, uint compact_rows = 0) {
   typedef Shape<F> S;
   typedef Coef<F> C;
   constexpr uint FG = 4 / S::CG;  // fragments per coefficient group
   const uint K = p.input_size, spans = K / GGUF_TABLE16_SPAN_INPUTS, groups = K / 32, splits = p.splits;
   const ulong tileSums = table16_sums_per_tile(K);
-  const uint units = spans / S::UnitSpans;
+  // Wide-coefficient formats may end on a whole 64-input span inside their
+  // coefficient unit (compact qwen4exp's 640 inputs). Iterate the ceiling
+  // and bound the span loop below; aligned widths take exactly the old trip
+  // count.
+  const uint units = Ragged ? (spans + S::UnitSpans - 1) / S::UnitSpans
+                            : spans / S::UnitSpans;
   const uint u0 = tg.y * units / splits, u1 = (tg.y + 1) * units / splits;
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
   const uint fm = l.fm, fn = l.fn, c = fn / 2;
   const uint base = tg.x * GGUF_TILE_COLUMNS + sg * GGUF_REGISTER_COLUMNS;
   const uint wbase = row0 + base, plane_tile = wbase / QUANT_TILE_ROWS,
              plane_row = wbase % QUANT_TILE_ROWS;
+  // Compact streamed experts drop the unused rows of their partial final
+  // row tile. Earlier tiles remain whole, so the tile base is unchanged,
+  // but every input-group cell inside the partial tile is only row_span
+  // rows. Column tiles never cross a 256-row boundary (64 divides both).
+  const uint compact_tile = compact_rows ? (compact_rows - 1) / QUANT_TILE_ROWS : 0;
+  const uint row_span = compact_rows && plane_tile == compact_tile
+                            ? compact_rows - compact_tile * QUANT_TILE_ROWS
+                            : QUANT_TILE_ROWS;
   constexpr uint NC = GGUF_REGISTER_COLUMNS;
   threadgroup C *cu = coefs + sg * NC * S::J;
 
@@ -156,7 +199,8 @@ inline void decode(device const bfloat *table, device const float *sums, device 
   device uchar *p0[2], *p1[2];
 #pragma unroll
   for (uint nf = 0; nf < 2; ++nf) {
-    const ulong at = (ulong(plane_tile) * groups + 2 * first) * QUANT_TILE_ROWS + plane_row + nf * 8 + fm;
+    const ulong at = ulong(plane_tile) * groups * QUANT_TILE_ROWS +
+                     ulong(2 * first) * row_span + plane_row + nf * 8 + fm;
     p0[nf] = w0 + at * F::P0;
     p1[nf] = w1 + at * F::P1;
   }
@@ -188,7 +232,7 @@ inline void decode(device const bfloat *table, device const float *sums, device 
 #pragma unroll
     for (uint i = 0; i < I; ++i) {
       const uint e = lane + 32 * i;
-      if (e < NC * S::J) src[i] = coefficient_source<F>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, e / NC);
+      if (e < NC * S::J) src[i] = coefficient_source<F, Ragged>(w0, w1, meta, plane_tile, groups, plane_row + e % NC, u, e / NC, row_span);
     }
     simdgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel,
                       thread_scope_simdgroup);
@@ -201,11 +245,16 @@ inline void decode(device const bfloat *table, device const float *sums, device 
                       thread_scope_simdgroup);
 #pragma unroll
     for (uint us = 0; us < S::UnitSpans; ++us) {
-      const bool more = us + 1 < S::UnitSpans || u + 1 < u1;
+      const uint span = u * S::UnitSpans + us;
+      if constexpr (Ragged) {
+        if (span >= spans) break;
+      }
+      const bool more = Ragged ? span + 1 < spans
+                               : us + 1 < S::UnitSpans || u + 1 < u1;
 #pragma unroll
       for (uint nf = 0; nf < 2; ++nf) {
-        p0[nf] += 2 * QUANT_TILE_ROWS * F::P0;
-        p1[nf] += 2 * QUANT_TILE_ROWS * F::P1;
+        p0[nf] += 2 * row_span * F::P0;
+        p1[nf] += 2 * row_span * F::P1;
       }
       if (more) load(nxt);
 #pragma unroll
@@ -338,6 +387,16 @@ kernel void decode_linear_gguf_prepare(device const bfloat *input [[buffer(0)]],
 QUANT_FORMATS(GGUF_SG_FORMAT)
 // The native MXFP4 decoders, dispatched on Apple GPU family 10 and up only.
 GGUF_SG_FORMAT(FmtMXFP4N, mxfp4n)
+// Width eight's sixteen-row verify steps need row tiles 9-16 (80-128 rows).
+// Keep them out of the width-four metallib, whose steps never exceed 64 rows.
+#if RICHENGINE_MAXIMUM_BATCH_WIDTH * RICHENGINE_TARGET_VERIFY_ROWS > 64u
+#define GGUF_SG_FORMAT_WIDE(F, f) \
+  GGUF_SG_EPILOGUES(F, f, 9) GGUF_SG_EPILOGUES(F, f, 10) GGUF_SG_EPILOGUES(F, f, 11) GGUF_SG_EPILOGUES(F, f, 12) \
+  GGUF_SG_EPILOGUES(F, f, 13) GGUF_SG_EPILOGUES(F, f, 14) GGUF_SG_EPILOGUES(F, f, 15) GGUF_SG_EPILOGUES(F, f, 16)
+QUANT_FORMATS(GGUF_SG_FORMAT_WIDE)
+GGUF_SG_FORMAT_WIDE(FmtMXFP4N, mxfp4n)
+#undef GGUF_SG_FORMAT_WIDE
+#endif
 #undef GGUF_SG_FORMAT
 #undef GGUF_SG_EPILOGUES
 #undef GGUF_SG_KERNEL
@@ -395,6 +454,16 @@ GGUF_SG_FUSED(5, , false)
 GGUF_SG_FUSED(6, , false)
 GGUF_SG_FUSED(7, , false)
 GGUF_SG_FUSED(8, , false)
+#if RICHENGINE_MAXIMUM_BATCH_WIDTH * RICHENGINE_TARGET_VERIFY_ROWS > 64u
+GGUF_SG_FUSED(9, , false)
+GGUF_SG_FUSED(10, , false)
+GGUF_SG_FUSED(11, , false)
+GGUF_SG_FUSED(12, , false)
+GGUF_SG_FUSED(13, , false)
+GGUF_SG_FUSED(14, , false)
+GGUF_SG_FUSED(15, , false)
+GGUF_SG_FUSED(16, , false)
+#endif
 // The `_n` fused kernels an Apple GPU family 10 host dispatches, whose MXFP4
 // segments decode on the native FP4 path.
 GGUF_SG_FUSED(1, _n, true)
@@ -405,6 +474,16 @@ GGUF_SG_FUSED(5, _n, true)
 GGUF_SG_FUSED(6, _n, true)
 GGUF_SG_FUSED(7, _n, true)
 GGUF_SG_FUSED(8, _n, true)
+#if RICHENGINE_MAXIMUM_BATCH_WIDTH * RICHENGINE_TARGET_VERIFY_ROWS > 64u
+GGUF_SG_FUSED(9, _n, true)
+GGUF_SG_FUSED(10, _n, true)
+GGUF_SG_FUSED(11, _n, true)
+GGUF_SG_FUSED(12, _n, true)
+GGUF_SG_FUSED(13, _n, true)
+GGUF_SG_FUSED(14, _n, true)
+GGUF_SG_FUSED(15, _n, true)
+GGUF_SG_FUSED(16, _n, true)
+#endif
 #undef GGUF_SG_FUSED
 #undef GGUF_SG_SEGMENT
 
@@ -460,3 +539,100 @@ GGUF_SG_EXPERT(moe_expert_gguf_sg_g, EpUpWithGate, false)
 GGUF_SG_EXPERT(moe_expert_gguf_sg_a_n, EpNone, true)
 GGUF_SG_EXPERT(moe_expert_gguf_sg_g_n, EpUpWithGate, true)
 #undef GGUF_SG_EXPERT
+
+// Experimental streamed register-matrix down pass (ops/MoE.cpp,
+// RICHENGINE_QWEN4_EXPERT_SG_DOWN). The compact hit/miss launch supplies the
+// compact row count and a map back to the grouping's original 8-row tiles;
+// output rows, Table16 tiles and sums therefore stay at their original
+// grouped positions exactly as in the staged indexed kernels. Routed weights
+// resolve through the arena slot/chunk tables; the resident shared expert is
+// suppressed when the split repetition says so. Down is EpNone, one K
+// partition, GGUF_REGISTER_THREADS threads, grid (output columns / 64,
+// compact tiles).
+kernel void moe_expert_gguf_streamed_indexed_sg_down(
+    device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]],
+    device const MoeTileDescriptor *tiles [[buffer(2)]], device const uint *tile_count [[buffer(3)]],
+    device const uint *slots [[buffer(4)]], device const ulong *chunks [[buffer(5)]],
+    device uchar *sw0 [[buffer(6)]], device uchar *sw1 [[buffer(7)]], device uchar *smeta [[buffer(8)]],
+    device bfloat *out [[buffer(9)]], device const bfloat *aux [[buffer(10)]],
+    device const uint *tile_indices [[buffer(11)]], constant MoeGgufStreamParams &p [[buffer(12)]],
+    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) {
+  const uint compact_row = tg.y;
+  if (compact_row >= *tile_count) return;
+  const uint tile_row = tile_indices[compact_row];
+  const MoeTileDescriptor tile = tiles[tile_row];
+  bool resident;
+  const MoeGgufSegment s = moe_gguf_stream_segment(tile.expert, p, slots, chunks, sw0, sw1, smeta, resident);
+  if (!resident) return;
+  threadgroup bfloat2 lut[kQuantPairTableEntries];
+  threadgroup float2 coefs[gguf_sg::kCoefFloat2s];
+  threadgroup uint arrival;
+  const uint K = p.input_size, N = p.output_size;
+  const ulong rows = ulong(tile_row) * 8;
+  const GgufDecodeParams q{K, 1, N, 0, 0};
+  sg_moe_formats2(s.format, [&](auto format) {
+    typedef decltype(format) F;
+    quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);
+    gguf_sg::decode<F, 1, EpNone, bfloat, true>(
+        table + rows * K, sums + tile_row * table16_sums_per_tile(K), s.w0, s.w1, s.meta,
+        out + rows * N, nullptr, nullptr, aux + rows * N, q, s.row0, uint2(tg.x, 0), tid, sg, lane,
+        lut, reinterpret_cast<threadgroup gguf_sg::Coef<F> *>(coefs), &arrival, p.valid_rows);
+  });
+}
+
+
+// Experimental streamed register-matrix gate/up passes. Their ABI matches
+// the down pass above; only the projection index, output plane and epilogue
+// differ. Gate writes expertGate plainly; up reads that plane through
+// EpUpWithGate and writes expertIntermediate. Gate/up inputs are the gather's
+// Table16 rows, so K is the model hidden width and needs no ragged compact
+// boundary handling.
+template <GgufEpilogue Ep>
+inline void gguf_sg_streamed_indexed_gateup(
+    device const bfloat *table, device const float *sums,
+    device const MoeTileDescriptor *tiles, device const uint *tile_count,
+    device const uint *slots, device const ulong *chunks,
+    device uchar *sw0, device uchar *sw1, device uchar *smeta,
+    device bfloat *out, device const bfloat *aux,
+    device const uint *tile_indices, constant MoeGgufStreamParams &p,
+    uint2 tg, uint tid, uint sg, uint lane, threadgroup bfloat2 *lut,
+    threadgroup float2 *coefs, threadgroup uint *arrival) {
+  const uint compact_row = tg.y;
+  if (compact_row >= *tile_count) return;
+  const uint tile_row = tile_indices[compact_row];
+  const MoeTileDescriptor tile = tiles[tile_row];
+  bool resident;
+  const MoeGgufSegment s = moe_gguf_stream_segment(tile.expert, p, slots, chunks, sw0, sw1, smeta, resident);
+  if (!resident) return;
+  const uint K = p.input_size, N = p.output_size;
+  const ulong rows = ulong(tile_row) * 8;
+  const GgufDecodeParams q{K, 1, N, 0, 0};
+  sg_moe_formats2(s.format, [&](auto format) {
+    typedef decltype(format) F;
+    quant_pair_table<F>(lut, tid, GGUF_REGISTER_THREADS);
+    gguf_sg::decode<F, 1, Ep, bfloat, false>(
+        table + rows * K, sums + tile_row * table16_sums_per_tile(K), s.w0, s.w1, s.meta,
+        out + rows * N, nullptr, nullptr, aux + rows * N, q, s.row0, uint2(tg.x, 0), tid, sg, lane,
+        lut, reinterpret_cast<threadgroup gguf_sg::Coef<F> *>(coefs), arrival, p.valid_rows);
+  });
+}
+
+#define GGUF_SG_STREAMED_GATEUP_KERNEL(Name, EP) \
+  kernel void Name(device const bfloat *table [[buffer(0)]], device const float *sums [[buffer(1)]], \
+                   device const MoeTileDescriptor *tiles [[buffer(2)]], device const uint *tile_count [[buffer(3)]], \
+                   device const uint *slots [[buffer(4)]], device const ulong *chunks [[buffer(5)]], \
+                   device uchar *sw0 [[buffer(6)]], device uchar *sw1 [[buffer(7)]], device uchar *smeta [[buffer(8)]], \
+                   device bfloat *out [[buffer(9)]], device const bfloat *aux [[buffer(10)]], \
+                   device const uint *tile_indices [[buffer(11)]], constant MoeGgufStreamParams &p [[buffer(12)]], \
+                   uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]], \
+                   uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]) { \
+    threadgroup bfloat2 lut[kQuantPairTableEntries]; \
+    threadgroup float2 coefs[gguf_sg::kCoefFloat2s]; \
+    threadgroup uint arrival; \
+    gguf_sg_streamed_indexed_gateup<EP>(table, sums, tiles, tile_count, slots, chunks, sw0, sw1, smeta, out, aux, \
+                                        tile_indices, p, tg, tid, sg, lane, lut, coefs, &arrival); \
+  }
+GGUF_SG_STREAMED_GATEUP_KERNEL(moe_expert_gguf_streamed_indexed_sg_gate, EpNone)
+GGUF_SG_STREAMED_GATEUP_KERNEL(moe_expert_gguf_streamed_indexed_sg_up, EpUpWithGate)
+#undef GGUF_SG_STREAMED_GATEUP_KERNEL

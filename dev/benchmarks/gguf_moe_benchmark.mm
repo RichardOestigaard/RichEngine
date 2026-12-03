@@ -22,6 +22,8 @@
 //   ragged row compositions. Both arms use the same invariant kernels.
 //   gguf-moe-benchmark <metallib> boltpack [rounds]
 // - the same A/B on Bolt's latent routed-layer shapes.
+//   gguf-moe-benchmark <metallib> boltroutes <fixture> [rounds]
+// - M8/M32 replay of captured Bolt routes, excluding the router itself.
 #include "../tests/engine/AffineQ4Fixture.hpp"
 #include "../tests/engine/GgufFormatReference.hpp"
 #include "DispatchReplay.hpp"
@@ -37,6 +39,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
+#include <fstream>
 #include <iostream>
 #include <map>
 #include <numeric>
@@ -108,6 +112,231 @@ void allocate(MetalBackend &backend, MoeBuffers &m, const MoePlan &plan) {
     m.scratch.*field.buffer = zeros(backend, w.*field.bytes, "moe-scratch");
 }
 
+// A copied dispatch list whose GGUF expert passes use tile-major grids. The
+// copies own their patched parameter payloads; the source graph's payloads
+// stay untouched.
+struct TileMajorReplay {
+  std::vector<richengine::metal::ComputeDispatch> dispatches;
+  std::deque<MoeGgufExpertParams> params;
+};
+
+TileMajorReplay tileMajorReplay(std::span<const richengine::metal::ComputeDispatch> source) {
+  TileMajorReplay result{{source.begin(), source.end()}, {}};
+  for (auto &dispatch : result.dispatches) {
+    if (!dispatch.pipelineName.starts_with("moe_expert_gguf_")) continue;
+    bool patched = false;
+    for (auto &binding : dispatch.bytes) {
+      if (binding.sizeBytes != sizeof(MoeGgufExpertParams)) continue;
+      result.params.push_back(*static_cast<const MoeGgufExpertParams *>(binding.data));
+      MoeGgufExpertParams &params = result.params.back();
+      params.tile_major = 1u;
+      binding.data = &params;
+      patched = true;
+    }
+    if (!patched)
+      throw std::runtime_error("GGUF expert dispatch lacks its parameter payload: " +
+                               dispatch.pipelineName);
+    std::swap(dispatch.threadgroups.x, dispatch.threadgroups.y);
+  }
+  return result;
+}
+
+int boltRouteTiming(MetalBackend &backend, const char *fixture, uint32_t rounds) {
+  if (!rounds) throw std::invalid_argument("rounds must be positive");
+  std::ifstream input(fixture);
+  if (!input) throw std::invalid_argument("cannot open Bolt route fixture");
+  constexpr uint32_t hidden = 4096, latent = 1024, topK = 9, stride = 8;
+  struct Capture {
+    std::string label;
+    uint32_t layer = 0;
+    std::vector<uint32_t> live, ids;
+  };
+  std::vector<Capture> captures;
+  for (std::string label; input >> label;) {
+    uint32_t layer = 0, lanes = 0;
+    if (!(input >> layer >> lanes) || (layer != 1 && layer != 48) ||
+        !lanes || lanes > 4)
+      throw std::invalid_argument("invalid label/layer/lanes header");
+    Capture c{label, layer, std::vector<uint32_t>(lanes),
+              std::vector<uint32_t>(lanes * stride * topK)};
+    for (uint32_t &live : c.live)
+      if (!(input >> live) || !live || live > stride)
+        throw std::invalid_argument("invalid live row count");
+    const uint32_t experts = layer == 1 ? 240 : 496;
+    for (uint32_t &id : c.ids)
+      if (!(input >> id) || id >= experts)
+        throw std::invalid_argument("invalid captured expert ID");
+    captures.push_back(std::move(c));
+  }
+  if (captures.empty()) throw std::invalid_argument("empty Bolt route fixture");
+  const richengine::ops::ExecutionPlans plans(backend.capabilities());
+  std::mt19937 rng(9);
+  const auto expertPlanes = [&](uint32_t rows, uint32_t width) {
+    auto native = makeNative(Q41, rows, width, rng, [&] { return f2h(0.001f); });
+    return planeSegment(backend, IQ2XXS, repack(Q41, native, rows, width, nullptr),
+                        rows, width);
+  };
+  const auto median = [](std::vector<double> samples) {
+    std::sort(samples.begin(), samples.end());
+    return (samples[(samples.size() - 1) / 2] + samples[samples.size() / 2]) / 2;
+  };
+  bool exact = true;
+  for (const auto [layer, experts, intermediate] :
+       {std::tuple{1u, 240u, 2048u}, std::tuple{48u, 496u, 2560u}}) {
+    if (std::none_of(captures.begin(), captures.end(),
+                     [&](const Capture &c) { return c.layer == layer; }))
+      continue;
+    const MoeShape shape{.hiddenSize = hidden,
+                         .experts = experts,
+                         .expertsPerToken = topK,
+                         .expertIntermediateSize = intermediate,
+                         .weightLayout = WeightLayout::Block32,
+                         .expertFormat = GGUF_FMT_Q41,
+                         .sharedExpert = false,
+                         .ungatedExperts = true,
+                         .expertWeightScale = 5.0f,
+                         .latentSize = latent};
+    BlockMoeWeights block;
+    block.router = floatSegment(backend, std::vector<float>(experts * hidden),
+                                experts, hidden);
+    block.expertBias = floatSegment(backend, std::vector<float>(experts), 1, experts);
+    block.up.routed = expertPlanes(experts * intermediate, latent);
+    block.down.routed = expertPlanes(experts * latent, intermediate);
+    const MoeWeights weights = block;
+    for (const Capture &c : captures) {
+      if (c.layer != layer) continue;
+      const uint32_t lanes = static_cast<uint32_t>(c.live.size());
+      const uint32_t rows = lanes * stride;
+      const uint32_t liveRows = std::accumulate(c.live.begin(), c.live.end(), 0u);
+      std::vector<uint32_t> histogram(experts);
+      std::vector<float> coefficients(c.ids.size());
+      for (uint32_t lane = 0; lane < lanes; ++lane)
+        for (uint32_t row = 0; row < c.live[lane]; ++row)
+          for (uint32_t k = 0; k < topK; ++k) {
+            const uint32_t route = (lane * stride + row) * topK + k;
+            ++histogram[c.ids[route]];
+            coefficients[route] = float(topK - k) / 45.0f;
+          }
+      const auto distinct = std::count_if(histogram.begin(), histogram.end(),
+                                          [](uint32_t n) { return n != 0; });
+      std::vector<float> activation(rows * latent);
+      std::uniform_real_distribution<float> sample(-1.0f, 1.0f);
+      for (float &v : activation) v = sample(rng);
+      const auto source = bfloatBuffer(backend, activation, "replay-latent-in");
+      const auto residual = zeros(backend, rows * latent * 2, "replay-residual");
+      const auto routerInput = zeros(backend, rows * hidden * 2, "unused-router-in");
+      const auto verifyRows = upload(backend, c.live.data(), lanes * sizeof(uint32_t),
+                                     "captured-live-rows");
+      std::array<MoeBuffers, 2> buffers;
+      std::array<CommandGraph, 2> graphs;
+      std::array<std::span<const richengine::metal::ComputeDispatch>, 2> replay;
+      std::array<uint32_t, 2> liveTiles{};
+      bool indirect = false;
+      for (unsigned arm = 0; arm < 2; ++arm) {
+        MoeConfig config = plans.moeDecode(shape, lanes, stride).configuration();
+        config.expertTile = arm ? richengine::ops::MoeExpertTile::M32
+                                : richengine::ops::MoeExpertTile::M8;
+        // Force separate select/group on narrow B1. The replay starts at
+        // grouping, so neither the dummy router nor union cap executes.
+        config.unionCap = experts;
+        const auto plan = MoE::decodePlan(shape, lanes, stride, config);
+        auto &b = buffers[arm];
+        b.input = routerInput;
+        b.expertInput = source;
+        b.residual = residual;
+        b.output = zeros(backend, rows * latent * 2, "replay-output");
+        b.verifyRows = verifyRows;
+        allocate(backend, b, plan);
+        std::memcpy(b.scratch.selectedExperts.contents(), c.ids.data(),
+                    c.ids.size() * sizeof(uint32_t));
+        std::memcpy(b.scratch.routingWeights.contents(), coefficients.data(),
+                    coefficients.size() * sizeof(float));
+        MoE::add(graphs[arm], b, weights, plan);
+        const auto dispatches = graphs[arm].dispatches();
+        const auto grouping = std::find_if(dispatches.begin(), dispatches.end(),
+            [](const auto &d) {
+              return d.pipelineName == "moe_group_routes_verified" ||
+                     d.pipelineName == "moe_group_routes_verified_e512";
+            });
+        if (grouping == dispatches.end())
+          throw std::runtime_error("expected verified grouping in Bolt replay");
+        replay[arm] = dispatches.subspan(grouping - dispatches.begin());
+        const auto grids = std::count_if(replay[arm].begin(), replay[arm].end(),
+                                         [](const auto &d) { return bool(d.indirectGrid); });
+        if (!arm) indirect = grids != 0;
+        if (grids != (indirect ? 2 : 0))
+          throw std::runtime_error("mismatched expert launch modes");
+        std::memset(b.output.contents(), arm ? 0xa5 : 0x3c, b.output.sizeBytes());
+        static_cast<void>(backend.submitCommand(replay[arm]));
+        liveTiles[arm] = *static_cast<const uint32_t *>(b.scratch.tileCount.contents());
+        uint32_t expectedTiles = 0;
+        for (uint32_t n : histogram)
+          expectedTiles += (n + plan.tileRows() - 1) / plan.tileRows();
+        if (liveTiles[arm] != expectedTiles)
+          throw std::runtime_error("grouping changed the captured route histogram");
+        const auto *routeRows = static_cast<const uint32_t *>(b.scratch.routeRows.contents());
+        const auto *bits = static_cast<const uint16_t *>(b.output.contents());
+        bool nonzero = false;
+        for (uint32_t row = 0; row < rows; ++row) {
+          const bool live = row % stride < c.live[row / stride];
+          for (uint32_t k = 0; k < topK; ++k)
+            if ((routeRows[row * topK + k] != UINT32_MAX) != live)
+              throw std::runtime_error("grouping changed the captured live row mask");
+          for (uint32_t d = 0; d < latent; ++d) {
+            const uint16_t v = bits[row * latent + d];
+            if ((v & 0x7f80) == 0x7f80 || (!live && v != 0))
+              throw std::runtime_error("unexpected Bolt replay output");
+            nonzero |= (v & 0x7fff) != 0;
+          }
+        }
+        if (!nonzero) throw std::runtime_error("degenerate Bolt replay output");
+      }
+      std::array<TileMajorReplay, 2> major;
+      std::array<std::vector<uint16_t>, 2> normalBits;
+      for (unsigned arm = 0; arm < 2; ++arm) {
+        const auto *bits = static_cast<const uint16_t *>(buffers[arm].output.contents());
+        normalBits[arm].assign(bits, bits + uint64_t{rows} * latent);
+        major[arm] = tileMajorReplay(replay[arm]);
+        std::memset(buffers[arm].output.contents(), arm ? 0x5a : 0xc3,
+                    buffers[arm].output.sizeBytes());
+        static_cast<void>(backend.submitCommand(major[arm].dispatches));
+      }
+      const bool matches =
+          std::memcmp(buffers[0].output.contents(), buffers[1].output.contents(),
+                      buffers[0].output.sizeBytes()) == 0 &&
+          std::memcmp(normalBits[0].data(), normalBits[1].data(),
+                      normalBits[0].size() * sizeof(uint16_t)) == 0 &&
+          std::memcmp(normalBits[0].data(), buffers[0].output.contents(),
+                      normalBits[0].size() * sizeof(uint16_t)) == 0 &&
+          std::memcmp(normalBits[1].data(), buffers[1].output.contents(),
+                      normalBits[1].size() * sizeof(uint16_t)) == 0;
+      std::printf("%s layer%u B%u live=%u experts=%zu peak_rows=%u tiles=%u/%u %s:",
+                  c.label.c_str(), layer, lanes, liveRows, static_cast<size_t>(distinct),
+                  *std::max_element(histogram.begin(), histogram.end()),
+                  liveTiles[0], liveTiles[1], indirect ? "indirect" : "direct");
+      if (!matches) {
+        exact = false;
+        std::puts(" BF16 mismatch (not timed)");
+        continue;
+      }
+      const std::array<std::span<const richengine::metal::ComputeDispatch>, 4> runs{
+          replay[0], replay[1], major[0].dispatches, major[1].dispatches};
+      std::array<std::vector<double>, 4> elapsed;
+      for (uint32_t r = 0; r <= rounds; ++r)
+        for (unsigned arm : {0u, 1u, 2u, 3u, 3u, 2u, 1u, 0u}) {
+          const double ms = backend.submitCommand(runs[arm]).gpuSeconds * 1000.0;
+          if (r) elapsed[arm].push_back(ms);
+        }
+      const double m8 = median(elapsed[0]), m32 = median(elapsed[1]);
+      const double tm8 = median(elapsed[2]), tm32 = median(elapsed[3]);
+      std::printf(" M8 %.5f ms M32 %.5f ms tile-M8 %.5f ms tile-M32 %.5f ms M32 reduction %+.2f%% tile-major reduction M8 %+.2f%% M32 %+.2f%% exact\n",
+                  m8, m32, tm8, tm32, 100.0 * (1.0 - m32 / m8),
+                  100.0 * (1.0 - tm8 / m8), 100.0 * (1.0 - tm32 / m32));
+    }
+  }
+  return exact ? 0 : 1;
+}
+
 int boltTiming(MetalBackend &backend, uint32_t rounds, bool packMatrix) {
   if (!rounds)
     throw std::invalid_argument("bolt rounds must be positive");
@@ -118,7 +347,7 @@ int boltTiming(MetalBackend &backend, uint32_t rounds, bool packMatrix) {
                        .expertsPerToken = topK,
                        .expertIntermediateSize = maxIntermediate,
                        .weightLayout = WeightLayout::Block32,
-                       .expertFormat = GGUF_FMT_IQ2XXS,
+                       .expertFormat = GGUF_FMT_Q41,
                        .sharedExpert = false,
                        .ungatedExperts = true,
                        .expertWeightScale = 5.0f,
@@ -126,15 +355,15 @@ int boltTiming(MetalBackend &backend, uint32_t rounds, bool packMatrix) {
   const richengine::ops::ExecutionPlans plans(backend.capabilities());
   std::mt19937 rng(9);
   const auto expertPlanes = [&](uint32_t rows, uint32_t width) {
-    auto native = makeNative(IQ2XXS, rows, width, rng, [&] { return f2h(0.001f); });
-    return planeSegment(backend, IQ2XXS, repack(IQ2XXS, native, rows, width, nullptr), rows, width);
+    auto native = makeNative(Q41, rows, width, rng, [&] { return f2h(0.001f); });
+    return planeSegment(backend, IQ2XXS, repack(Q41, native, rows, width, nullptr), rows, width);
   };
   const auto median = [](std::vector<double> &samples) {
     std::sort(samples.begin(), samples.end());
     const size_t middle = samples.size() / 2;
     return (samples[middle - 1] + samples[middle]) / 2;
   };
-  std::printf("%s: Bolt latent routed MoE, IQ2_XXS, %u samples per arm per case\n",
+  std::printf("%s: Bolt latent routed MoE, Q4_1, %u samples per arm per case\n",
               backend.capabilities().deviceName.c_str(), 2 * rounds);
   // These are layers 1 and 48 of the 24GB GGUF. The shared expert and
   // latent projections run outside MoE::add on Bolt and are not timed.
@@ -597,6 +826,21 @@ int timing(MetalBackend &backend, uint32_t rounds, bool int8, bool packMatrix, F
 } // namespace
 
 int main(int argc, const char *argv[]) {
+  if (argc > 2 && std::string_view(argv[2]) == "boltroutes") {
+    if (argc < 4 || argc > 5) {
+      std::cerr << "usage: gguf-moe-benchmark <metallib> boltroutes <fixture> [rounds]\n";
+      return 2;
+    }
+    @autoreleasepool {
+      try {
+        MetalBackend backend(argv[1]);
+        return boltRouteTiming(backend, argv[3], argc == 5 ? std::stoul(argv[4]) : 20);
+      } catch (const std::exception &error) {
+        std::cerr << "gguf-moe-benchmark: " << error.what() << '\n';
+        return 1;
+      }
+    }
+  }
   const bool boltPack = argc > 2 && std::string_view(argv[2]) == "boltpack";
   if (argc > 2 && (std::string_view(argv[2]) == "bolt" || boltPack)) {
     if (argc > 4) {

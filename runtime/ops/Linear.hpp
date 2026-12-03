@@ -37,6 +37,16 @@ enum class FloatTile : uint8_t { Simdgroup, NeuralAccelerator };
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weights,
                   metal::MetalBuffer output, uint32_t rows, uint32_t outStride, uint32_t outOffset,
                   FloatOutput type, FloatTile tile);
+// Two independent BF16-weight projections of the same input in one rows<=8
+// dispatch. Each projection keeps its ordinary width-8 or width-16 tile
+// geometry. Returns false when the shape/type restrictions do not hold;
+// callers then emit the ordinary unpaired projections.
+bool addGgufFloatPairM8(metal::CommandGraph &graph, metal::MetalBuffer input,
+                        const QuantizedSegment &firstWeights, metal::MetalBuffer firstOutput,
+                        uint32_t firstStride, uint32_t firstOffset,
+                        const QuantizedSegment &secondWeights, metal::MetalBuffer secondOutput,
+                        uint32_t secondStride, uint32_t secondOffset,
+                        uint32_t rows, FloatOutput type);
 
 struct LinearMatrix final {
   uint32_t outputSize = 0;
@@ -71,8 +81,10 @@ enum class LinearEpilogue : uint8_t { None, Residual, GateUp, UpWithGate, ReluSq
 // The GGUF tiles run 64 columns per threadgroup. The staged tiles, GgufStaged
 // and GgufPrefill, dequantize GGUF weights into threadgroup memory for
 // matmul2d. GgufStaged: the two-simdgroup staged tile of 8, 16 or 32 rows
-// (decode, and prefill chunks of up to 32 rows, or on Apple10 the 64-row
-// tile up to kMaximumStagedPrefillRows), each simdgroup staging its own
+// (decode, and prefill chunks of up to 32 rows). On Apple10 its 64-row
+// height also serves prefill chunks of up to kMaximumStagedPrefillRows and,
+// where Tuning::ggufDecode64 enables it, decode steps of 33-64 rows. Each
+// simdgroup stages its own
 // columns, with optional K splits. GgufPrefill: the 128-row shared-stage
 // prefill tile. GgufRegister is the exact register tile on bf16 8x8 matrix
 // operations (Apple9): every request lane in one threadgroup, optional K
@@ -194,9 +206,9 @@ struct LinearScratchSize final {
   }
 };
 
-// The activation layout a decode plan reads: the producer's bf16 rows, or an
-// X^T table with fp32 row sums in LinearScratch that a producer can emit
-// alongside its ordinary output.
+// The activation layout a plan reads: the producer's bf16 rows, or an X^T
+// table with fp32 row sums in LinearScratch that a producer can emit alongside
+// its ordinary output.
 enum class LinearInput : uint8_t {
   Plain,    // bf16 [rows][K]
   Table64,  // affine simdgroup table, one sum per 64 inputs (kernels/common/q4_sgmatrix.h)
@@ -214,6 +226,11 @@ enum class LinearInput : uint8_t {
   // rotated projection's own gguf_rotate dispatch writes it, and a second
   // rotated projection of the same source and signs reuses it.
   Rotated,
+  // LinearScratch::i8codes/i8params hold the GGUF prefill tile's quantized
+  // activation operand. No producer emits it: the first int8 projection of a
+  // source quantizes it, and a second projection of the same source — the up
+  // pass of a prefill gate/up pair — reuses it instead of quantizing twice.
+  GgufInt8,
 };
 // Scratch bytes a producer writes for `rows` rows of `width` inputs.
 [[nodiscard]] constexpr uint64_t tableBytes(uint32_t width, uint64_t rows) noexcept {
@@ -291,6 +308,8 @@ private:
   // for the packed operand (LinearInput::Packed), which addGgufStaged takes
   // instead of packing.
   bool packedInput_ = false;
+  // A direct oQ-i4b segment needs per-K64 activation sums in scratch.input.
+  bool oqi4b_ = false;
   std::string_view pipeline_;
   std::string_view secondPipeline_;
 };
@@ -458,12 +477,13 @@ private:
   [[nodiscard]] LinearScratchSize ggufDecodeScratchSize(LinearWorkload workload) const;
   void addGguf(metal::CommandGraph &graph, const LinearBuffers &buffers,
                const Projection &projection, const LinearPlan &plan,
-               const Projection *gate) const;
+               const Projection *gate, bool *ggufInt8Input) const;
   void addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &buffers,
                      const Projection &projection, const LinearPlan &plan,
                      const Projection *gate) const;
   void addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &buffers,
-                      const Projection &projection, const LinearPlan &plan) const;
+                      const Projection &projection, const LinearPlan &plan,
+                      bool *ggufInt8Input) const;
   void addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &buffers,
                        const Projection &projection, const LinearPlan &plan,
                        const Projection *gate) const;

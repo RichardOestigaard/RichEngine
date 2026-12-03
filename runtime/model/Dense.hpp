@@ -58,12 +58,11 @@ namespace richengine::model {
 
 using DenseWeights = TargetModelWeights;
 
-// preferBlockWeights reads an MLX source's images as AF4 block sections
-// (AffineBlockTargetFormat); it must match the flag the AffineTargetLoader
-// the files came from was built with, and leaves packed and GGUF files
-// unchanged.
+// An MLX source's loader records whether its image plan was converted to AF4
+// block sections; TargetLoader.hpp selects that format. Packed and GGUF
+// files keep their ordinary formats.
 [[nodiscard]] TargetModelWeights
 loadDenseWeights(metal::MetalBackend &backend, const TargetLayout &layout,
-                 const TargetFiles &files, bool preferBlockWeights = false);
+                 const TargetFiles &files);
 
 } // namespace richengine::model

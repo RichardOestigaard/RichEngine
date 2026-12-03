@@ -1,3 +1,4 @@
+#include "DecodeI4b.hpp"
 #include "model/AffinePreparation.hpp"
 #include "model/AffineToBlock.hpp"
 #include "model/GgufFile.hpp"
@@ -458,6 +459,11 @@ std::string packedStamp(const std::filesystem::path &directory,
   } else {
     for (const std::filesystem::path &path : shards) stamp += shardStamp(path);
   }
+  // RICHENGINE_OQ_I4B's direct 4-bit planes intentionally reuse the legacy
+  // AF4 byte counts after storing bf16 scale/bias meta. Byte size therefore
+  // cannot distinguish the two plane layouts; the authoring mode is part of
+  // the cache key.
+  stamp += oqI4bEnabled() ? "oq-i4b\n" : "oq-staged\n";
   for (const Image &image : images) {
     stamp += image.name + " " + image.magic + " " + std::to_string(image.layer) +
              " " + std::to_string(image.type) + " " + std::to_string(image.bytes);

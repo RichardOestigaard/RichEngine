@@ -20,6 +20,7 @@ import smoke_real  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = sys.argv[2] if len(sys.argv) > 2 else "LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M"
+CACHED_STATES = sys.argv[3] if len(sys.argv) > 3 else "int8"
 # Enough stable leading context to cross the checkpoint minimum and several
 # KV pages; short chats deliberately do not pay for branch snapshots.
 CONTEXT = ("Migration evidence: arctic terns cross hemispheres, godwits fly "
@@ -64,6 +65,7 @@ class Args:
         self.max_context, self.max_memory = 32768, None
         self.max_cache_disk = self.max_image_pixels = None
         self.kv_format = "int8"
+        self.cached_states = CACHED_STATES
         self.branch_checkpoint_state = False
 
 
@@ -80,12 +82,20 @@ def chat(port, messages, comp, timeout=300):
     if s != 200:
         return None
     u, t = d.get("usage", {}), d.get("timings", {})
-    return {"reply": smoke_real.answer_text(d),
+    message = d.get("choices", [{}])[0].get("message", {})
+    # LFM2.5 always opens a think block. Its correctness signal is the exact
+    # reasoning/content stream even when the token budget ends before final content.
+    reply = (message.get("content") or message.get("reasoning_content") or "").lower()
+    return {"reply": reply,
             "prompt_n": u.get("prompt_tokens"),
             "cached": (u.get("prompt_tokens_details") or {}).get("cached_tokens"),
             "prompt_ms": round(t.get("prompt_ms", 0), 1),
             "tok_s": round(t.get("predicted_per_second", 0), 1)}
 
+
+def reply_fields(result):
+    return {"reply_sha256": hashlib.sha256(result["reply"].encode()).hexdigest()[:12],
+            "reply_excerpt": result["reply"][:240]}
 
 def run(binary, branch):
     pkg = ROOT / "install/models" / MODEL
@@ -134,14 +144,14 @@ def run(binary, branch):
         ]
         r = chat(p, edited_messages, 768)
         edited = ({**{k: v for k, v in r.items() if k != "reply"},
-                   "reply_sha256": hashlib.sha256(r["reply"].encode()).hexdigest()[:12]}
+                   **reply_fields(r)}
                   if r else {"error": True})
         # Parallel fork: two replacements for the same final user turn.
         results = {}
         def sibling(tag, q):
             r = chat(p, base + [{"role": "user", "content": q}], 64)
             results[tag] = ({**{k: v for k, v in r.items() if k != "reply"},
-                             "reply_sha256": hashlib.sha256(r["reply"].encode()).hexdigest()[:12]}
+                             **reply_fields(r)}
                             if r else {"error": True})
         ts = [threading.Thread(target=sibling, args=(t, q))
               for t, q in (("a", FINAL_INSTRUCTION.replace("write the final comparison", "summarize the final comparison")),

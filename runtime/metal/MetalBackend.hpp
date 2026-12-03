@@ -1,6 +1,7 @@
 #pragma once
 
 #include "metal/DeviceCapabilities.hpp"
+#include "metal/InlineVector.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -121,6 +122,8 @@ public:
   [[nodiscard]] void *nativeHandle() const noexcept;
   // Raises the event to `value` from the CPU.
   void signal(uint64_t value) const noexcept;
+  // The highest value the device or CPU has published so far.
+  [[nodiscard]] uint64_t signaledValue() const noexcept;
   // Calls `callback` once, when the event reaches `value`, promptly if it
   // already has. Callbacks run on a serial dispatch queue of the backend
   // that created the event, one at a time and never within notify(); they
@@ -169,10 +172,18 @@ enum class EncodePhase : uint8_t {
   Predraft,
 };
 
+// Dispatches up to these binding counts keep their bindings inline, so
+// encoding one allocates nothing; a larger dispatch moves them to the heap.
+// Twenty-eight covers the widest production width-eight state commits.
+inline constexpr size_t kInlineBufferBindings = 28;
+// Production dispatches normally bind one parameter struct. Tests and
+// two-payload dispatches fall back to heap growth.
+inline constexpr size_t kInlineBytesBindings = 1;
+
 struct ComputeDispatch {
   std::string pipelineName;
-  std::vector<BufferBinding> buffers;
-  std::vector<BytesBinding> bytes;
+  InlineVector<BufferBinding, kInlineBufferBindings> buffers;
+  InlineVector<BytesBinding, kInlineBytesBindings> bytes;
   DispatchSize threadgroups;
   DispatchSize threadsPerThreadgroup;
   // A GPU-written grid: when set, the dispatch's threadgroup count comes
@@ -212,19 +223,47 @@ struct ComputeDispatch {
   EncodePhase encodePhase = EncodePhase::Other;
 };
 
-// Orders a command against another agent, such as the Neural Engine, after
-// the first `before` of its dispatches. A Signal raises the event to `value`
-// once all earlier work has completed; a Wait holds all later work until the
-// event reaches `value`. A command is split into Metal command buffers at its
-// signals, so a signal is never held back behind the dispatches that follow
-// it, and a signal is delivered even when the work before it fails.
+// A host step's measured CPU work. The minimal host-step implementation
+// reports the work itself; pickup and resume remain zero.
+struct HostStepTiming {
+  double pickupSeconds = 0.0;
+  double workSeconds = 0.0;
+  double resumeSeconds = 0.0;
+};
+
+// What the GPU does through a host step. The current vertical slice always
+// lets the GPU idle; Awake is API-compatible with the upstream contract and
+// reserved for the spinning implementation.
+enum class HostStepGpu : uint8_t {
+  Idle,
+  Awake,
+};
+
+// Orders a command against another agent or the CPU after the first `before`
+// of its dispatches. A Signal raises the event to `value` once all earlier
+// work has completed; a Wait holds all later work until the event reaches
+// `value`. A Host step runs `work` on the CPU once all earlier work has
+// completed and holds all later work until it returned. A command is split
+// into Metal command buffers at its signals and host steps, so a signal is
+// never held back behind the dispatches that follow it, and a signal is
+// delivered even when the work before it fails.
+//
+// Host steps run serially on a backend queue. `work` must not call the
+// backend; it may touch Shared buffer contents and its own state only. A
+// throwing step still releases the following GPU work so the command can
+// finish, and the ticket reports the failure. `then` runs after the release,
+// when the GPU no longer waits for it.
 struct EventStep {
-  enum class Kind : uint8_t { Signal, Wait };
+  enum class Kind : uint8_t { Signal, Wait, Host };
 
   size_t before = 0;
   SharedEvent event;
   uint64_t value = 0;
   Kind kind = Kind::Signal;
+  std::function<void()> work{};
+  std::function<void(const HostStepTiming &)> timed{};
+  HostStepGpu gpu = HostStepGpu::Idle;
+  std::function<void()> then{};
 };
 
 // What one submission encodes: its dispatches in order, and the event steps
@@ -287,6 +326,9 @@ struct CommandTiming {
   // median, each from its GPU start to its end: a buffer's wait for the other
   // agent counts in it.
   double longestBufferSeconds = 0.0, medianBufferSeconds = 0.0;
+  // CPU work of the command's host steps. The GPU may idle for longer than
+  // this; the upstream pickup/resume split is not implemented yet.
+  double hostSeconds = 0.0;
 };
 
 // Move-only ownership of one submitted Metal command. Completion is signalled
@@ -422,6 +464,14 @@ public:
   [[nodiscard]] MetalBuffer
   allocateBuffer(uint64_t bytes, BufferStorage storage,
                  std::string_view label);
+  // A buffer handle with no memory yet: contents are null and the GPU
+  // address 0 until restoreMemory materializes it. Views created before
+  // materialization share the allocation and become valid with it. Memory
+  // joins the residency set and the accounting only when it exists, so a
+  // reserved capacity costs no wired pages.
+  [[nodiscard]] MetalBuffer
+  reserveBuffer(uint64_t bytes, BufferStorage storage,
+                std::string_view label);
   // RICHENGINE_HEAP_ARENA=1 opts allocateBuffer into placement-heap
   // suballocation (HeapArena.hpp): eligible sizes come out of shared MTLHeaps
   // whose freed ranges recycle, so disjoint transient allocations alias the
@@ -531,7 +581,9 @@ private:
 
 // RICHENGINE_OP_TIMINGS=1 instruments the encode loop with timestamp
 // sampling around every dispatch; dumpOpTimings() prints the accumulated
-// per-pipeline GPU table to stderr.
+// per-pipeline GPU table to stderr. resetOpTimings() is measurement-harness
+// state clearing only; it changes no encoding behavior.
+void resetOpTimings();
 void dumpOpTimings();
 
 } // namespace richengine::metal

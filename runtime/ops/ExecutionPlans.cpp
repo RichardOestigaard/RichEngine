@@ -1,7 +1,7 @@
 #include "ops/ExecutionPlans.hpp"
 
 #include "Tuning.hpp"
-#include "model/ModelPolicy.hpp"
+#include "ModelPolicy.hpp"
 
 #include <algorithm>
 #include <stdexcept>
@@ -167,7 +167,9 @@ MoePlan ExecutionPlans::moeDecode(MoeShape shape, uint32_t lanes,
                                   uint32_t verifyRows) const {
   // Validate before multiplying an untrusted width into the plan's rows.
   if (!lanes || lanes > kMaximumLanes || !verifyRows ||
-      verifyRows > kDecodeRows)
+      verifyRows > RICHENGINE_TREE_VERIFY_NODES ||
+      uint64_t{lanes} * verifyRows >
+          uint64_t{kMaximumLanes} * kDecodeRows)
     throw std::invalid_argument("invalid MoE decode width");
   return MoE::decodePlan(shape, lanes, verifyRows,
                          moeConfig(shape, lanes * verifyRows, MoePhase::Decode));

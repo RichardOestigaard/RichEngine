@@ -177,6 +177,10 @@ public:
             backend_.view(b.chunkKeys, sequence.kvOffset, kvBytes);
         const metal::MetalBuffer values =
             backend_.view(b.chunkValues, sequence.kvOffset, kvBytes);
+        const metal::MetalBuffer componentTable =
+            geometry_.kvLayout.windowed(attentionLayer)
+                ? sequence.windowPageTable
+                : sequence.pageTable;
         ops::PagedAttention::addPrefillProjection(
             step.graph, u16(b.fullPacked, geometry_.packedFullWidth),
             mixer.queryNorm, mixer.keyNorm, f32(ropeCos, pairs),
@@ -207,11 +211,11 @@ public:
         }
         ops::PagedAttention::addPrefillStore(
             step.graph, step.kvLayers[attentionLayer], keys, values,
-            sequence.pageTable, sequence.chunk, layerKv);
+            componentTable, sequence.chunk, layerKv);
         ops::PagedAttention::addPrefill(
             step.graph, step.kvLayers[attentionLayer], queries,
             attentionRows, b.attentionPartials, b.attentionStatistics,
-            sequence.pageTable, sequence.chunk,
+            componentTable, sequence.chunk,
             global ? ext.altAttention[s] : step.attention[s]);
         const metal::MetalBuffer hiddenRows =
             u16(b.attentionHidden, geometry_.attentionWidth);
@@ -406,6 +410,10 @@ public:
                             step.rowCapacity);
       const ops::VerifyAttentionPlan &plan =
           global ? *ext.altAttention : step.attention;
+      const auto &componentTables =
+          geometry_.kvLayout.windowed(attentionLayer)
+              ? b.windowPageTables
+              : b.pageTables;
       const bool fusedReduce =
           !step.tree && outputPlan.input() == ops::LinearInput::Plain &&
           !noFusedReduce;
@@ -415,7 +423,7 @@ public:
             step.graph, step.kvLayers[attentionLayer],
             {b.chunkKeys[attentionLayer], b.chunkValues[attentionLayer],
              b.fullQueries, b.attentionPartials, b.attentionStatistics,
-             b.fullAttention, b.pageTables, b.treeMasks},
+             b.fullAttention, componentTables, b.treeMasks},
             step.chunks, plan, gates, b.attentionHidden, {},
             /*headGate*/ true);
       } else {
@@ -423,7 +431,7 @@ public:
             step.graph, step.kvLayers[attentionLayer],
             {b.chunkKeys[attentionLayer], b.chunkValues[attentionLayer],
              b.fullQueries, b.attentionPartials, b.attentionStatistics,
-             b.fullAttention, b.pageTables, b.treeMasks},
+             b.fullAttention, componentTables, b.treeMasks},
             step.chunks, plan);
         ops::PagedAttention::addVerifyGate(
             step.graph, gates, b.fullAttention, b.attentionHidden,

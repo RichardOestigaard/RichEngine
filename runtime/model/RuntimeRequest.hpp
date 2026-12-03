@@ -102,15 +102,15 @@ struct RequestDfa final {
   std::vector<uint8_t> accepting;
   std::vector<uint8_t> marker;
   MetalBuffer tableBuffer;
-  MetalBuffer acceptBuffer;
-  MetalBuffer markerBuffer;
+  // The lane's packed accepting/marker/cost sidecar, in the shared
+  // Dfa.h layout the walk kernels index by state count.
+  MetalBuffer sidecarBuffer;
   // Per state, the minimum bytes of an acceptance-requiring unmarked-edge
   // walk (32767: none a regular token can take) — the token-cost bound the
   // decode budget rule gates a mask row with. A frame without the cost
   // section keeps an all-zero buffer, whose zeros read as "terminates
   // here", which gates nothing.
   std::vector<int16_t> costs;
-  MetalBuffer costBuffer;
   // The grammar's EOS ids (the contract's, not the engine's stop tokens);
   // at an EOS-admitting state a member ends the walk at the stop state.
   std::array<uint32_t, 8> eosIds{};
@@ -143,6 +143,8 @@ struct RuntimeRequest final {
   // Nonempty selects score-only mode: the final prefill chunk computes raw
   // logits at these token ids instead of selecting an anchor.
   std::vector<uint32_t> scoreTokens;
+  // Original prompt positions for sparse prefill; empty for exact prefill.
+  std::vector<uint32_t> sparsePositions;
   // DiffusionGemma: how many canvases the request has committed; each
   // canvas's RNG seed is the request seed mixed by this counter.
   uint32_t canvasIndex = 0;

@@ -1,4 +1,5 @@
 #include "metal/abi/KernelABI.h"
+#include "metal/kernels/common/lane_bindings.h"
 
 // GPU-DFA constrained decode: the host ships a compiled byte-DFA
 // (CONSTRAINT_DFA) and the packed token vocabulary (VOCABULARY) once per
@@ -46,21 +47,34 @@
 
 constant constexpr uint kDfaRows = RICHENGINE_TARGET_VERIFY_ROWS + 1u;
 
-// The four dispatch lanes' transition tables, bound one per buffer index;
-// lanes without a DFA rebind lane 0's and are masked out.
+// The dispatch lanes' transition tables, bound one per buffer index; lanes
+// without a DFA rebind lane 0's and are masked out.
 inline device const short *dfa_table(
-    device const short *table0, device const short *table1,
-    device const short *table2, device const short *table3, uint lane) {
-  return lane == 0 ? table0 : lane == 1 ? table1 : lane == 2 ? table2 : table3;
+    RICHENGINE_LANE_PARAMS(device const short *, table), uint lane) {
+  return RICHENGINE_LANE_SELECT(lane, table);
 }
 
-// The per-lane byte-masks, selected like the tables: the accepting bitset
-// and the marker mask (nStates * 32 bytes, bit b of state s marking edge
-// (s, b) special-only).
+// The per-lane sidecar byte sections, selected like the tables. One sidecar
+// carries the accepting bitset, the marker mask (nStates * 32 bytes, bit b
+// of state s marking edge (s, b) special-only) and the cost table in the
+// shared Dfa.h layout, keeping the width-8 ABI inside Metal's buffer-index
+// limit.
 inline device const uchar *dfa_bits(
-    device const uchar *bits0, device const uchar *bits1,
-    device const uchar *bits2, device const uchar *bits3, uint lane) {
-  return lane == 0 ? bits0 : lane == 1 ? bits1 : lane == 2 ? bits2 : bits3;
+    RICHENGINE_LANE_PARAMS(device const uchar *, sidecar), uint lane,
+    uint64_t offset) {
+  return RICHENGINE_LANE_SELECT(lane, sidecar) + offset;
+}
+
+inline device const uchar *dfa_accepting_bits(
+    RICHENGINE_LANE_PARAMS(device const uchar *, sidecar), uint lane) {
+  return dfa_bits(RICHENGINE_LANE_VALUES(sidecar), lane, 0);
+}
+
+inline device const uchar *dfa_marker_bits(
+    RICHENGINE_LANE_PARAMS(device const uchar *, sidecar), uint lane,
+    uint states) {
+  return dfa_bits(RICHENGINE_LANE_VALUES(sidecar), lane,
+                  richengine_dfa_marker_offset(states));
 }
 
 // The bit naming state s an EOS-admitting state.
@@ -146,12 +160,14 @@ inline uint dfa_token_state(
                   dfa_special(special, token), state, token);
 }
 
-// The per-lane cost tables, selected like the tables: each state's u16
+// The per-lane cost tables in the sidecar layout: each state's u16
 // termination bound (32767 = no walk a regular token can finish).
 inline device const ushort *dfa_costs(
-    device const ushort *cost0, device const ushort *cost1,
-    device const ushort *cost2, device const ushort *cost3, uint lane) {
-  return lane == 0 ? cost0 : lane == 1 ? cost1 : lane == 2 ? cost2 : cost3;
+    RICHENGINE_LANE_PARAMS(device const uchar *, sidecar), uint lane,
+    uint states) {
+  return reinterpret_cast<device const ushort *>(
+      dfa_bits(RICHENGINE_LANE_VALUES(sidecar), lane,
+               richengine_dfa_cost_offset(states)));
 }
 
 // One thread per (token, row, lane): writes the state the token's byte walk
@@ -177,31 +193,25 @@ inline device const ushort *dfa_costs(
 // reads. The rows the bound keeps still write the full walk, so the
 // consulted rows are identical to the unbounded pass's.
 kernel void decode_dfa_mask(
-    device const short *table0 [[buffer(0)]],
-    device const short *table1 [[buffer(1)]],
-    device const short *table2 [[buffer(2)]],
-    device const short *table3 [[buffer(3)]],
-    device const uchar *accepting0 [[buffer(4)]],
-    device const uchar *accepting1 [[buffer(5)]],
-    device const uchar *accepting2 [[buffer(6)]],
-    device const uchar *accepting3 [[buffer(7)]],
-    device const uchar *token_bytes [[buffer(8)]],
-    device const int *token_offsets [[buffer(9)]],
-    device const uint *row_states [[buffer(10)]],
-    device short *next_states [[buffer(11)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const short *, table, 0),
+    RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, sidecar,
+                                RICHENGINE_MAXIMUM_BATCH_WIDTH),
+    device const uchar *token_bytes
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const int *token_offsets
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 1)]],
+    device const uint *row_states
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 2)]],
+    device short *next_states
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 3)]],
     // Indexed mode's per-lane row indices (the truncation pass's rows):
     // each lane writes row mask_rows[lane] + 1 alone.
-    device const uint *mask_rows [[buffer(12)]],
-    device const uchar *marker0 [[buffer(13)]],
-    device const uchar *marker1 [[buffer(14)]],
-    device const uchar *marker2 [[buffer(15)]],
-    device const uchar *marker3 [[buffer(16)]],
-    device const uchar *special [[buffer(17)]],
-    device const ushort *cost0 [[buffer(18)]],
-    device const ushort *cost1 [[buffer(19)]],
-    device const ushort *cost2 [[buffer(20)]],
-    device const ushort *cost3 [[buffer(21)]],
-    constant DfaMaskParams &params [[buffer(22)]],
+    device const uint *mask_rows
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 4)]],
+    device const uchar *special
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 5)]],
+    constant DfaMaskParams &params
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 6)]],
     uint3 gid [[thread_position_in_grid]]) {
   const uint lane = gid.z;
   const uint token = gid.x;
@@ -236,9 +246,10 @@ kernel void decode_dfa_mask(
       return;
     }
   }
-  const ushort *costs = dfa_costs(cost0, cost1, cost2, cost3, lane);
   const uint start = row_states[lane * kDfaRows + row];
   const uint states = params.states[lane];
+  const ushort *costs =
+      dfa_costs(RICHENGINE_LANE_VALUES(sidecar), lane, states);
   short next = -1;
   // The budget rule arms only where the row's share covers even the
   // row's own start state's bound — the least any continuation costs;
@@ -251,14 +262,15 @@ kernel void decode_dfa_mask(
     if (dfa_eos(params.eos_ids[lane], params.eos_count[lane], token)) {
       // A grammar-EOS id is admitted only from an EOS-admitting state.
       if (dfa_accepting(
-              dfa_bits(accepting0, accepting1, accepting2, accepting3, lane),
+              dfa_accepting_bits(RICHENGINE_LANE_VALUES(sidecar), lane),
               start))
         next = short(states);
     } else if (token_offsets[token] != token_offsets[token + 1]) {
       // A token whose byte span is empty is dead by definition.
       const uint end =
-          dfa_walk(dfa_table(table0, table1, table2, table3, lane),
-                   dfa_bits(marker0, marker1, marker2, marker3, lane),
+          dfa_walk(dfa_table(RICHENGINE_LANE_VALUES(table), lane),
+                   dfa_marker_bits(RICHENGINE_LANE_VALUES(sidecar), lane,
+                                   states),
                    token_bytes, token_offsets,
                    dfa_special(special, token), start, token);
       next = end == RICHENGINE_DFA_DEAD_STATE ? -1 : short(end);
@@ -286,34 +298,32 @@ kernel void decode_dfa_mask(
 // span dies, and any other token walks its bytes under the marker rule; a
 // state outside the table admits nothing at all.
 kernel void decode_dfa_chain(
-    device const short *table0 [[buffer(0)]],
-    device const short *table1 [[buffer(1)]],
-    device const short *table2 [[buffer(2)]],
-    device const short *table3 [[buffer(3)]],
-    device const uchar *token_bytes [[buffer(4)]],
-    device const int *token_offsets [[buffer(5)]],
-    device const uint *verify_input [[buffer(6)]],
-    device const uint *dfa_states [[buffer(7)]],
-    device uint *row_states [[buffer(8)]],
-    device const uchar *accepting0 [[buffer(9)]],
-    device const uchar *accepting1 [[buffer(10)]],
-    device const uchar *accepting2 [[buffer(11)]],
-    device const uchar *accepting3 [[buffer(12)]],
-    device const uchar *marker0 [[buffer(13)]],
-    device const uchar *marker1 [[buffer(14)]],
-    device const uchar *marker2 [[buffer(15)]],
-    device const uchar *marker3 [[buffer(16)]],
-    device const uchar *special [[buffer(17)]],
-    constant DfaWalkParams &params [[buffer(18)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const short *, table, 0),
+    device const uchar *token_bytes [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const int *token_offsets
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 1)]],
+    device const uint *verify_input
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 2)]],
+    device const uint *dfa_states
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 3)]],
+    device uint *row_states
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 4)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, sidecar,
+                                RICHENGINE_MAXIMUM_BATCH_WIDTH + 5),
+    device const uchar *special
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 5)]],
+    constant DfaWalkParams &params
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 6)]],
     uint lane [[thread_position_in_grid]]) {
   if (!(params.lane_mask & (1u << lane)))
     return;
   device const short *table =
-      dfa_table(table0, table1, table2, table3, lane);
+      dfa_table(RICHENGINE_LANE_VALUES(table), lane);
+  const uint states = params.states[lane];
   device const uchar *accepting =
-      dfa_bits(accepting0, accepting1, accepting2, accepting3, lane);
+      dfa_accepting_bits(RICHENGINE_LANE_VALUES(sidecar), lane);
   device const uchar *marker =
-      dfa_bits(marker0, marker1, marker2, marker3, lane);
+      dfa_marker_bits(RICHENGINE_LANE_VALUES(sidecar), lane, states);
   device uint *rows = row_states + lane * kDfaRows;
   const uint bound = params.live_rows[lane]
       ? min(params.live_rows[lane], uint(RICHENGINE_TARGET_VERIFY_ROWS))
@@ -381,35 +391,34 @@ kernel void decode_dfa_truncate(
 // round's row-0 mask must admit. A committed grammar-EOS id lands on the
 // stop state rather than byte-walking its spelling.
 kernel void decode_dfa_advance(
-    device const short *table0 [[buffer(0)]],
-    device const short *table1 [[buffer(1)]],
-    device const short *table2 [[buffer(2)]],
-    device const short *table3 [[buffer(3)]],
-    device const uchar *token_bytes [[buffer(4)]],
-    device const int *token_offsets [[buffer(5)]],
-    device const uint *verify_input [[buffer(6)]],
-    device const uint *output_tokens [[buffer(7)]],
-    device const uint *retained [[buffer(8)]],
-    device uint *dfa_states [[buffer(9)]],
-    device const uchar *accepting0 [[buffer(10)]],
-    device const uchar *accepting1 [[buffer(11)]],
-    device const uchar *accepting2 [[buffer(12)]],
-    device const uchar *accepting3 [[buffer(13)]],
-    device const uchar *marker0 [[buffer(14)]],
-    device const uchar *marker1 [[buffer(15)]],
-    device const uchar *marker2 [[buffer(16)]],
-    device const uchar *marker3 [[buffer(17)]],
-    device const uchar *special [[buffer(18)]],
-    constant DfaWalkParams &params [[buffer(19)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const short *, table, 0),
+    device const uchar *token_bytes [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const int *token_offsets
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 1)]],
+    device const uint *verify_input
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 2)]],
+    device const uint *output_tokens
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 3)]],
+    device const uint *retained
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 4)]],
+    device uint *dfa_states
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 5)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, sidecar,
+                                RICHENGINE_MAXIMUM_BATCH_WIDTH + 6),
+    device const uchar *special
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 6)]],
+    constant DfaWalkParams &params
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 7)]],
     uint lane [[thread_position_in_grid]]) {
   if (!(params.lane_mask & (1u << lane)))
     return;
   device const short *table =
-      dfa_table(table0, table1, table2, table3, lane);
+      dfa_table(RICHENGINE_LANE_VALUES(table), lane);
+  const uint states = params.states[lane];
   device const uchar *accepting =
-      dfa_bits(accepting0, accepting1, accepting2, accepting3, lane);
+      dfa_accepting_bits(RICHENGINE_LANE_VALUES(sidecar), lane);
   device const uchar *marker =
-      dfa_bits(marker0, marker1, marker2, marker3, lane);
+      dfa_marker_bits(RICHENGINE_LANE_VALUES(sidecar), lane, states);
   const uint state_lane = params.state_lanes[lane];
   uint state = dfa_states[state_lane];
   const uint count = min(retained[lane], params.verify_stride);
@@ -434,26 +443,24 @@ kernel void decode_dfa_advance(
 // land in the state lane's DfaForcedSpan for
 // decode_dfa_forced_tokens; byte_count of 0 means no span.
 kernel void decode_dfa_forced_bytes(
-    device const short *table0 [[buffer(0)]],
-    device const short *table1 [[buffer(1)]],
-    device const short *table2 [[buffer(2)]],
-    device const short *table3 [[buffer(3)]],
-    device const uchar *token_bytes [[buffer(4)]],
-    device const int *token_offsets [[buffer(5)]],
-    device const uint *output_tokens [[buffer(6)]],
-    device const uint *retained [[buffer(7)]],
-    device const uint *dfa_states [[buffer(8)]],
-    device DfaForcedSpan *forced [[buffer(9)]],
-    device const uchar *accepting0 [[buffer(10)]],
-    device const uchar *accepting1 [[buffer(11)]],
-    device const uchar *accepting2 [[buffer(12)]],
-    device const uchar *accepting3 [[buffer(13)]],
-    device const uchar *marker0 [[buffer(14)]],
-    device const uchar *marker1 [[buffer(15)]],
-    device const uchar *marker2 [[buffer(16)]],
-    device const uchar *marker3 [[buffer(17)]],
-    device const uchar *special [[buffer(18)]],
-    constant DfaWalkParams &params [[buffer(19)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const short *, table, 0),
+    device const uchar *token_bytes [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const int *token_offsets
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 1)]],
+    device const uint *output_tokens
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 2)]],
+    device const uint *retained
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 3)]],
+    device const uint *dfa_states
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 4)]],
+    device DfaForcedSpan *forced
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 5)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, sidecar,
+                                RICHENGINE_MAXIMUM_BATCH_WIDTH + 6),
+    device const uchar *special
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 6)]],
+    constant DfaWalkParams &params
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 7)]],
     uint lane [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
@@ -461,7 +468,12 @@ kernel void decode_dfa_forced_bytes(
   if (!(params.lane_mask & (1u << lane)))
     return;
   device const short *table =
-      dfa_table(table0, table1, table2, table3, lane);
+      dfa_table(RICHENGINE_LANE_VALUES(table), lane);
+  const uint states = params.states[lane];
+  device const uchar *accepting =
+      dfa_accepting_bits(RICHENGINE_LANE_VALUES(sidecar), lane);
+  device const uchar *marker =
+      dfa_marker_bits(RICHENGINE_LANE_VALUES(sidecar), lane, states);
   const uint state_lane = params.state_lanes[lane];
   device DfaForcedSpan &span = forced[state_lane];
   device uchar *bytes = reinterpret_cast<device uchar *>(span.bytes);
@@ -475,10 +487,8 @@ kernel void decode_dfa_forced_bytes(
     const uint anchor =
         output_tokens[lane * params.verify_stride + count - 1];
     tg_state = dfa_token_state(
-        table, dfa_bits(marker0, marker1, marker2, marker3, lane),
-        dfa_bits(accepting0, accepting1, accepting2, accepting3, lane),
-        token_bytes, token_offsets, special, params.eos_ids[lane],
-        params.eos_count[lane], params.states[lane],
+        table, marker, accepting, token_bytes, token_offsets, special,
+        params.eos_ids[lane], params.eos_count[lane], states,
         dfa_states[state_lane], anchor);
     tg_base = tg_state;
     tg_count = 0;
@@ -526,20 +536,20 @@ kernel void decode_dfa_forced_bytes(
 // any same-round reader; the next constrained round's draft stage adopts
 // the span from DfaForcedSpan.
 kernel void decode_dfa_forced_tokens(
-    device const short *table0 [[buffer(0)]],
-    device const short *table1 [[buffer(1)]],
-    device const short *table2 [[buffer(2)]],
-    device const short *table3 [[buffer(3)]],
-    device const uchar *token_bytes [[buffer(4)]],
-    device const int *token_offsets [[buffer(5)]],
-    device DfaForcedSpan *forced [[buffer(6)]],
-    device uint *proposed [[buffer(7)]],
-    device const uchar *marker0 [[buffer(8)]],
-    device const uchar *marker1 [[buffer(9)]],
-    device const uchar *marker2 [[buffer(10)]],
-    device const uchar *marker3 [[buffer(11)]],
-    device const uchar *special [[buffer(12)]],
-    constant DfaWalkParams &params [[buffer(13)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const short *, table, 0),
+    device const uchar *token_bytes [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+    device const int *token_offsets
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 1)]],
+    device DfaForcedSpan *forced
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 2)]],
+    device uint *proposed
+        [[buffer(RICHENGINE_MAXIMUM_BATCH_WIDTH + 3)]],
+    RICHENGINE_LANE_BUFFER_ARGS(device const uchar *, sidecar,
+                                RICHENGINE_MAXIMUM_BATCH_WIDTH + 4),
+    device const uchar *special
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 4)]],
+    constant DfaWalkParams &params
+        [[buffer(2 * RICHENGINE_MAXIMUM_BATCH_WIDTH + 5)]],
     uint lane [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint simd_lane [[thread_index_in_simdgroup]],
@@ -547,9 +557,10 @@ kernel void decode_dfa_forced_tokens(
   if (!(params.lane_mask & (1u << lane)))
     return;
   device const short *table =
-      dfa_table(table0, table1, table2, table3, lane);
+      dfa_table(RICHENGINE_LANE_VALUES(table), lane);
   device const uchar *marker =
-      dfa_bits(marker0, marker1, marker2, marker3, lane);
+      dfa_marker_bits(RICHENGINE_LANE_VALUES(sidecar), lane,
+                      params.states[lane]);
   const uint state_lane = params.state_lanes[lane];
   device DfaForcedSpan &span = forced[state_lane];
   device const uchar *bytes =

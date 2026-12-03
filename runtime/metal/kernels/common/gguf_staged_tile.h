@@ -95,19 +95,41 @@ inline typename F::Meta gguf_meta_at(device uchar *meta, device uchar *meta2, ul
 // payload while the step's matmul runs, and so its meta unit when the next step enters a new one (a unit spans
 // F::MetaGroups groups): both DRAM round trips overlap a matmul. Both go to the registers the step has just
 // dequantized from, so the prefetch holds no second meta unit.
-template <class F, ushort Rows, ushort Cols, ushort KS, ushort Threads, bool Relaxed = false, class Acc>
+// CompactRows selects the compact qwen4exp expert plane traversal: the
+// plane's rows are valid only below `trows` per expert (640 of the padded
+// 768), so the final partial tile stores its rows back to back at a
+// trows-in-tile unit stride instead of the padded QUANT_TILE_ROWS. Tiles
+// before it are whole, so the tile base term is unchanged. Compact=false
+// keeps the padded layout's compile-time stride, bit for bit.
+template <class F, ushort Rows, ushort Cols, ushort KS, ushort Threads, bool Relaxed = false, bool CompactRows = false, class Acc>
 inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size,
                               uint output_origin, threadgroup half *stage, threadgroup half2 *tl, uint thread_index,
-                              uint step_begin, uint step_end, uint step_first, bool matmuls, thread Acc &acc) {
+                              uint step_begin, uint step_end, uint step_first, bool matmuls, thread Acc &acc,
+                              uint trows = 0) {
   constexpr ushort GPS = KS / 32, Items = Cols * GPS, IPT = (Items + Threads - 1) / Threads;
   auto a = tensor(input, dextents<int, 2>{int(input_size), Rows}, array<int, 2>{1, int(input_size)});
   constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, Relaxed, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroups<1>> operation;
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = output_origin / QUANT_TILE_ROWS, plane_row = output_origin % QUANT_TILE_ROWS;
+  // Rows of one column unit in this tile: QUANT_TILE_ROWS but for the
+  // partial tail tile of a compact plane, which packs only its valid rows.
+  const uint unit_rows = CompactRows && trows
+                             ? min(uint(QUANT_TILE_ROWS), trows - plane_tile * QUANT_TILE_ROWS)
+                             : uint(QUANT_TILE_ROWS);
   device uchar *tw1 = w1 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P1;
-  const auto code_at = [&](ulong g, uint col) { return gguf_code_at<F>(w0, plane_tile, plane_row + col, g, groups); };
-  const auto meta_at = [&](ulong unit, uint col) { return gguf_meta_at<F>(meta, w1, plane_tile, plane_row + col, unit, units); };
+  // The compact plane's in-tile unit stride is its rows in tile; the tile
+  // base is unchanged because every tile before the partial tail is whole.
+  const auto code_at = [&](ulong g, uint col) -> device uchar * {
+    if constexpr (CompactRows)
+      return w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + g * unit_rows + plane_row + col) * F::P0;
+    return gguf_code_at<F>(w0, plane_tile, plane_row + col, g, groups);
+  };
+  const auto meta_at = [&](ulong unit, uint col) {
+    if constexpr (CompactRows)
+      return F::loadMeta(meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + unit * unit_rows + plane_row + col) * F::MetaBytes);
+    return gguf_meta_at<F>(meta, w1, plane_tile, plane_row + col, unit, units);
+  };
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + KS * Cols, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
   auto b0 = bt0.slice<KS, Cols>(0, 0), b1 = bt1.slice<KS, Cols>(0, 0);
@@ -118,7 +140,7 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
     const uint item = thread_index + it * Threads; const bool live = item < Items;
     const uint col = live ? item % Cols : 0, gi = live ? item / Cols : 0;
     const ulong g = ulong(step_first) * GPS + gi;
-    if (live && step_begin < step_end) packed[it] = F::load(code_at(g, col), tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
+    if (live && step_begin < step_end) packed[it] = F::load(code_at(g, col), tw1 + (g * (CompactRows ? unit_rows : uint(QUANT_TILE_ROWS)) + col) * F::P1);
     hdr[it] = meta_at(g / F::MetaGroups, col);
   }
   // One step: dequantize `step` into stage `buffer`, load `next`'s payload and meta unit when there is a next step
@@ -141,7 +163,7 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
       for (ushort it = 0; it < IPT; ++it) {
         const uint item = thread_index + it * Threads; if (item >= Items) break;
         const uint col = item % Cols, gi = item / Cols; const ulong g = ulong(next) * GPS + gi;
-        packed[it] = F::load(code_at(g, col), tw1 + (g * QUANT_TILE_ROWS + col) * F::P1);
+        packed[it] = F::load(code_at(g, col), tw1 + (g * (CompactRows ? unit_rows : uint(QUANT_TILE_ROWS)) + col) * F::P1);
         const uint unit = uint(g / F::MetaGroups);
         if (unit != (step * GPS + gi) / F::MetaGroups)
           hdr[it] = meta_at(unit, col);
@@ -168,12 +190,12 @@ inline void gguf_staged_steps(device bfloat *input, device uchar *w0, device uch
 
 // The decode tile loop of one simdgroup without the store: its Cols columns over steps [step_begin, step_end) of K
 // from step_first.
-template <class F, ushort Rows, ushort Cols, ushort KS, bool Relaxed = false, class Acc>
+template <class F, ushort Rows, ushort Cols, ushort KS, bool Relaxed = false, bool CompactRows = false, class Acc>
 inline void staged_accumulate(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size, uint output_origin,
                      threadgroup half *stage, threadgroup half2 *tl, uint simd_lane, uint step_begin, uint step_end,
-                     uint step_first, thread Acc &acc) {
-  gguf_staged_steps<F, Rows, Cols, KS, 32, Relaxed>(input, w0, w1, meta, input_size, output_origin, stage, tl, simd_lane, step_begin,
-                                                    step_end, step_first, true, acc);
+                     uint step_first, thread Acc &acc, uint trows = 0) {
+  gguf_staged_steps<F, Rows, Cols, KS, 32, Relaxed, CompactRows>(input, w0, w1, meta, input_size, output_origin, stage, tl, simd_lane, step_begin,
+                                                    step_end, step_first, true, acc, trows);
   simdgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel,
                     thread_scope_simdgroup);   // the stage may be reused by a following accumulate
 }
@@ -183,7 +205,7 @@ inline void staged_accumulate(device bfloat *input, device uchar *w0, device uch
 // and that step's meta unit.
 static_assert(GGUF_GATE_UP_THREADS == 32 && GGUF_STAGED_COLUMNS == 32 && GGUF_STAGED_STEP == 32,
               "lane l of one simdgroup stages column l, one 32-input group per step");
-template <class F> struct StagedColumn {
+template <class F, bool CompactRows = false> struct StagedColumn {
   device uchar *w0, *w1, *meta;
   typename F::Payload packed;
   typename F::Meta hdr;
@@ -191,18 +213,27 @@ template <class F> struct StagedColumn {
   // hooks a format may carry (FmtAF4P's manifest order).
   device uchar *p0b, *p1b, *mb;
   ulong tile; uint row; ulong groups, units;
+  // A compact plane's rows of one column unit in this tile (gguf_staged_steps).
+  uint unit_rows = QUANT_TILE_ROWS;
   // The planes of column `origin + lane`, and step `first`'s payload (when the walk has a step) and meta unit.
+  // `trows` is the compact plane's valid rows per expert, 0 padded.
   void begin(device uchar *p0, device uchar *p1, device uchar *m, uint input_size, uint origin, uint lane, uint first,
-             bool any) thread {
+             bool any, uint trows = 0) thread {
     groups = input_size / 32; units = groups / F::MetaGroups;
     tile = origin / QUANT_TILE_ROWS; row = origin % QUANT_TILE_ROWS + lane;
+    if (CompactRows && trows)
+      unit_rows = min(uint(QUANT_TILE_ROWS), trows - uint(tile) * QUANT_TILE_ROWS);
     p0b = p0; p1b = p1; mb = m;
     w0 = p0 + (tile * groups * QUANT_TILE_ROWS + row) * F::P0;
     w1 = p1 + (tile * groups * QUANT_TILE_ROWS + row) * F::P1;
     meta = m + (tile * units * QUANT_TILE_ROWS + row) * F::MetaBytes;
-    if (any) packed = F::load(gguf_code_at<F>(p0, tile, row, first, groups),
-                              w1 + ulong(first) * QUANT_TILE_ROWS * F::P1);
-    hdr = gguf_meta_at<F>(m, p1, tile, row, first / F::MetaGroups, units);
+    if (any) packed = F::load(CompactRows && trows
+                                  ? p0 + (tile * groups * QUANT_TILE_ROWS + ulong(first) * unit_rows + row) * F::P0
+                                  : gguf_code_at<F>(p0, tile, row, first, groups),
+                              w1 + ulong(first) * unit_rows * F::P1);
+    hdr = CompactRows && trows
+              ? F::loadMeta(m + (tile * units * QUANT_TILE_ROWS + ulong(first / F::MetaGroups) * unit_rows + row) * F::MetaBytes)
+              : gguf_meta_at<F>(m, p1, tile, row, first / F::MetaGroups, units);
   }
   // Dequantizes `step` into the lane's column of `stage`.
   void stage(uint step, threadgroup half2 *tl, threadgroup half *stage, uint lane) thread {
@@ -210,9 +241,15 @@ template <class F> struct StagedColumn {
   }
   // After `step` is staged: loads `next`'s payload, and its meta unit when it enters a new one.
   void load(uint step, uint next) thread {
-    packed = F::load(gguf_code_at<F>(p0b, tile, row, next, groups), w1 + ulong(next) * QUANT_TILE_ROWS * F::P1);
+    packed = F::load(CompactRows && unit_rows != QUANT_TILE_ROWS
+                         ? p0b + (tile * groups * QUANT_TILE_ROWS + ulong(next) * unit_rows + row) * F::P0
+                         : gguf_code_at<F>(p0b, tile, row, next, groups),
+                     w1 + ulong(next) * unit_rows * F::P1);
     const uint unit = next / F::MetaGroups;
-    if (unit != step / F::MetaGroups) hdr = gguf_meta_at<F>(mb, p1b, tile, row, unit, units);
+    if (unit != step / F::MetaGroups)
+      hdr = CompactRows && unit_rows != QUANT_TILE_ROWS
+                ? F::loadMeta(mb + (tile * units * QUANT_TILE_ROWS + ulong(unit) * unit_rows + row) * F::MetaBytes)
+                : gguf_meta_at<F>(mb, p1b, tile, row, unit, units);
   }
 };
 
@@ -221,11 +258,12 @@ template <class F> struct StagedColumn {
 // into their stages (one each), meets at a barrier, loads both tensors' next payloads, runs both matmuls on the step's
 // input and meets again before the stages are rewritten. Each tensor sums its steps in the order of its own decode
 // tile, so gate and up hold the bits of the gate and up passes over the same steps.
-template <class F, ushort Rows, class Acc>
+template <class F, ushort Rows, bool CompactRows = false, class Acc>
 inline void gguf_staged_pair_steps(device bfloat *input, device uchar *gw0, device uchar *gw1, device uchar *gmeta,
                                    device uchar *uw0, device uchar *uw1, device uchar *umeta, uint input_size,
                                    uint origin, threadgroup half *stage, threadgroup half2 *tl, uint lane,
-                                   uint step_begin, uint step_end, uint step_first, thread Acc &gate, thread Acc &up) {
+                                   uint step_begin, uint step_end, uint step_first, thread Acc &gate, thread Acc &up,
+                                   uint trows = 0) {
   constexpr ushort Cols = GGUF_STAGED_COLUMNS, KS = GGUF_STAGED_STEP;
   auto a = tensor(input, dextents<int, 2>{int(input_size), Rows}, array<int, 2>{1, int(input_size)});
   constexpr auto descriptor = matmul2d_descriptor(Rows, Cols, KS, false, true, false, matmul2d_descriptor::mode::multiply_accumulate);
@@ -233,9 +271,9 @@ inline void gguf_staged_pair_steps(device bfloat *input, device uchar *gw0, devi
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> bt1(stage + KS * Cols, dextents<int, 2>{KS, Cols}, array<int, 2>{1, KS});
   auto bg = bt0.slice<KS, Cols>(0, 0), bu = bt1.slice<KS, Cols>(0, 0);
-  StagedColumn<F> g, u;
-  g.begin(gw0, gw1, gmeta, input_size, origin, lane, step_first, step_begin < step_end);
-  u.begin(uw0, uw1, umeta, input_size, origin, lane, step_first, step_begin < step_end);
+  StagedColumn<F, CompactRows> g, u;
+  g.begin(gw0, gw1, gmeta, input_size, origin, lane, step_first, step_begin < step_end, trows);
+  u.begin(uw0, uw1, umeta, input_size, origin, lane, step_first, step_begin < step_end, trows);
   const auto run_step = [&](uint step, uint next, bool more) __attribute__((always_inline)) {
     g.stage(step, tl, stage, lane);
     u.stage(step, tl, stage + KS * Cols, lane);
@@ -258,25 +296,25 @@ inline void gguf_staged_pair_steps(device bfloat *input, device uchar *gw0, devi
 
 // runtime dequantizer selection (uniform per threadgroup): the format's pair table, which every thread of the
 // threadgroup fills, then its tile loop
-template <ushort Rows, ushort Cols, ushort KS, bool Relaxed = false, class Acc>
+template <ushort Rows, ushort Cols, ushort KS, bool Relaxed = false, bool CompactRows = false, class Acc>
 inline void staged_accumulate_any(uint fmt, device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size, uint origin,
                            threadgroup half *stage, threadgroup half2 *tl, uint thread_index, uint simd_lane, uint sb, uint se,
-                           uint sf, thread Acc &acc) {
+                           uint sf, thread Acc &acc, uint trows = 0) {
   quant_format_switch(fmt, [&](auto format) {
     typedef decltype(format) F;
     quant_pair_table<F>(tl, thread_index, GGUF_STAGED_THREADS);
-    staged_accumulate<F, Rows, Cols, KS, Relaxed>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane, sb, se, sf, acc);
+    staged_accumulate<F, Rows, Cols, KS, Relaxed, CompactRows>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane, sb, se, sf, acc, trows);
   });
 }
 // NativeMxfp4 selects the `n` kernels' switch (quant_format_switch_native).
-template <ushort Rows, ushort Cols, ushort KS, bool NativeMxfp4, bool Relaxed = false, class Acc>
+template <ushort Rows, ushort Cols, ushort KS, bool NativeMxfp4, bool Relaxed = false, bool CompactRows = false, class Acc>
 inline void staged_accumulate_any_native(uint fmt, device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, uint input_size, uint origin,
                            threadgroup half *stage, threadgroup half2 *tl, uint thread_index, uint simd_lane, uint sb, uint se,
-                           uint sf, thread Acc &acc) {
+                           uint sf, thread Acc &acc, uint trows = 0) {
   const auto body = [&](auto format) {
     typedef decltype(format) F;
     quant_pair_table<F>(tl, thread_index, GGUF_STAGED_THREADS);
-    staged_accumulate<F, Rows, Cols, KS, Relaxed>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane, sb, se, sf, acc);
+    staged_accumulate<F, Rows, Cols, KS, Relaxed, CompactRows>(input, w0, w1, meta, input_size, origin, stage, tl, simd_lane, sb, se, sf, acc, trows);
   };
   if constexpr (NativeMxfp4) quant_format_switch_native(fmt, body);
   else quant_format_switch(fmt, body);

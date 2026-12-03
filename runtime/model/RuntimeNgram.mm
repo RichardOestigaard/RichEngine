@@ -1,4 +1,5 @@
 #include "model/RuntimeImpl.hpp"
+#include "AwakeClock.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -34,7 +35,7 @@ template <class F> ScopeExit<F> scopeExit(F action) {
     entry.corpusMatchLength = 0;
     entry.corpusChainLength = 0;
     entry.corpusSession = ngram::sessionKey(prompt);
-    if (!ngramPredraftEnabled() && !std::holds_alternative<NullDraft>(draftModel))
+    if (!ngramPredraftEnabled() && draftModel->draftKind() != DraftKind::Null)
       return;
     ngram::seed(entry.ngram, prompt);
     entry.ngramRounds = 0;
@@ -89,7 +90,7 @@ template <class F> ScopeExit<F> scopeExit(F action) {
   }
 
   void Runtime::Impl::appendNgramTokens(Request &entry, std::span<const uint32_t> tokens) {
-    if (!ngramPredraftEnabled() && !std::holds_alternative<NullDraft>(draftModel))
+    if (!ngramPredraftEnabled() && draftModel->draftKind() != DraftKind::Null)
       return;
     ngram::append(entry.ngram, tokens);
     entry.lookup.append(tokens);
@@ -162,7 +163,7 @@ template <class F> ScopeExit<F> scopeExit(F action) {
   }
 
   uint32_t Runtime::Impl::draftCandidateStride() const {
-    return std::holds_alternative<DSparkDraft>(draftModel)
+    return draftModel->draftKind() == DraftKind::DSpark
                ? RICHENGINE_DSPARK_POOL
                : RICHENGINE_DRAFT_CANDIDATES;
   }
@@ -171,7 +172,7 @@ template <class F> ScopeExit<F> scopeExit(F action) {
       uint32_t lane, uint32_t width) const {
     if (!width || lane >= width)
       return {};
-    const bool dspark = std::holds_alternative<DSparkDraft>(draftModel);
+    const bool dspark = draftModel->draftKind() == DraftKind::DSpark;
     const DecodeTensor tensor =
         dspark ? DecodeTensor::TopPartialIds : DecodeTensor::Candidates;
     const MetalBuffer packedBuffer = decodeArena->packed(tensor, width);
@@ -218,18 +219,20 @@ template <class F> ScopeExit<F> scopeExit(F action) {
   // Greedy lanes only: injected proposals carry no probabilities.
   bool Runtime::Impl::applyNgramPredraft(std::span<Request *const> entries,
                           uint32_t width, bool emitTree, bool mixOnly) {
-    const auto hostStart = std::chrono::steady_clock::now();
+    const auto hostStart = AwakeClock::now();
     const auto hostTimer = scopeExit([&] {
       counters.ngramHostMicroseconds +=
           static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
-                                    std::chrono::steady_clock::now() - hostStart)
+                                    AwakeClock::now() - hostStart)
                                     .count());
       ++counters.ngramHostEvaluations;
     });
     // A NullDraft model (Granite) has no GPU draft: the n-gram predraft is
-    // its only proposer, so the gates below do not veto it.
-    const bool nullDraft = std::holds_alternative<NullDraft>(draftModel);
-    if (!ngramPredraftEnabled() && !nullDraft)
+    // its only proposer, so the gates below do not veto it. The NO_SPEC
+    // diagnostic is absolute, though: verification must decode anchor-only.
+    const bool nullDraft = draftModel->draftKind() == DraftKind::Null;
+    if (envFlag("RICHENGINE_NO_SPEC") ||
+        (!ngramPredraftEnabled() && !nullDraft))
       return false;
     ngram_.predraftedTree_ = false;
     ngram_.predraftedTreeNodes_ = RICHENGINE_TREE_VERIFY_NODES;

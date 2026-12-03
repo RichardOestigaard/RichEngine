@@ -198,6 +198,59 @@ Run run(MetalBackend &backend, const Linear &linear, const LinearPlan &plan, con
   return {std::vector<uint16_t>(out, out + uint64_t{storage} * n), names};
 }
 
+// A gate/up pair of one input must quantize it once: the gate pass returns
+// the GGUF int8 prepared-input cookie and the up pass consumes it. The
+// control encodes the up pass without the cookie and must emit the old two
+// quantization passes; both outputs must remain byte-identical.
+void checkGateUpSharing(MetalBackend &backend, const Linear &linear) {
+  constexpr uint32_t rows = 80, n = 256, k = 384;
+  Tensor gateWeight = tensor(backend, AF4, n, k), upWeight = tensor(backend, AF4, n, k);
+  const Projection gate = projection(gateWeight), up = projection(upWeight);
+  const LinearPlan gatePlan = linear.prefillPlan(gate, rows, LinearEpilogue::None);
+  const LinearPlan upPlan = linear.prefillPlan(up, rows, LinearEpilogue::UpWithGate);
+  if (gatePlan.configuration().tile != LinearTile::GgufPrefill ||
+      upPlan.configuration().tile != LinearTile::GgufPrefill) {
+    fail("gate/up sharing: not the GGUF prefill tile");
+    return;
+  }
+  const uint32_t storage = std::max(gatePlan.storageRows(), upPlan.storageRows());
+  const std::vector<float> x = activations(rows, k);
+  const std::vector<uint16_t> xi = bf16Rows(x, k, rows, storage);
+  MetalBuffer input = uploadRows(backend, xi);
+
+  const auto encode = [&](bool share) {
+    MetalBuffer i8codes = test::sharedBuffer(backend, uint64_t{rows} * k);
+    MetalBuffer i8params =
+        test::sharedBuffer(backend, uint64_t{k / GGUF_PREFILL_INT8_GROUP} * storage * 8);
+    LinearScratch scratch{.i8codes = i8codes, .i8params = i8params};
+    MetalBuffer gateScratch = test::sharedBuffer(backend, uint64_t{storage} * n * 2);
+    MetalBuffer output = test::sharedBuffer(backend, uint64_t{storage} * n * 2);
+    CommandGraph graph;
+    const PreparedInput prepared = linear.add(
+        graph, {.input = input, .output = gateScratch, .scratch = scratch}, gate, gatePlan);
+    static_cast<void>(linear.add(
+        graph,
+        {.input = input, .output = output, .gateScratch = gateScratch, .scratch = scratch,
+         .prepared = share ? prepared : PreparedInput{}},
+        up, upPlan));
+    std::vector<std::string> names;
+    for (const auto &dispatch : graph.dispatches()) names.push_back(dispatch.pipelineName);
+    static_cast<void>(backend.submitCommand(graph.dispatches()));
+    const auto *out = static_cast<const uint16_t *>(output.contents());
+    return Run{std::vector<uint16_t>(out, out + uint64_t{storage} * n), names};
+  };
+  const Run shared = encode(true), control = encode(false);
+  const auto quantizations = [](const Run &run) {
+    return std::count(run.kernels.begin(), run.kernels.end(), "gguf_prefill_int8_quantize");
+  };
+  if (quantizations(shared) != 1 || quantizations(control) != 2)
+    fail("gate/up sharing: quantize dispatch count shared " +
+         std::to_string(quantizations(shared)) + ", control " +
+         std::to_string(quantizations(control)) + " (want 1 and 2)");
+  if (shared.output != control.output)
+    fail("gate/up sharing: shared and requantized outputs differ");
+}
+
 // The fp64 value the int8 tile's epilogue leaves, before bf16 rounding.
 double silu(double g) { return g / (1 + std::exp(-g)); }
 
@@ -224,13 +277,14 @@ void check(MetalBackend &backend, const Linear &linear, const Tensor &w, uint32_
                             : epilogue == LinearEpilogue::Residual ? "residual"
                                                                    : "up-with-gate");
   const Run out = run(backend, linear, plan, p, xi, ai);
-  // The int8 quantize and tile must be what ran: every AF segment's kernels.
+  // The int8 quantize and the narrow tile must be what ran: every AF segment's kernels.
   const std::string stem = std::string("gguf_prefill_int8_") + fi.name + "_" +
                            (epilogue == LinearEpilogue::None    ? "a"
                             : epilogue == LinearEpilogue::Residual ? "r"
                                                                    : "g");
-  const bool quantized = std::any_of(out.kernels.begin(), out.kernels.end(),
-                                     [](const std::string &s) { return s == "gguf_prefill_int8_quantize"; });
+  const bool quantized =
+      std::any_of(out.kernels.begin(), out.kernels.end(),
+                  [](const std::string &s) { return s == "gguf_prefill_int8_quantize"; });
   const bool tiled = std::any_of(out.kernels.begin(), out.kernels.end(),
                                  [&](const std::string &s) { return s == stem; });
   if (!quantized || !tiled)
@@ -315,7 +369,20 @@ int main(int argc, char **argv) {
             check(backend, linear, w, rows, e);
         }
       }
+      // The partial-fragment row sweep: rows % 16 in 1..7 of the last
+      // 16-row fragment corrupted the cooperative MMA before the uniform
+      // row_base liveness test (scratch/int8-bench/WIDEFIX.md) — a lane-
+      // dependent skip dropped lanes out of the simdgroup reduction. 65..71
+      // cover every live-row count of a partial fragment's first row half;
+      // 81 and 97 repeat residues 1 across later row tiles.
+      {
+        Tensor w = tensor(backend, AF5, 256, 384);
+        for (const uint32_t rows : {65u, 66u, 67u, 68u, 69u, 70u, 71u, 81u, 97u})
+          check(backend, linear, w, rows, LinearEpilogue::None);
+      }
+      checkGateUpSharing(backend, linear);
       section("int8 prefill: all twelve AF formats, plain/residual/up-with-gate, two shapes each, "
+              "plus the rows%16 partial-fragment sweep and gate/up operand sharing, "
               "fp64-simulated outputs");
       std::cout << "gguf-prefill-int8: " << (failures - before ? "FAIL" : "PASS") << '\n';
       return failures - before ? 1 : 0;

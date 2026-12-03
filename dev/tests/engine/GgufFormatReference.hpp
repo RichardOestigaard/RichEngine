@@ -30,7 +30,7 @@ enum Fmt { Q4K = GGUF_FMT_Q4K, IQ4XS = GGUF_FMT_IQ4XS, IQ4NL = GGUF_FMT_IQ4NL, Q
            AF4G128 = GGUF_FMT_AF4G128, AF5G128 = GGUF_FMT_AF5G128, AF6G128 = GGUF_FMT_AF6G128,
            AF8G128 = GGUF_FMT_AF8G128, AF4P = GGUF_FMT_AF4P,
            AF2 = GGUF_FMT_AF2, AF3 = GGUF_FMT_AF3, AF2G128 = GGUF_FMT_AF2G128, AF3G128 = GGUF_FMT_AF3G128,
-           NVFP4 = GGUF_FMT_NVFP4, FMT_COUNT = GGUF_FMT_COUNT };
+           NVFP4 = GGUF_FMT_NVFP4, Q20 = GGUF_FMT_Q20, FMT_COUNT = GGUF_FMT_COUNT };
 inline const char *fmtName(uint32_t f) { return kQuantFormats[f].name; }
 // The private AF formats (AF4 and the oQ family): native blocks of an
 // element-order code bitstream then a bf16 scale and bias.
@@ -159,7 +159,7 @@ inline std::uniform_real_distribution<float> scaleRange(Fmt f) {
     case IQ3S: case IQ3XXS: return std::uniform_real_distribution<float>(0.0001f, 0.0005f);
     case IQ2XXS: case IQ2XS: case IQ2S: return std::uniform_real_distribution<float>(0.0002f, 0.001f);
     case IQ1S: case IQ1M: return std::uniform_real_distribution<float>(0.001f, 0.008f);
-    case PQ20: return std::uniform_real_distribution<float>(0.004f, 0.03f);
+    case PQ20: case Q20: return std::uniform_real_distribution<float>(0.004f, 0.03f);
     case FMT_COUNT: break;
   }
   unknownFormat(f);
@@ -205,7 +205,8 @@ inline uint8_t signs7(uint32_t index) { return uint8_t(index | (__builtin_popcou
 // The grid value (-1, 0 or 1) of element k of a kIQ1SGrid entry.
 inline int iq1Value(uint32_t entry, int k) { return int((entry >> (8 * (k % 4) + 4 * (k / 4))) & 0xF) - 1; }
 // reference values (llama.cpp dequantize_row_* semantics) + plane bytes for group g of one row
-inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uint8_t p0[32], uint8_t p1[8]) {
+inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uint8_t p0[32], uint8_t p1[8],
+                      float nvfp4Scale = 1.0f) {
   const QuantFormat &fi = kQuantFormats[f];
   const uint8_t *blk = row + (g * 32 / fi.block_elements) * fi.block_bytes;
   const uint32_t j = (g * 32 % fi.block_elements) / 32;
@@ -334,7 +335,7 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
       }
       packBits(lo, 2, p0); return;
     }
-    case PQ20: {   // block_pq2_0 {d, qs[32]}: element 32 j + k is bits 2 (k % 4) of qs[8 j + k / 4]
+    case PQ20: case Q20: {   // leading scale plus 2-bit codes: element 32 j + k is bits 2 (k % 4) of qs[8 j + k / 4]
       uint16_t d16; memcpy(&d16, blk, 2);
       for (int k = 0; k < 32; ++k) {
         const uint8_t code = (blk[2 + 8 * j + k / 4] >> (2 * (k % 4))) & 3;
@@ -364,7 +365,7 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
         const uint8_t q = blk[4 + sub * 8 + r % 8];
         const uint8_t code = r < 8 ? q & 15 : q >> 4;
         lo[quant_slot(k)] = code;
-        vals[k] = kFP4Values[code] * ue4m3Half(blk[sub]);
+        vals[k] = kFP4Values[code] * (nvfp4Scale * ue4m3Half(blk[sub]));
       }
       packBits(lo, 4, p0);
       return;
@@ -471,16 +472,14 @@ inline void metaPack(Fmt f, const uint8_t *row, uint32_t unit, uint8_t *dst) {
   const uint8_t *blk = row + unit * fi.block_bytes;
   switch (f) {
     case NVFP4: {
-      // The native block's four UE4M3 scales, then scale 1: the dequant
-      // validation excludes the tensor-global `.scale` companion tensor.
+      // The native block's four UE4M3 scales. Plane1 carries the test's
+      // tensor-global scale of one.
       memcpy(dst, blk, 4);
-      const float one = 1.0f;
-      memcpy(dst + 4, &one, 4);
       return;
     }
     // The block's leading fields.
     case Q4K: case Q5K: case IQ4XS: case IQ4NL: case Q80: case IQ3S: case IQ3XXS: case IQ2XXS: case IQ2XS: case IQ2S:
-    case IQ1S: case Q40: case Q41: case MXFP4: case PQ20:
+    case IQ1S: case Q40: case Q41: case MXFP4: case PQ20: case Q20:
       memcpy(dst, blk, fi.meta_bytes); return;
     case AF4: case AF5: case AF6: case AF8: case AF4G128: case AF5G128: case AF6G128: case AF8G128: case AF4P:
     case AF2: case AF3: case AF2G128: case AF3G128:
@@ -513,11 +512,16 @@ inline Packed repack(Fmt f, const std::vector<uint8_t> &native, uint32_t N, uint
   p.meta.assign((size_t)rows * units * fi.meta_bytes, 0);
   if (Wf) Wf->assign((size_t)N * K, 0.f);
   if (Ws) Ws->assign((size_t)N * K, 0.f);
+  float nvfp4Scale = 1.0f;
+  if (f == NVFP4) {
+    nvfp4Scale = 0.000133696f;
+    memcpy(p.w1.data(), &nvfp4Scale, 4);
+  }
   for (uint32_t n = 0; n < N; ++n) {
     const uint8_t *row = native.data() + (size_t)n * rb;
     for (uint32_t g = 0; g < G; ++g) {
       float vals[32]; uint8_t p0[32], p1[8];
-      groupPack(f, row, g, vals, p0, p1);
+      groupPack(f, row, g, vals, p0, p1, nvfp4Scale);
       // AF4P's planes are the packed manifest's, not the tiled image's: the
       // 64-element unit's 32 qs bytes verbatim at [tile][unit][row][32B]
       // (FmtAF4P::code_at) and the bf16 bias at [tile][unit][row][2B] in
@@ -557,7 +561,7 @@ inline bool ggmlDequantize(void *ggml, Fmt f, const std::vector<uint8_t> &native
     "dequantize_row_af4", "dequantize_row_af5", "dequantize_row_af6", "dequantize_row_af8",
     "dequantize_row_af4g128", "dequantize_row_af5g128", "dequantize_row_af6g128", "dequantize_row_af8g128",
     "dequantize_row_af4p", "dequantize_row_af2", "dequantize_row_af3", "dequantize_row_af2g128",
-    "dequantize_row_af3g128", "dequantize_row_nvfp4"};
+    "dequantize_row_af3g128", "dequantize_row_nvfp4", "dequantize_row_q2_0"};
   static_assert(std::size(symbols) == FMT_COUNT, "a GGML dequantize_row_* symbol per format");
   using Dequantize = void (*)(const void *, float *, int64_t);
   auto decode = reinterpret_cast<Dequantize>(dlsym(ggml, symbols[f]));

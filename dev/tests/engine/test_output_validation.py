@@ -15,7 +15,7 @@ class OutputValidationTests(unittest.TestCase):
 
     def test_evaluation_failures_are_distinct_from_invalid_output(self):
         schema = {"type": "string", "pattern": "^Paris$"}
-        _, validator = tool_schema.normalize_response_format(
+        _, validator, _ = tool_schema.normalize_response_format(
             {"type": "json_schema", "json_schema": {"schema": schema}}
         )
 
@@ -55,7 +55,7 @@ class OutputValidationTests(unittest.TestCase):
                 }
             },
         }
-        _, validator = tool_schema.normalize_response_format(
+        _, validator, _ = tool_schema.normalize_response_format(
             {"type": "json_schema", "json_schema": {"schema": schema}}
         )
         with self.assertRaises(api.APIError) as caught:

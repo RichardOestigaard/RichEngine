@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -183,6 +184,14 @@ struct TargetLayerWeights final {
 struct TargetModelWeights : TargetModelWeightsBase {
   TargetLayout layout;
   std::vector<TargetLayerWeights> layers;
+  // Family-specific streamed-expert state (Nemotron Bolt's arenas/stores),
+  // type-erased so the shared weight record stays independent of it.
+  std::shared_ptr<void> expertStreaming;
+  // Lazy expert chunks materialize after the loader's allocation snapshot.
+  // The arenas increment this atomic then; expertPlannedBytes reserves their
+  // full payload capacity in the immutable memory plan.
+  std::shared_ptr<std::atomic<uint64_t>> expertMaterializedBytes;
+  uint64_t expertPlannedBytes = 0;
 };
 
 // Runtime-visible tensor geometry shared by the supported hybrid
@@ -258,9 +267,10 @@ struct TargetModelGeometry final {
   uint32_t moeExpertFormat = GGUF_FMT_COUNT;
   bool moeSharedExpert = true;
   // NVIDIA Nemotron's ungated relu-squared blocks (MoeShape's
-  // ungatedExperts + sharedExpertUnitWeight, shared expert of
-  // sharedIntermediateSize at unit weight).
+  // ungatedExperts).
   bool moeUngatedExperts = false;
+  // Whether the shared-expert route carries constant weight 1.
+  bool moeSharedExpertUnitWeight = false;
   uint32_t sharedIntermediateSize = 0;
   // The routed experts' norm_topk_prob scaling factor (GGUF
   // expert_weights_scale; Nemotron's 2.5, 1.0 elsewhere).
@@ -353,8 +363,8 @@ struct TargetModelGeometry final {
             moeExpertFormat,
             shared,
             moeUngatedExperts,
-            moeUngatedExperts && shared,
-            moeUngatedExperts && shared ? sharedIntermediateSize : 0u,
+            moeSharedExpertUnitWeight && shared,
+            moeSharedExpertUnitWeight && shared ? sharedIntermediateSize : 0u,
             moeRoutedScale,
             moeInt8Experts,
             moeLatentSize};
@@ -522,11 +532,28 @@ struct TargetModelPrefillCapture final {
 struct TargetModelPrefillSequence final {
   uint32_t rowBegin = 0;
   uint32_t rows = 0;
+  // Persistent decode state lane and full prompt length, for architecture
+  // hooks that maintain cross-prefill sequence state (qwen4exp DMTP). Zero
+  // promptTokens means unavailable/not a prompt-terminal sequence.
+  uint32_t stateLane = 0;
+  uint64_t promptTokens = 0;
+  // First-axis RoPE position one past the prompt, for the terminal anchor
+  // input of architecture continuation passes. Zero means unavailable.
+  uint32_t postPromptRopePosition = 0;
+  // Host-visible uint32 input rows of this prefill step. Row indexing matches
+  // rowBegin; architecture-owned continuation passes may pair these tokens
+  // with captured residuals without depending on Runtime internals.
+  metal::MetalBuffer inputTokens;
+  // Host-visible uint32 triples of target RoPE positions, same row indexing.
+  metal::MetalBuffer targetPositions;
   uint32_t attentionStride = 0;
   uint64_t queryOffset = 0;
   uint64_t kvOffset = 0;
   kv::ChunkedPrefillParams chunk;
   metal::MetalBuffer pageTable;
+  // Parallel sliding-window unit table in packed-window storage; empty in
+  // linear storage.
+  metal::MetalBuffer windowPageTable;
   std::span<const metal::MetalBuffer> convolutionIn;
   std::span<const metal::MetalBuffer> convolutionOut;
   std::span<const metal::MetalBuffer> recurrentIn;
@@ -676,6 +703,10 @@ struct TargetModelVerifyBuffers final {
       nextGdnStates;
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth>
       pageTables;
+  // Parallel sliding-window unit tables in packed-window storage; empty in
+  // linear storage.
+  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth>
+      windowPageTables{};
   // Each lane's pages' block index, for a layout with one (qwen4exp's QSA;
   // ops::BlockIndex::tables). Empty elsewhere.
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth>
@@ -715,6 +746,9 @@ struct TargetModelCommitBuffers final {
   std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth>
       nextStates;
   metal::MetalBuffer retainedCounts;
+  std::array<metal::MetalBuffer, ExecutionLimits::maximumBatchWidth>
+      indexTables{};
+  uint32_t indexLayerBytes = 0;
 };
 
 [[nodiscard]] TargetModelGeometry
@@ -793,7 +827,8 @@ public:
       uint32_t lanes, bool tree = false,
       std::span<const uint32_t> liveRows = {}, uint32_t liveNodes = 0,
       uint32_t verifyStride = ExecutionLimits::targetVerifyRows,
-      const ops::GdnTapeLanes *tapeLanes = nullptr) const;
+      const ops::GdnTapeLanes *tapeLanes = nullptr,
+      std::span<const uint64_t> requestIds = {}) const;
   // The final norm and LM head over `lanes` lanes of targetVerifyRows rows,
   // as verify ends: one sweep of the vocabulary projection for every lane.
   void addHeadBatch(metal::CommandGraph &graph, metal::MetalBuffer hidden,
@@ -848,12 +883,39 @@ public:
                           metal::MetalBuffer verifyInput,
                           metal::MetalBuffer positions,
                           metal::MetalBuffer masks,
+                          metal::MetalBuffer plePriorTokens,
                           const uint32_t base[][3], uint32_t lanes) const;
+  // Architecture-owned DMTP commit pass after acceptance/step-pack encode.
+  // The default layer-encoder hook is a no-op; qwen4exp implements it behind
+  // RICHENGINE_DMTP plus an explicit checkpoint path.
+  void addDmtpPrefillAnchors(metal::CommandGraph &graph,
+                             std::span<const uint32_t> stateLanes,
+                             std::span<const uint32_t> anchorTokens,
+                             bool tree) const;
+  [[nodiscard]] bool dmtpActive() const;
+  [[nodiscard]] metal::MetalBuffer dmtpT1Tokens() const;
+  [[nodiscard]] metal::MetalBuffer dmtpHmtpStash() const;
+  void addDmtpCommit(metal::CommandGraph &graph, metal::MetalBuffer outputTokens,
+                     metal::MetalBuffer retainedCounts, uint32_t lanes,
+                     uint32_t outputStride,
+                     std::span<const uint64_t> firstPositions,
+                     std::span<const uint32_t> stateLanes,
+                     std::span<const uint32_t> anchorTokens,
+                     ops::LinearScratch linearScratch) const;
   void addEmbedding(metal::CommandGraph &graph, metal::MetalBuffer tokens,
                     metal::MetalBuffer hidden, uint32_t rows) const;
   void addStateCommit(metal::CommandGraph &graph,
                       TargetModelCommitBuffers buffers, uint32_t lanes,
                       uint32_t verifyStride = ExecutionLimits::targetVerifyRows) const;
+  // The arch encoder's auxiliary-state commit alone (qwen4exp's PLE history
+  // and QSA pending keys): the folded tape advances the GDN cells without
+  // the standalone commit, but nothing else commits the auxiliary regions,
+  // so a folded chain batch still needs this. A no-op for archs without
+  // auxiliary state.
+  void addAuxiliaryStateCommit(metal::CommandGraph &graph,
+                               const TargetModelCommitBuffers &buffers,
+                               uint32_t lanes,
+                               uint32_t verifyStride = ExecutionLimits::targetVerifyRows) const;
   // The tree batch's commit: the retained path replays its DFS rows through
   // each layer's states instead of a chain's prefix rows.
   void addStateCommitTree(metal::CommandGraph &graph,

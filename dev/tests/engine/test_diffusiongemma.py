@@ -206,7 +206,12 @@ class DiffusionGemmaContractTests(unittest.TestCase):
     }
 
     def tokenizer(self):
+        # validate_tokenizer first reads the fast backend's added tokens
+        # (tokenization.added_tokens); this one adds none.
+        backend = mock.Mock()
+        backend.get_added_tokens_decoder = mock.Mock(return_value={})
         return mock.Mock(
+            backend_tokenizer=backend,
             get_vocab=lambda: dict(self.VOCABULARY),
             encode=lambda text, **_: [self.VOCABULARY[text]],
             eos_token_id=1,

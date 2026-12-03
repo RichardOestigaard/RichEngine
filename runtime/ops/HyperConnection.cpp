@@ -63,7 +63,7 @@ void HyperConnection::addNorm(metal::CommandGraph &graph,
         "hyper-connection norm weights are not fp32");
   const bool injects = static_cast<bool>(inject);
   // A mix without injection binds its norm in the unused slots.
-  std::vector<metal::MetalBuffer> bindings{
+  metal::BufferList bindings{
       std::move(streams), norm.buffer, injects ? inject : norm.buffer,
       std::move(normalized), injects ? weights : norm.buffer};
   // An injecting mix of decode's few rows runs a threadgroup of a quarter

@@ -1,5 +1,9 @@
 #include "model/GgufTarget.hpp"
+#include "model/GgufExpertStream.hpp"
 #include "model/GgufPreparation.hpp"
+
+#include <algorithm>
+#include <cctype>
 
 namespace richengine::model {
 
@@ -11,7 +15,7 @@ namespace richengine::model {
 // expert-free sigmoid MoE with leading dense-FFN layers — and the hybrids
 // the empty arch that resolves to "qwen35"/"qwen35moe" on the MoE split.
 gguf::TargetGeometry ggufTargetGeometry(const TargetLayout &layout) {
-  if (layout.packedOnly && layout.ggufArch != "maxwell-moe")
+  if (layout.packedOnly && layout.ggufArch != "maxwell-moe" && layout.ggufArch != "qwen4exp")
     throw std::invalid_argument("Gemma 4 targets load from packed files only");
   gguf::TargetGeometry geometry;
   geometry.layers = layout.layers;
@@ -73,6 +77,20 @@ gguf::TargetGeometry ggufTargetGeometry(const TargetLayout &layout) {
     // requireMaxwellMetadata accounts for it in block_count).
     geometry.mtpLayers = 1;
   }
+  if (layout.ggufArch == "qwen4exp") {
+    geometry.hyperConnections = layout.hyperConnections;
+    geometry.hyperRank = layout.hyperRank;
+    geometry.indexerHeads = layout.indexerHeads;
+    geometry.indexerHeadDimension = layout.indexerHeadDimension;
+    geometry.indexerTopBlocks = layout.indexerTopBlocks;
+    geometry.packedExpertWidth = layout.packedExpertWidth;
+    geometry.indexerBlockTokens = layout.indexerBlockTokens;
+    geometry.pleLayer = layout.pleLayer;
+    geometry.pleNgram = layout.pleNgram;
+    geometry.pleHeadsPerNgram = layout.pleHeadsPerNgram;
+    geometry.pleHeadDimension = layout.pleHeadDimension;
+    geometry.pleConvolutionTaps = layout.pleConvolutionTaps;
+  }
   if (layout.ggufArch == "nemotron_h_moe") {
     // The nemotron extras: the MoE-only blocks' mask, the Mamba-2
     // geometry and the sigmoid router's per-expert bias beside its
@@ -98,6 +116,69 @@ gguf::TargetGeometry ggufTargetGeometry(const TargetLayout &layout) {
   geometry.tiedOutput = layout.tiedOutput;
   return geometry;
 }
+namespace {
+
+// Parses NAME-0000K-of-0000N.gguf. GGUF split numbers are fixed-width in
+// practice; accepting any digit run keeps this a filename convention check,
+// not a metadata decision (the headers pin the real count).
+bool splitPartName(const std::string &name, std::string &base, uint32_t &index, uint32_t &count) {
+  if (name.size() < 20 || !name.ends_with(".gguf")) return false;
+  const size_t of = name.rfind("-of-");
+  if (of == std::string::npos || of + 4 >= name.size() - 5) return false;
+  const size_t dash = name.rfind('-', of - 1);
+  if (dash == std::string::npos) return false;
+  const auto number = [&](size_t first, size_t size, uint32_t &value) {
+    if (!size || size > 5) return false;
+    value = 0;
+    for (size_t i = 0; i < size; ++i) {
+      if (!std::isdigit(static_cast<unsigned char>(name[first + i]))) return false;
+      value = value * 10 + uint32_t(name[first + i] - '0');
+    }
+    return true;
+  };
+  if (!number(dash + 1, of - dash - 1, index) ||
+      !number(of + 4, name.size() - 5 - (of + 4), count))
+    return false;
+  base = name.substr(0, dash);
+  return index && count && index <= count;
+}
+
+} // namespace
+
+std::vector<std::filesystem::path> findTargetGgufs(const std::filesystem::path &directory) {
+  std::vector<std::filesystem::path> files;
+  std::error_code error;
+  for (const auto &entry : std::filesystem::directory_iterator(directory, error))
+    if (entry.path().extension() == ".gguf") files.push_back(entry.path());
+  if (error) throw GgufError("cannot list target directory: " + directory.string());
+  if (files.empty()) throw GgufError("target directory holds no GGUF: " + directory.string());
+  std::sort(files.begin(), files.end());
+  if (files.size() == 1) return files;
+  struct Part { uint32_t index; std::filesystem::path path; };
+  std::string base;
+  uint32_t count = 0;
+  std::vector<Part> parts;
+  for (const std::filesystem::path &path : files) {
+    std::string partBase;
+    uint32_t index = 0, partCount = 0;
+    if (!splitPartName(path.filename().string(), partBase, index, partCount) ||
+        (!base.empty() && (partBase != base || partCount != count)))
+      throw GgufError("target directory holds more than one GGUF: " + directory.string());
+    base = partBase;
+    count = partCount;
+    parts.push_back({index, path});
+  }
+  if (parts.size() != count) throw GgufError("target directory holds an incomplete split GGUF: " + directory.string());
+  std::sort(parts.begin(), parts.end(), [](const Part &a, const Part &b) { return a.index < b.index; });
+  std::vector<std::filesystem::path> result;
+  for (uint32_t index = 1; index <= count; ++index) {
+    if (parts[index - 1].index != index)
+      throw GgufError("target directory holds an incomplete split GGUF: " + directory.string());
+    result.push_back(parts[index - 1].path);
+  }
+  return result;
+}
+
 std::filesystem::path findTargetGguf(const std::filesystem::path &directory) {
   std::filesystem::path found;
   std::error_code error;
@@ -113,11 +194,41 @@ std::filesystem::path findTargetGguf(const std::filesystem::path &directory) {
 
 GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
                                    const std::filesystem::path &path, const gguf::TargetGeometry &geometry)
-    : backend_(backend), images_(images), planned_(std::make_shared<Planned>(path)) {
+    : GgufTargetLoader(backend, images, std::vector<std::filesystem::path>{path}, geometry) {}
+
+GgufTargetLoader::GgufTargetLoader(metal::MetalBackend &backend, WeightImages &images,
+                                   const std::vector<std::filesystem::path> &paths,
+                                   const gguf::TargetGeometry &geometry)
+    : backend_(backend), images_(images), planned_(std::make_shared<Planned>(paths)) {
   planned_->geometry = geometry;
-  const GgufFile file(planned_->source);
+  const GgufFile file(planned_->parts());
   rotation_ = file.rotation();
   planned_->images = gguf::planImages(file, geometry);
+  if (geometry.streamExperts) {
+    gguf::TargetGeometry resident = geometry;
+    resident.streamExperts = false;
+    planned_->fullImages = gguf::planImages(file, resident);
+  }
+}
+
+std::filesystem::path GgufTargetLoader::ensureExpertStream(uint32_t index) {
+  if (!planned_->geometry.streamExperts || index >= planned_->fullImages.size() - 2)
+    throw GgufError("target layer has no expert-stream plan");
+  const std::filesystem::path path =
+      ggufExpertStreamPath(planned_->source.path(), index);
+  ensureGgufExpertStream(backend_, planned_->source, planned_->fullImages[index],
+                         path, index, sourceBytes());
+  return path;
+}
+
+uint64_t GgufTargetLoader::sourceBytes() const {
+  uint64_t bytes = 0;
+  for (const auto &source : planned_->owned) bytes += source->bytes();
+  return bytes;
+}
+
+bool GgufTargetLoader::streamsExperts() const noexcept {
+  return planned_->geometry.streamExperts;
 }
 
 WeightFile GgufTargetLoader::open(size_t index) {
@@ -130,14 +241,64 @@ WeightFile GgufTargetLoader::open(size_t index) {
                        }});
 }
 
+namespace {
+[[nodiscard]] bool hasPleTable(const std::vector<gguf::Image> &images) {
+  return !images.empty() && images.back().name == "ple.bin";
+}
+}
+
 WeightFile GgufTargetLoader::layer(uint32_t index) {
-  if (index >= planned_->images.size() - 2) throw GgufError("target layer is out of range");
+  if (index >= planned_->images.size() - (hasPleTable(planned_->images) ? 3 : 2))
+    throw GgufError("target layer is out of range");
   return open(index);
 }
 
-WeightFile GgufTargetLoader::head() { return open(planned_->images.size() - 2); }
+WeightFile GgufTargetLoader::head() {
+  return open(planned_->images.size() - (hasPleTable(planned_->images) ? 3 : 2));
+}
 
-WeightFile GgufTargetLoader::embedding() { return open(planned_->images.size() - 1); }
+WeightFile GgufTargetLoader::embedding() {
+  return open(planned_->images.size() - (hasPleTable(planned_->images) ? 2 : 1));
+}
+
+WeightFile GgufTargetLoader::pleTable() {
+  if (!hasPleTable(planned_->images)) throw GgufError("target GGUF has no PLE table image");
+  return open(planned_->images.size() - 1);
+}
+
+std::vector<double> GgufTargetLoader::numericArray(std::string_view key) const {
+  const GgufFile file(planned_->parts());
+  const auto values = file.numericArray(key);
+  if (!values) return {};
+  return {values->begin(), values->end()};
+}
+
+std::optional<uint64_t> GgufTargetLoader::unsignedValue(std::string_view key) const {
+  const GgufFile file(planned_->parts());
+  return file.unsignedValue(key);
+}
+
+GgufPleTableRows GgufTargetLoader::pleTableRows() const {
+  const GgufFile file(planned_->parts());
+  const GgufTensor *tensor = file.find("per_layer_token_embd.weight");
+  if (!tensor) throw GgufError("target GGUF lacks per_layer_token_embd.weight");
+  const uint32_t format = gguf_format_of(tensor->type);
+  if (format == GGUF_FMT_COUNT || tensor->columns() != planned_->geometry.pleHeadDimension ||
+      tensor->bytes % tensor->rows())
+    throw GgufError("target GGUF PLE table rows are inconsistent");
+  const WeightSource &part = file.tensorSource(*tensor);
+  std::shared_ptr<const WeightSource> shared(planned_, &part);
+  GgufPleTableRows rows;
+  rows.source = std::move(shared);
+  rows.rows = {"target/ple-table.bin", tensor->rows(),
+               static_cast<uint32_t>(tensor->bytes / tensor->rows()),
+               part.dataOffset() + tensor->offset};
+  rows.rows.validate();
+  rows.planeBytes = tensor->bytes;
+  rows.format = format;
+  rows.record = {"target/ple-table.bin", "gguf", 0, 0, tensor->bytes, {}};
+  return rows;
+}
 
 WeightFile GgufTargetLoader::mtp() {
   const GgufFile file(planned_->source);

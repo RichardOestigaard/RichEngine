@@ -66,6 +66,10 @@ void SharedEvent::signal(uint64_t value) const noexcept {
     if (*this) impl_->event.signaledValue = value;
 }
 
+uint64_t SharedEvent::signaledValue() const noexcept {
+    return *this ? impl_->event.signaledValue : 0;
+}
+
 void SharedEvent::notify(uint64_t value, std::function<void()> callback) const {
     if (!*this) throw MetalBackendError("an empty shared event cannot notify");
     [impl_->event notifyListener:impl_->listener
@@ -198,22 +202,27 @@ MetalBackend::MetalBackend(std::string metallibPath, double residencyKeepAliveSe
             throw MetalBackendError("Metal device unavailable");
         }
         impl_->asyncState->device = impl_->device;
-        // A command takes one Metal command buffer per event signal
-        // (EventStep) and one more, all created before the first is
-        // committed, and creating one waits while the queue's limit of them
-        // is outstanding: at the default of 64, a 64-layer prefill with a
-        // Neural Engine step each would wait forever.
+        // Diagnostic event splitting and per-op timing can still take one
+        // Metal command buffer per signal or dispatch, all created before
+        // the first is committed. Creating one waits while the queue's
+        // limit is outstanding: at the default of 64, a 64-layer prefill
+        // with a Neural Engine step each would wait forever.
         impl_->queue = [impl_->device
             newCommandQueueWithMaxCommandBufferCount:kMaximumCommandBuffers];
         if (!impl_->queue) {
             throw MetalBackendError("unable to create Metal command queue");
         }
+        // Exact expert staging starts inside these callbacks. Keep the serial
+        // ordering the callbacks rely on, but do not let a default-priority
+        // queue sit behind ordinary server work while the GPU is waiting.
+        dispatch_queue_attr_t eventAttributes =
+            dispatch_queue_attr_make_with_autorelease_frequency(
+                DISPATCH_QUEUE_SERIAL, DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+        eventAttributes = dispatch_queue_attr_make_with_qos_class(
+            eventAttributes, QOS_CLASS_USER_INITIATED, 0);
         impl_->eventListener = [[MTLSharedEventListener alloc]
             initWithDispatchQueue:dispatch_queue_create(
-                "richengine.metal.events",
-                dispatch_queue_attr_make_with_autorelease_frequency(
-                    DISPATCH_QUEUE_SERIAL,
-                    DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM))];
+                "richengine.metal.events", eventAttributes)];
 
         NSString *path = checkedNSString(metallibPath, "metallib path");
         NSError *error = nil;

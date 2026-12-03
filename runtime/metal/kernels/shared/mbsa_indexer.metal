@@ -98,11 +98,8 @@ kernel void mbsa_index_project(device const bfloat *input [[buffer(0)]],
                                device const float *rope_cos [[buffer(5)]],
                                device const float *rope_sin [[buffer(6)]],
                                device bfloat *queries [[buffer(7)]],
-                               device const RichKvPage *index_table0 [[buffer(8)]],
-                               device const RichKvPage *index_table1 [[buffer(9)]],
-                               device const RichKvPage *index_table2 [[buffer(10)]],
-                               device const RichKvPage *index_table3 [[buffer(11)]],
-                               constant MbsaIndexParams &p [[buffer(12)]],
+                               RICHENGINE_LANE_BUFFER_ARGS(device const RichKvPage *, index_table, 8),
+                               constant MbsaIndexParams &p [[buffer(8 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
                                uint3 group [[threadgroup_position_in_grid]],
                                uint tid [[thread_index_in_threadgroup]],
                                uint lane [[thread_index_in_simdgroup]],
@@ -138,7 +135,7 @@ kernel void mbsa_index_project(device const bfloat *input [[buffer(0)]],
         mbsa_rotate(value * scale * key_norm[tid], rotated, rope_cos + table, rope_sin + table, tid);
     const uint position = p.first_position[batch] + group.x;
     device const RichKvPage *index_table =
-        RICHENGINE_LANE_BINDING(batch, index_table0, index_table1, index_table2, index_table3);
+        RICHENGINE_LANE_SELECT(batch, index_table);
     device bfloat *slot = mbsa_index_keys(index_table[position / kPageTokens], p.index_offset) +
                           (position % kPageTokens) * kDimension;
     slot[tid] = bfloat(result);
@@ -164,6 +161,19 @@ inline bool mbsa_route_has(uint b, uint bp, threadgroup const uint *remote_row) 
   return false;
 }
 
+// The selection's sortable score bits: sign-flipped into unsigned order, so
+// a greater key is a greater score for every fp32 bit pattern.
+inline uint mbsa_sortable_score(float score) {
+  const uint u = as_type<uint>(score);
+  return u ^ ((u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
+}
+
+// Ranked remote-candidate order: score first, ties toward the earlier block.
+inline bool mbsa_candidate_before(uint a_score, uint a_block, uint b_score,
+                                  uint b_block) {
+  return a_score > b_score || (a_score == b_score && a_block < b_block);
+}
+
 // Threadgroup (tile, group, lane): the group's route of each of the tile's
 // up-to-kRows rows, unioned into the (lane, group, tile) block list the
 // _k4q8d128 splits read. A row at position p = first + r routes to the
@@ -171,29 +181,26 @@ inline bool mbsa_route_has(uint b, uint bp, threadgroup const uint *remote_row) 
 // the eligible band [kPrefix, bp - kLocal], whose score is the largest
 // q_g . k_t * kScoreScale of its kRouteBlock index keys — every eligible
 // token precedes p, so the scan needs no causal mask (the sparse tile's
-// causal mask covers the row's own open block's tail). Selection is sixteen
-// rounds of a threadgroup argmax of a sortable (score, ~block) key, ties
-// toward the earlier block; a band of at most kRemote blocks is taken
-// whole. The emit keeps each block's subblocks in ascending order and none
+// causal mask covers the row's own open block's tail). Selection keeps the
+// sixteen best sortable (score, block) keys, ties toward the earlier block;
+// a band of at most kRemote blocks is taken whole. The emit keeps each
+// block's subblocks in ascending order and none
 // past the tile's history, which the splits would discard anyway.
 kernel void mbsa_route(device const bfloat *queries [[buffer(0)]],
-                       device const RichKvPage *index_table0 [[buffer(1)]],
-                       device const RichKvPage *index_table1 [[buffer(2)]],
-                       device const RichKvPage *index_table2 [[buffer(3)]],
-                       device const RichKvPage *index_table3 [[buffer(4)]],
-                       device uint *lists [[buffer(5)]],
-                       device uint *counts [[buffer(6)]],
-                       constant MbsaRouteParams &p [[buffer(7)]],
+                       RICHENGINE_LANE_BUFFER_ARGS(device const RichKvPage *, index_table, 1),
+                       device uint *lists [[buffer(1 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+                       device uint *counts [[buffer(2 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
+                       constant MbsaRouteParams &p [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],
                        uint3 group [[threadgroup_position_in_grid]],
                        uint tid [[thread_index_in_threadgroup]],
                        uint lane [[thread_index_in_simdgroup]],
                        uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float q[kRows * kDimension];
-  threadgroup float block_score[kMaxBlocks];
+  alignas(16) threadgroup float q[kRows * kDimension];
+  threadgroup float block_best[2][kRows][8];
   threadgroup uchar emit[kMaxBlocks];
   threadgroup uint remote[kRows][kRemote];
-  threadgroup uint sg_best[kThreads / 32];
-  threadgroup uint sg_score[kThreads / 32];
+  threadgroup uint top_score[kRows][kRemote];
+  threadgroup uint top_block[kRows][kRemote];
   threadgroup uint simd_counts[kThreads / 32];
   const uint tile = group.x, head = group.y, batch = group.z;
   if (!mbsa_lane(batch, p.lanes)) return;
@@ -209,86 +216,126 @@ kernel void mbsa_route(device const bfloat *queries [[buffer(0)]],
   const uint rows = min(kRows, active - first_row);
   const uint first = p.first_position[batch] + first_row;
   device const RichKvPage *index_table =
-      RICHENGINE_LANE_BINDING(batch, index_table0, index_table1, index_table2, index_table3);
+      RICHENGINE_LANE_SELECT(batch, index_table);
   // Stage the group's queries for the tile's rows (rows are kHeads heads
   // apart in the queries scratch).
   device const bfloat *qrow =
       queries + ((ulong(batch) * p.rows + first_row) * kHeads + head) * kDimension;
-  for (uint i = tid; i < kRows * kDimension; i += kThreads)
-    q[i] = i / kDimension < rows
-               ? float(qrow[(i / kDimension) * kHeads * kDimension + i % kDimension])
-               : 0.0f;
+  // q is transposed to [dimension][row]: a thread scoring four rows of one
+  // token loads their same-dimension queries as one float4 below.
+  for (uint i = tid; i < kRows * kDimension; i += kThreads) {
+    const uint r = i / kDimension, d = i % kDimension;
+    q[d * kRows + r] =
+        r < rows ? float(qrow[r * kHeads * kDimension + d]) : 0.0f;
+  }
   for (uint j = tid; j < kRows * kRemote; j += kThreads) remote[j / kRemote][j % kRemote] = ~0u;
   threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
-  // Each row's remote band: score every eligible block, then the argmax
-  // rounds. block_score[b] holds the current row's score of block b.
-  for (uint r = 0; r < rows; ++r) {
-    const uint bp = (first + r) / kRouteBlock;
-    // Eligible: kPrefix <= b and b + 1 <= max(bp - kLocal + 1, 0) — nonempty
-    // from bp >= kPrefix + kLocal.
-    if (bp < kPrefix + kLocal) continue;
-    const uint lo = kPrefix, hi = bp - kLocal; // inclusive
-    const uint band = hi - lo + 1;
-    for (uint b = lo + tid; b <= hi; b += kThreads) {
-      const threadgroup float *qr = q + r * kDimension;
-      float best = -INFINITY;
-      for (uint token = 0; token < kRouteBlock; ++token) {
-        const uint t = b * kRouteBlock + token;
-        device const bfloat *k = mbsa_index_keys(index_table[t / kPageTokens], p.index_offset) +
-                                 (t % kPageTokens) * kDimension;
-        float dot = 0.0f;
-        for (uint d = 0; d < kDimension; ++d) dot += qr[d] * float(k[d]);
-        best = max(best, dot);
+  // Remote scoring walks the tile rows' union band once, outer by 128-token
+  // block. Each thread owns one token and four rows, so every key value is
+  // loaded and converted once for four row dots; adjacent rows' overlapping
+  // bands therefore reuse the key in registers rather than re-streaming it per
+  // row. The row quartet's transposed queries are one float4 at each
+  // dimension. Every row's accumulator still performs the baseline serial
+  // fp32 additions in dimension order. The rows' bands differ by at most one
+  // block within a tile, so the union is [kPrefix, last row's hi]; each row's
+  // selector below takes exactly its own [kPrefix, hi] intersection.
+  //
+  // The baseline selected by repeated extraction while mutating a whole-band
+  // score array. That order cannot survive this loop interchange literally.
+  // It is instead replaced by the equivalent deterministic top-k stream: the
+  // ranked order (sortable score bits descending, block ascending on ties) is
+  // a total order over distinct blocks, so repeated extraction and insertion
+  // into a sorted running top-k produce exactly the same selected set (and,
+  // for a band longer than kRemote, the same ranked extraction order). No
+  // score array is mutated and no row's scoring depends on another row's.
+  uint kept = 0;
+  const uint last_bp = (first + rows - 1) / kRouteBlock;
+  if (last_bp >= kPrefix + kLocal) {
+    const uint union_hi = last_bp - kLocal; // inclusive
+    for (uint b = kPrefix; b <= union_hi; ++b) {
+      const uint parity = b & 1;
+      // Adjacent sixteen lanes cover sixteen tokens for rows 0..3; the
+      // other sixteen cover the same tokens for rows 4..7. The duplicate key
+      // lanes sit in the same warp instruction and coalesce, while xor
+      // reductions of width at most eight never cross the row-half boundary.
+      const uint token = (tid / 32) * 16 + (tid & 15);
+      const uint rowbase = (tid & 16) ? kRows / 2 : 0;
+      const uint t = b * kRouteBlock + token;
+      device const bfloat *k =
+          mbsa_index_keys(index_table[t / kPageTokens], p.index_offset) +
+          (t % kPageTokens) * kDimension;
+      float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
+      for (uint d = 0; d < kDimension; ++d) {
+        const float key = float(k[d]);
+        const float4 qr = reinterpret_cast<threadgroup const float4 *>(
+            q + d * kRows + rowbase)[0];
+        dot0 += qr.x * key;
+        dot1 += qr.y * key;
+        dot2 += qr.z * key;
+        dot3 += qr.w * key;
       }
-      block_score[b] = best * kScoreScale;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
-    if (band <= kRemote) {
-      for (uint j = tid; j < band; j += kThreads) remote[r][j] = lo + j;
+      // Each row's 128 token dots sit in eight sixteen-lane halves. Their
+      // maxima are comparison-only reductions of the same exact dot values;
+      // the row selector combines the eight partials in a fixed order below.
+      const uint slot = tid / 32;
+      float best0 = dot0, best1 = dot1, best2 = dot2, best3 = dot3;
+      for (uint width = 1; width < 16; width <<= 1) {
+        best0 = max(best0, simd_shuffle_xor(best0, width));
+        best1 = max(best1, simd_shuffle_xor(best1, width));
+        best2 = max(best2, simd_shuffle_xor(best2, width));
+        best3 = max(best3, simd_shuffle_xor(best3, width));
+      }
+      if ((lane & 15) == 0) {
+        block_best[parity][rowbase + 0][slot] = best0;
+        block_best[parity][rowbase + 1][slot] = best1;
+        block_best[parity][rowbase + 2][slot] = best2;
+        block_best[parity][rowbase + 3][slot] = best3;
+      }
       threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
-      continue;
-    }
-    // Sortable keys: the score's bits sign-flipped into order, ties toward
-    // the earlier block. Each thread argmaxes its strided run, the
-    // simdgroup its lanes', and thread 0 the simdgroups' (two 32-bit
-    // reductions; simd_max has no 64-bit form).
-    const auto sortable = [](float score) -> uint {
-      uint u = as_type<uint>(score);
-      return u ^ ((u & 0x80000000u) ? 0xFFFFFFFFu : 0x80000000u);
-    };
-    for (uint k = 0; k < kRemote; ++k) {
-      uint u_best = 0, b_best = ~0u;
-      for (uint b = lo + tid; b <= hi; b += kThreads) {
-        const uint u = sortable(block_score[b]);
-        if (u > u_best || (u == u_best && b < b_best)) {
-          u_best = u;
-          b_best = b;
-        }
-      }
-      const uint mine = u_best;
-      u_best = simd_max(u_best);
-      b_best = simd_min(mine == u_best ? b_best : ~0u);
-      if (lane == 0) {
-        sg_score[sg] = u_best;
-        sg_best[sg] = b_best;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
-      if (tid == 0) {
-        uint score = sg_score[0], block = sg_best[0];
-        for (uint g = 1; g < kThreads / 32; ++g) {
-          if (sg_score[g] > score || (sg_score[g] == score && sg_best[g] < block)) {
-            score = sg_score[g];
-            block = sg_best[g];
+      // One fixed thread per row inserts this block into that row's running
+      // top-k. The next block writes the other block_best parity, and the
+      // next compute-completion barrier cannot be reached until this thread
+      // has finished here, so one barrier per block is sufficient.
+      if (tid < rows) {
+        const uint r = tid;
+        const uint bp = (first + r) / kRouteBlock;
+        if (bp >= kPrefix + kLocal && b <= bp - kLocal) {
+          float best = -INFINITY;
+          for (uint token_part = 0; token_part < 8; ++token_part)
+            best = max(best, block_best[parity][r][token_part]);
+          const uint score = mbsa_sortable_score(best * kScoreScale);
+          if (kept < kRemote) {
+            uint at = kept++;
+            while (at > 0 &&
+                   mbsa_candidate_before(score, b, top_score[r][at - 1],
+                                         top_block[r][at - 1])) {
+              top_score[r][at] = top_score[r][at - 1];
+              top_block[r][at] = top_block[r][at - 1];
+              --at;
+            }
+            top_score[r][at] = score;
+            top_block[r][at] = b;
+          } else if (mbsa_candidate_before(score, b, top_score[r][kRemote - 1],
+                                           top_block[r][kRemote - 1])) {
+            uint at = kRemote - 1;
+            while (at > 0 &&
+                   mbsa_candidate_before(score, b, top_score[r][at - 1],
+                                         top_block[r][at - 1])) {
+              top_score[r][at] = top_score[r][at - 1];
+              top_block[r][at] = top_block[r][at - 1];
+              --at;
+            }
+            top_score[r][at] = score;
+            top_block[r][at] = b;
           }
         }
-        if (block < kMaxBlocks) {
-          remote[r][k] = block;
-          block_score[block] = -INFINITY;
-        }
       }
-      threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
     }
   }
+  if (tid < rows) {
+    for (uint j = 0; j < kept; ++j) remote[tid][j] = top_block[tid][j];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
   // The union over the tile's rows: emit[b] is the row bits of 128-block b.
   // Only blocks of the row's route up to its own count; candidates stop at
   // the last row's block.

@@ -351,7 +351,7 @@ SlotFile::SlotFile(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget)
   if (::fcntl(backing_->descriptor, F_SETFD, FD_CLOEXEC) < 0)
     throw std::system_error(errno, std::generic_category(), "close-on-exec slot file");
   uncache();
-  worker_ = std::thread([this] { run(); });
+  worker_ = std::jthread([this] { run(); });
 }
 
 SlotFile::SlotFile(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget,
@@ -359,7 +359,7 @@ SlotFile::SlotFile(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget,
     : backing_(std::make_shared<Backing>()) {
   prepare(slotBytes, std::move(budget));
   open(persistence);
-  worker_ = std::thread([this] { run(); });
+  worker_ = std::jthread([this] { run(); });
 }
 
 void SlotFile::prepare(uint64_t slotBytes, std::shared_ptr<DiskBudget> budget) {
@@ -427,14 +427,47 @@ void SlotFile::open(const Persistence &persistence) {
   if (std::max(slots, recorded) > std::numeric_limits<uint32_t>::max())
     throw std::runtime_error("slot file holds more slots than it can index");
   adopted_.assign(std::max(slots, recorded), false);
-  std::vector<std::byte> records(std::min(slots, recorded) * backing.recordBytes);
-  if (!readAll(backing.records, records, kRecordsHeaderBytes))
-    throw std::system_error(errno, std::generic_category(), "read slot records");
-  for (uint64_t index = 0; index < records.size() / backing.recordBytes; ++index) {
-    const auto record = std::span(records).subspan(index * backing.recordBytes, backing.recordBytes);
+  const uint64_t whole = std::min(slots, recorded);
+  std::vector<std::byte> records(whole * backing.recordBytes);
+  const bool complete = readAll(backing.records, records, kRecordsHeaderBytes);
+  const auto damaged = [](std::span<const std::byte> record) {
+    return std::any_of(record.begin(), record.end(),
+                       [](std::byte byte) { return byte != std::byte{0}; });
+  };
+  for (uint64_t index = 0; index < whole; ++index) {
+    std::vector<std::byte> owned;
+    std::span<const std::byte> record;
+    if (complete) {
+      record = std::span(records).subspan(index * backing.recordBytes, backing.recordBytes);
+    } else {
+      // A media error in one record must not take the rest of the file with
+      // it. The batch read reports no per-record position, so fall back to
+      // one positioned read per record and leave the failed one behind.
+      owned.assign(backing.recordBytes, std::byte{0});
+      if (!readAll(backing.records, owned,
+                   recordOffset(index, backing.recordBytes))) {
+        records_.push_back(SlotRecord{static_cast<uint32_t>(index), 0, 0, {}});
+        continue;
+      }
+      record = owned;
+    }
     if (auto slot = decodeRecord(record, static_cast<uint32_t>(index), backing.labelBytes,
-                                 backing.slotBytes))
+                                 backing.slotBytes)) {
       records_.push_back(std::move(*slot));
+    } else if (damaged(record)) {
+      // A nonzero record that does not validate is a dropped copy, not a
+      // free slot. The placeholder carries no label or payload, so adoption
+      // drops it and finishAdoption() clears the record and slot.
+      records_.push_back(SlotRecord{static_cast<uint32_t>(index), 0, 0, {}});
+    }
+  }
+  const uint64_t remainder = (recordFileBytes - kRecordsHeaderBytes) % backing.recordBytes;
+  if (remainder && whole < slots) {
+    std::vector<std::byte> partial(backing.recordBytes, std::byte{0});
+    const auto bytes = std::span(partial).first(static_cast<size_t>(remainder));
+    if (!readAll(backing.records, bytes, recordOffset(whole, backing.recordBytes)) ||
+        damaged(bytes))
+      records_.push_back(SlotRecord{static_cast<uint32_t>(whole), 0, 0, {}});
   }
 }
 
@@ -554,8 +587,10 @@ void SlotFile::finishAdoption() {
       }
       fpunchhole_t hole{0, 0, slotOffset(begin, backing.slotBytes),
                         static_cast<off_t>(uint64_t{end - begin} * backing.slotBytes)};
-      if (::fcntl(backing.descriptor, F_PUNCHHOLE, &hole) < 0)
+      if (::fcntl(backing.descriptor, F_PUNCHHOLE, &hole) < 0) {
+        backing.budget->punchFailures_.fetch_add(1, std::memory_order_relaxed);
         reportPunchFailure(errno);
+      }
       begin = end;
     }
     backing.adopting = false;
@@ -693,6 +728,7 @@ void SlotFile::punchHole(uint32_t index) noexcept {
   fpunchhole_t hole{0, 0, slotOffset(index, backing.slotBytes),
                     static_cast<off_t>(backing.slotBytes)};
   if (::fcntl(backing.descriptor, F_PUNCHHOLE, &hole) < 0) {
+    backing.budget->punchFailures_.fetch_add(1, std::memory_order_relaxed);
     reportPunchFailure(errno);
     return;
   }

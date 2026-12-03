@@ -32,7 +32,7 @@
       "start_token": "<img>",
       "end_token": "</img>",
       "patch_size": 16,
-      "temporal_patch_size": 1,
+      "temporal_patch_size": 2,
       "merge_size": 2,
       "image_mean": [
         0.48145467042922974,
@@ -45,13 +45,31 @@
         0.27577710151672363
       ],
       "min_pixels": 262144,
-      "max_pixels": 3407872
+      "max_pixels": 3407872,
+      "resize_algorithm": "nemotron_omni"
     },
     "tool_dialect": "qwen3-xml",
     "dfa_mode": "full",
     "sampling": {
       "temperature": 1.0,
       "top_p": 0.95
+    },
+    "video": {
+      "pad_token": "<image>",
+      "vision_start_token": "<img>",
+      "vision_end_token": "</img>",
+      "template_marker": "<video>",
+      "expansion": "nemotron",
+      "fps": 2.0,
+      "hd_threshold_pixels": 921601,
+      "hd_fps": 1.0,
+      "min_frames": 2,
+      "max_frames": 256,
+      "max_videos": 1,
+      "temporal_patch_size": 2,
+      "min_pixels": 4096,
+      "max_pixels": 25165824,
+      "target_patches": 1024
     }
   },
   "tuning": [

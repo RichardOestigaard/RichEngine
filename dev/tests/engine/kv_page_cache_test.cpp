@@ -543,6 +543,139 @@ void testDiskOnlyAdoptionAndPoison() {
           "a poisoned parent outlived its subtree");
 }
 
+
+// A packed sliding-window block owns its base page and its window unit as
+// one block. Lookup, chains, disk demotion and adoption all carry both.
+void testWindowUnitOwnership() {
+  test::TestKvStorage storage(12, 100, 1);
+  KvPool pool(storage, 12);
+  CacheRecency recency;
+  KvCache cache(pool, recency, 1);
+  auto acquired = pool.acquirePages(6);
+  require(acquired.granted() && acquired.pages.size() == 6,
+          "window test pages were not acquired");
+  const auto rootTokens = page(51);
+  const auto leafTokens = page(52);
+  const std::array<uint32_t, 1> rootWindow{acquired.pages[1]};
+  const std::array<uint32_t, 1> leafWindow{acquired.pages[3]};
+  requireThrows<std::invalid_argument>(
+      [&] {
+        [[maybe_unused]] const auto ignored =
+            cache.insert(0, rootTokens, acquired.pages[0], {}, {});
+      },
+      "a windowed block accepted no window unit");
+
+  auto root = cache.insert(0, rootTokens, acquired.pages[0], rootWindow, {});
+  auto leaf = cache.insert(root.id, leafTokens, acquired.pages[2], leafWindow, {});
+  for (uint32_t index = 0; index < 4; ++index)
+    pool.releasePage(acquired.pages[index], false);
+  require(pool.snapshot().pagesPrefix == 4,
+          "windowed blocks did not retain their base and unit pages");
+  require(root.window == std::vector<uint32_t>{acquired.pages[1]} &&
+              leaf.window == std::vector<uint32_t>{acquired.pages[3]},
+          "windowed insertion did not return the block units");
+  const auto found = cache.find(root.id, leafTokens, {});
+  require(found && found->window == std::vector<uint32_t>{acquired.pages[3]},
+          "windowed lookup did not return the block unit");
+  const KvCache::Chain chain = cache.chain(leaf.id);
+  require(chain.window == std::vector<uint32_t>{acquired.pages[1],
+                                                acquired.pages[3]},
+          "windowed chain did not flatten units in block order");
+
+  // The whole block still demotes as one owner while disk copies use the
+  // linear base-page format. Component copies replace this in a later step.
+  cache.setSlot(leaf.id, std::make_shared<FakeSlot>());
+  cache.dropPage(leaf.id);
+  require(cache.page(leaf.id) == KvCache::noPage && cache.window(leaf.id).empty() &&
+              pool.snapshot().pagesPrefix == 2,
+          "windowed demotion did not release every owned page");
+  const std::array<uint32_t, 1> adoptedWindow{acquired.pages[5]};
+  cache.adoptPage(leaf.id, acquired.pages[4], adoptedWindow);
+  require(cache.page(leaf.id) == acquired.pages[4] &&
+              cache.window(leaf.id).size() == 1 &&
+              cache.window(leaf.id)[0] == acquired.pages[5] &&
+              pool.snapshot().pagesPrefix == 4,
+          "windowed adoption did not retain the replacement unit");
+
+  pool.releasePage(acquired.pages[4], false);
+  pool.releasePage(acquired.pages[5], false);
+  cache.erase(leaf.id);
+  require(pool.snapshot().pagesPrefix == 2,
+          "erasing a windowed leaf leaked a unit reference");
+  cache.erase(root.id);
+  require(pool.snapshot().pagesPrefix == 0 &&
+              pool.freePageCount() == pool.pageCount(),
+          "windowed blocks leaked pages");
+  std::cout << "KV window unit ownership ok\n";
+}
+
+// Inactive packed-window chains keep only the units pinned by state tails.
+// Recompute adopts a missing unit back from the writer that regenerated it.
+void testWindowUnitInactiveReleaseAndReadoption() {
+  test::TestKvStorage storage(64, 100, 1);
+  KvPool pool(storage, 64);
+  CacheRecency recency;
+  KvCache cache(pool, recency, 1, 8);
+  auto acquired = pool.acquirePages(26);
+  require(acquired.granted() && acquired.pages.size() == 26,
+          "window lifetime test pages were not acquired");
+
+  std::vector<KvCache::BlockMatch> blocks;
+  uint64_t parent = 0;
+  for (uint32_t index = 0; index < 12; ++index) {
+    const std::array<uint32_t, 1> unit{acquired.pages[2 * index + 1]};
+    auto inserted = cache.insert(parent, page(100 + index),
+                                 acquired.pages[2 * index], unit, {});
+    parent = inserted.id;
+    blocks.push_back(inserted);
+  }
+  require(pool.snapshot().pagesPrefix == 24,
+          "window lifetime blocks did not retain both components");
+
+  cache.countState(blocks.back().id, true, false);
+  require(cache.releaseInactiveWindowUnits() == 4,
+          "inactive release did not drop exactly the unpinned units");
+  for (uint32_t index = 0; index < 12; ++index) {
+    const bool pinned = index >= 4;
+    require(cache.window(blocks[index].id).empty() != pinned,
+            "a state-tail window unit had the wrong lifetime");
+  }
+  require(pool.snapshot().pagesPrefix == 20,
+          "inactive release did not return unpinned unit references");
+  const KvCache::Chain chain = cache.chain(blocks.back().id);
+  require(chain.window[0] == KvCache::noPage &&
+              chain.window[3] == KvCache::noPage &&
+              chain.window[4] == acquired.pages[9],
+          "a released unit did not become absent in the chain");
+
+  // Republishing the first block's tokens, as recompute does, gives its
+  // missing unit the writer's regenerated page while the base page stays
+  // canonical.
+  const std::array<uint32_t, 1> regenerated{acquired.pages[25]};
+  const auto writerBase = acquired.pages[24];
+  const auto again = cache.insert(0, page(100), writerBase, regenerated, {});
+  require(again.id == blocks.front().id &&
+              again.physicalPage == blocks.front().physicalPage &&
+              again.window == std::vector<uint32_t>{acquired.pages[25]} &&
+              cache.window(blocks.front().id).size() == 1 &&
+              cache.window(blocks.front().id)[0] == acquired.pages[25],
+          "recompute did not adopt the regenerated window unit");
+
+  cache.countState(blocks.back().id, false, false);
+  // Unpinning releases the tail units itself; the inactive scan catches
+  // only the readopted unit no pin ever covered.
+  require(cache.window(blocks[4].id).empty() && cache.window(blocks.back().id).empty(),
+          "unpinning did not release the tail units itself");
+  require(cache.releaseInactiveWindowUnits() == 1,
+          "the inactive scan did not release the one unpinned unit left");
+  require(cache.window(blocks.front().id).empty() &&
+              pool.snapshot().pagesPrefix == 12,
+          "unpinning did not leave only base pages resident");
+  for (uint32_t page : acquired.pages)
+    pool.releasePage(page, false);
+  std::cout << "KV window unit lifetime ok\n";
+}
+
 // A block is matchable while find() can return it: in the graph and not
 // poisoned. A poisoned block its user still holds is in the graph but no
 // longer matchable.
@@ -581,6 +714,8 @@ int main() {
     testSubtreeThroughChurn();
     testDiskTierTransitions();
     testDiskOnlyAdoptionAndPoison();
+    testWindowUnitOwnership();
+    testWindowUnitInactiveReleaseAndReadoption();
     testMatchableExcludesPoisonedBlocks();
     std::cout << "KV page cache tests passed\n";
     return 0;

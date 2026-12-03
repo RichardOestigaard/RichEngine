@@ -415,7 +415,8 @@ std::vector<Image> affineTargetImages(const TargetLayout &layout) {
 
 AffineTargetLoader::AffineTargetLoader(WeightImages &images, const std::filesystem::path &directory,
                                        const TargetLayout &layout, bool preferBlockWeights)
-    : images_(images), directory_(directory), planned_(plan(directory, layout)) {
+    : images_(images), directory_(directory), planned_(plan(directory, layout)),
+      preferBlockWeights_(preferBlockWeights) {
   // The sections keep their bound inputs; only their bytes and writer change.
   if (preferBlockWeights) planned_->images = affine::blockImages(std::move(planned_->images));
 }

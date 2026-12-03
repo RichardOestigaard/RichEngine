@@ -1,12 +1,15 @@
 #include "model/GgufImage.hpp"
 
+#include "DecodeI4b.hpp"
 #include "metal/abi/Gguf.h"
 #include "model/GgufImageLayout.hpp"
 #include "model/GgufTrellis.hpp"
 #include "model/StateLayout.hpp"
 #include "model/WeightLayout.hpp"
 
+#include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -40,6 +43,12 @@ bool embeddingType(uint32_t type) { return gguf_embedding_format(gguf_format_of(
 // becomes exactly.
 bool alphaBetaType(uint32_t type) { return quantizedType(type) || type == ggml::kF32 || type == ggml::kBF16; }
 
+// How a float projection tensor enters the image. WidenedF32 is the
+// conservative layout for consumers that read F32 weight bytes directly;
+// NativeBF16 keeps BF16 rows for consumers routed through the float-projection
+// kernels, which widen the operands exactly inside the multiplication.
+enum class FloatTensorLayout : uint8_t { WidenedF32, NativeBF16 };
+
 uint64_t orderedSourceRow(const RowOrder &order, uint64_t row) {
   if (row < order.from) return row;
   if (order.rotaryInterleaved) {
@@ -70,10 +79,11 @@ public:
     cursor_ = header.size();
   }
 
-  // A norm as stored: F32, which the norm kernels read unrounded, as
-  // llama.cpp does (ops::NormWeights).
+  // A norm as the fp32 values the norm kernels read: F32 as stored, BF16 or
+  // F16 widened exactly (qwen4exp keeps its hyper/indexer/PLE norms BF16).
   void floatNorm(const std::string &name, uint64_t elements) {
-    if (const GgufTensor *tensor = floatVector(name, elements)) copy(tensorRows(*tensor, 1, tensor->bytes));
+    if (const GgufTensor *tensor = floatVectorAny(name, elements))
+      copy(tensorRows(*tensor, 1, tensor->bytes), float32Conversion(*tensor));
   }
 
   // Quantized rows [N, K] repacked into planes, rows in `order`. `rows`
@@ -94,8 +104,9 @@ public:
     if (format == GGUF_FMT_NVFP4) {
       // llama.cpp keeps NVFP4's tensor-global scale in a sibling F32 tensor
       // (`ssm_in.weight`'s `ssm_in.scale`) and multiplies the matmul's output
-      // by it; the repack folds it into every meta unit instead. An absent
-      // scale is 1, as llama.cpp's TENSOR_NOT_REQUIRED reads it.
+      // by it; the descriptor carries it once for the kernel's uniform
+      // operand. An absent scale is 1, as llama.cpp's TENSOR_NOT_REQUIRED
+      // reads it.
       std::string scaleName(name);
       if (scaleName.size() > 7 && scaleName.compare(scaleName.size() - 7, 7, ".weight") == 0)
         scaleName.replace(scaleName.size() - 7, 7, ".scale");
@@ -106,10 +117,34 @@ public:
         file_.source().readData(scaleTensor->offset, {reinterpret_cast<uint8_t *>(&scale), 4});
         repack.scale = scale;
       }
+      const uint32_t bits = std::bit_cast<uint32_t>(repack.scale);
+      static_assert(offsetof(GgufTensorDescriptor, reserved) + sizeof(bits) <= sizeof(GgufTensorDescriptor));
+      std::memcpy(image_.fills.back().bytes.data() + offsetof(GgufTensorDescriptor, reserved),
+                  &bits, sizeof(bits));
     }
     repack.sources.push_back(
         tensorRows(*tensor, tensor->rows(), ggufRowBytes(kQuantFormats[format], columns), order));
     image_.repacks.push_back(std::move(repack));
+  }
+
+  // A quantized routed-expert tensor's descriptor without its payload. The
+  // byte counts are still the full engine-native plane sizes: the runtime
+  // reader uses them as shape/geometry metadata, while the expert-stream
+  // sidecar supplies the bytes. The section order is unchanged, so every
+  // resident tensor after it keeps its positional WeightStore reads.
+  void streamedQuantized(const std::string &name, uint64_t rows, uint64_t columns) {
+    const GgufTensor *tensor = find(name, quantizedType);
+    if (!tensor) return;
+    if (tensor->rows() != rows || tensor->columns() != columns)
+      throw GgufError("unexpected shape for " + name);
+    const uint32_t format = gguf_format_of(tensor->type);
+    if (!rows || columns % quant_register_unit(format))
+      throw GgufError("tensor is not tile aligned: " + name);
+    const uint64_t storedRows =
+        (rows + QUANT_TILE_ROWS - 1) / QUANT_TILE_ROWS * QUANT_TILE_ROWS;
+    const QuantFormat &layout = kQuantFormats[format];
+    const GgufPlaneBytes bytes = ggufPlaneBytes(layout, storedRows, columns);
+    descriptor(layout.ggml_type, rows, columns, layout, bytes, name);
   }
 
   // A NariQ trellis tensor, copied compressed with its side tensors. Row
@@ -207,9 +242,12 @@ public:
   }
 
   // beta (value heads rows) | alpha (value heads rows), rows in grouped head
-  // order: one 256-row tensor of their format padded with zero rows, or F32 as
-  // one float tensor, which BF16 is widened to exactly.
-  void alphaBeta(const std::string &betaName, const std::string &alphaName) {
+  // order: one 256-row tensor of their format padded with zero rows, or one
+  // float tensor. NativeBF16 keeps BF16 rows for the float kernels; widening
+  // them to F32 would be exact but double every decode projection's weight
+  // traffic.
+  void alphaBeta(const std::string &betaName, const std::string &alphaName,
+                 FloatTensorLayout layout = FloatTensorLayout::WidenedF32) {
     const GgufTensor *beta = file_.find(betaName), *alpha = file_.find(alphaName);
     const bool trellisPair = beta && alpha && ggmlTrellisBits(beta->type) && beta->type == alpha->type;
     if (!beta || !alpha || beta->type != alpha->type || (!trellisPair && !alphaBetaType(beta->type))) {
@@ -229,14 +267,15 @@ public:
       if (t->rows() != heads || t->columns() != hidden)
         throw GgufError("alpha/beta must be [" + std::to_string(heads) + ", hidden]: " + t->name);
     if (beta->type == ggml::kF32 || beta->type == ggml::kBF16) {
-      const uint64_t widening = beta->type == ggml::kBF16 ? 2 : 1;
-      const uint64_t bytes = (beta->bytes + alpha->bytes) * widening;
-      descriptor(ggml::kF32, 2ull * heads, hidden, {}, {bytes, 0, 0}, betaName);
+      const bool preserve = beta->type == ggml::kBF16 && layout == FloatTensorLayout::NativeBF16;
+      const uint64_t elementBytes = preserve ? 2ull : 4ull;
+      const uint64_t bytes = elementBytes * (beta->elements() + alpha->elements());
+      descriptor(preserve ? ggml::kBF16 : ggml::kF32, 2ull * heads, hidden, {}, {bytes, 0, 0}, betaName);
       uint64_t destination = section(bytes);
       for (const GgufTensor *t : {beta, alpha}) {
         image_.copies.push_back({destination, tensorRows(*t, heads, t->bytes / heads, grouped(0, 1)),
-                                 widening == 2 ? Conversion::WidenToFloat32 : Conversion::None});
-        destination += t->bytes * widening;
+                                 t->type == ggml::kBF16 && !preserve ? Conversion::WidenToFloat32 : Conversion::None});
+        destination += t->elements() * elementBytes;
       }
       return;
     }
@@ -253,9 +292,15 @@ public:
   // kernels read.
   void convolution(const std::string &name, uint64_t keyRows) {
     const uint32_t channels = geometry_.convolutionDimension;
-    if (const GgufTensor *tensor = floatVector(name, uint64_t{channels} * kGdnConvolutionTaps))
-      copy(tensorRows(*tensor, channels, tensor->bytes / channels, grouped(keyRows, geometry_.gdnHeadDimension)),
-           Conversion::NarrowToBfloat16);
+    const GgufTensor *tensor = file_.find(name);
+    if (!tensor || (tensor->type != ggml::kF32 && tensor->type != ggml::kBF16)) {
+      reject(name, tensor);
+      return;
+    }
+    if (tensor->elements() != uint64_t{channels} * kGdnConvolutionTaps)
+      throw GgufError("unexpected shape for " + name);
+    copy(tensorRows(*tensor, channels, tensor->bytes / channels, grouped(keyRows, geometry_.gdnHeadDimension)),
+         tensor->type == ggml::kBF16 ? Conversion::None : Conversion::NarrowToBfloat16);
   }
 
   // The depthwise conv's per-channel bias, as the bf16 values the conv
@@ -282,8 +327,16 @@ public:
   // exact bf16 values the kernels read.
   void headVector(const std::string &name, Conversion conversion) {
     const uint32_t heads = geometry_.gdnValueHeads;
-    if (const GgufTensor *tensor = floatVector(name, heads))
-      copy(tensorRows(*tensor, heads, tensor->bytes / heads, grouped(0, 1)), conversion);
+    const GgufTensor *tensor = file_.find(name);
+    if (!tensor || (tensor->type != ggml::kF32 && tensor->type != ggml::kBF16)) {
+      reject(name, tensor);
+      return;
+    }
+    if (tensor->elements() != heads) throw GgufError("unexpected shape for " + name);
+    Conversion actual = conversion;
+    if (tensor->type == ggml::kBF16)
+      actual = conversion == Conversion::None ? Conversion::WidenToFloat32 : Conversion::None;
+    copy(tensorRows(*tensor, heads, tensor->bytes / heads, grouped(0, 1)), actual);
   }
 
   // A per Mamba-2 head F32 vector in stored order — nemotron's heads are
@@ -297,15 +350,21 @@ public:
 
   // Native token rows, gathered by the embedding kernel.
   void embeddingRows(const std::string &name) {
+    embeddingRowsShape(name, geometry_.vocabularySize, geometry_.hiddenSize);
+  }
+
+  // embeddingRows with an explicit shape: qwen4exp's PLE table rows are not
+  // the vocabulary's (320001536 x 160 against 248320 x 2560).
+  void embeddingRowsShape(const std::string &name, uint64_t rows, uint64_t columns) {
     if (const GgufTensor *coded = file_.find(name); coded && ggmlTrellisBits(coded->type)) {
-      if (coded->rows() != geometry_.vocabularySize || coded->columns() != geometry_.hiddenSize)
+      if (coded->rows() != rows || coded->columns() != columns)
         throw GgufError("unexpected shape for " + name);
       trellis(name, coded->rows(), coded->columns());
       return;
     }
     const GgufTensor *tensor = find(name, embeddingType);
     if (!tensor) return;
-    if (tensor->rows() != geometry_.vocabularySize || tensor->columns() != geometry_.hiddenSize)
+    if (tensor->rows() != rows || tensor->columns() != columns)
       throw GgufError("unexpected shape for " + name);
     copiedRows(*tensor);
   }
@@ -321,11 +380,12 @@ public:
     copiedRows(*tensor);
   }
 
-  // A [rows, columns] float segment the kernels read as fp32: F32 as
-  // stored, or BF16 widened exactly — the tensors llama.cpp keeps BF16
-  // (maxwell's mHC mappings and MBSA indexer projections) while the fp32
-  // segments of the packed target keep them unrounded.
-  void floatSegment(const std::string &name, uint64_t rows, uint64_t columns) {
+  // A [rows, columns] float segment in the layout its consumer is tagged for:
+  // NativeBF16 keeps BF16 rows for the float kernels, which widen the operands
+  // exactly inside the multiplication; WidenedF32 writes the same values as
+  // F32 for consumers that read F32 weight bytes directly.
+  void floatSegment(const std::string &name, uint64_t rows, uint64_t columns,
+                    FloatTensorLayout layout = FloatTensorLayout::WidenedF32) {
     const GgufTensor *tensor = file_.find(name);
     if (!tensor || (tensor->type != ggml::kF32 && tensor->type != ggml::kBF16)) {
       reject(name, tensor);
@@ -334,10 +394,90 @@ public:
     if (tensor->rows() != rows || tensor->columns() != columns)
       throw GgufError("expected a float [" + std::to_string(rows) + ", " + std::to_string(columns) +
                       "] tensor: " + name);
-    const uint64_t widening = tensor->type == ggml::kBF16 ? 2 : 1;
-    descriptor(ggml::kF32, rows, columns, {}, {rows * columns * sizeof(float), 0, 0}, name);
+    const bool preserve = tensor->type == ggml::kBF16 && layout == FloatTensorLayout::NativeBF16;
+    const uint64_t widening = tensor->type == ggml::kBF16 && !preserve ? 2 : 1;
+    descriptor(preserve ? ggml::kBF16 : ggml::kF32, rows, columns, {},
+               {rows * columns * (preserve ? 2ull : 4ull), 0, 0}, name);
     copy(tensorRows(*tensor, rows, tensor->bytes / rows),
          widening == 2 ? Conversion::WidenToFloat32 : Conversion::None);
+  }
+
+  // Raw fp32 rows without a descriptor (qwen4exp's hyper-injected weights
+  // and PLE convolution taps): F32 as stored, BF16/F16 widened exactly.
+  void float32Rows(const std::string &name, uint64_t elements) {
+    if (const GgufTensor *tensor = floatVectorAny(name, elements))
+      copy(tensorRows(*tensor, 1, tensor->bytes), float32Conversion(*tensor));
+  }
+
+  // One routed-expert gate/up tensor [experts * width, hidden], padded to
+  // padWidth intermediate rows per expert. The zero rows make every expert a
+  // whole number of 256-row plane tiles, so its plane bytes stay contiguous
+  // for expert streaming and the padded units contribute nothing.
+  void paddedExpertGateUp(const std::string &name, uint64_t experts, uint64_t width,
+                          uint64_t padWidth, uint64_t hidden) {
+    const GgufTensor *tensor = find(name, quantizedType);
+    if (!tensor) return;
+    if (tensor->rows() != experts * width || tensor->columns() != hidden || padWidth < width)
+      throw GgufError("unexpected shape for " + name);
+    const uint32_t format = gguf_format_of(tensor->type);
+    const uint64_t sourceRowBytes = ggufRowBytes(kQuantFormats[format], hidden);
+    TensorRows base = tensorRows(*tensor, tensor->rows(), sourceRowBytes);
+    Repack repack = planes(format, experts * padWidth, hidden, name);
+    for (uint64_t expert = 0; expert < experts; ++expert) {
+      TensorRows rows = base;
+      rows.first = expert * width;
+      rows.rows = width;
+      repack.sources.push_back(rows);
+      TensorRows zeros = rows;
+      zeros.first = 0;
+      zeros.rows = padWidth - width;
+      zeros.zeros = true;
+      zeros.file = nullptr;
+      repack.sources.push_back(std::move(zeros));
+    }
+    image_.repacks.push_back(std::move(repack));
+  }
+
+  // One routed-expert down tensor [experts * hidden, width], repacked with
+  // padWidth input columns. Its rows already tile by expert where hidden is
+  // a tile multiple; the added columns are zero native blocks.
+  void paddedExpertDown(const std::string &name, uint64_t experts, uint64_t hidden,
+                        uint64_t width, uint64_t padWidth) {
+    const GgufTensor *tensor = find(name, quantizedType);
+    if (!tensor) return;
+    if (tensor->rows() != experts * hidden || tensor->columns() != width || padWidth < width)
+      throw GgufError("unexpected shape for " + name);
+    const uint32_t format = gguf_format_of(tensor->type);
+    const uint64_t sourceRowBytes = ggufRowBytes(kQuantFormats[format], width);
+    Repack repack = planes(format, experts * hidden, padWidth, name);
+    repack.sources.push_back(tensorRows(*tensor, tensor->rows(), sourceRowBytes));
+    image_.repacks.push_back(std::move(repack));
+  }
+
+  // The padded routed-expert descriptors of qwen4exp's streamExperts plan.
+  // The GGUF tensors keep their logical 640-wide intermediate; the runtime
+  // shape and sidecar planes use the 768-wide tile-padded expert. No payload
+  // sections follow these descriptors — the sidecar supplies them.
+  void streamedPaddedExpertGateUp(const std::string &name, uint64_t experts,
+                                  uint64_t width, uint64_t padWidth,
+                                  uint64_t hidden) {
+    const GgufTensor *tensor = find(name, quantizedType);
+    if (!tensor) return;
+    if (tensor->rows() != experts * width || tensor->columns() != hidden ||
+        padWidth < width || padWidth % QUANT_TILE_ROWS)
+      throw GgufError("unexpected shape for " + name);
+    streamedPaddedDescriptor(*tensor, experts * padWidth, hidden);
+  }
+
+  void streamedPaddedExpertDown(const std::string &name, uint64_t experts,
+                                uint64_t hidden, uint64_t width,
+                                uint64_t padWidth) {
+    const GgufTensor *tensor = find(name, quantizedType);
+    if (!tensor) return;
+    if (tensor->rows() != experts * hidden || tensor->columns() != width ||
+        padWidth < width || padWidth % QUANT_TILE_ROWS)
+      throw GgufError("unexpected shape for " + name);
+    streamedPaddedDescriptor(*tensor, experts * hidden, padWidth);
   }
 
   // Value heads of headRows rows from row `from` on, in grouped order.
@@ -363,6 +503,23 @@ private:
     return nullptr;
   }
 
+  static Conversion float32Conversion(const GgufTensor &tensor) {
+    if (tensor.type == ggml::kBF16) return Conversion::WidenToFloat32;
+    if (tensor.type == ggml::kF16) return Conversion::WidenF16ToFloat32;
+    return Conversion::None;
+  }
+
+  // A float vector of F32, BF16 or F16 values.
+  const GgufTensor *floatVectorAny(const std::string &name, uint64_t elements) {
+    const GgufTensor *tensor = file_.find(name);
+    if (!tensor || (tensor->type != ggml::kF32 && tensor->type != ggml::kBF16 && tensor->type != ggml::kF16)) {
+      reject(name, tensor);
+      return nullptr;
+    }
+    if (tensor->elements() != elements) throw GgufError("unexpected shape for " + name);
+    return tensor;
+  }
+
   const GgufTensor *floatVector(const std::string &name, uint64_t elements) {
     const GgufTensor *tensor = find(name, floatType);
     if (tensor && tensor->elements() != elements) throw GgufError("unexpected shape for " + name);
@@ -376,9 +533,11 @@ private:
     return start;
   }
 
-  static TensorRows tensorRows(const GgufTensor &tensor, uint64_t count, uint64_t rowBytes, RowOrder order = {}) {
+  TensorRows tensorRows(const GgufTensor &tensor, uint64_t count, uint64_t rowBytes, RowOrder order = {}) const {
     if (!count || count * rowBytes != tensor.bytes) throw GgufError("unexpected size for " + tensor.name);
-    return {tensor.name, tensor.type, tensor.offset, count, rowBytes, order};
+    TensorRows rows{tensor.name, tensor.type, tensor.offset, count, rowBytes, order};
+    rows.file = &file_.tensorSource(tensor);
+    return rows;
   }
 
   // Rows written as stored, narrowed to bf16, or widened to F32, into
@@ -387,7 +546,7 @@ private:
     uint64_t bytes = source.rows * source.rowBytes;
     if (conversion == Conversion::NarrowToBfloat16 || conversion == Conversion::RoundToBfloat16)
       bytes /= 2;
-    else if (conversion == Conversion::WidenToFloat32)
+    else if (conversion == Conversion::WidenToFloat32 || conversion == Conversion::WidenF16ToFloat32)
       bytes *= 2;
     image_.copies.push_back({section(bytes), std::move(source), conversion});
   }
@@ -413,14 +572,36 @@ private:
     const QuantFormat &layout = kQuantFormats[format];
     const GgufPlaneBytes bytes = ggufPlaneBytes(layout, storedRows, columns);
     descriptor(layout.ggml_type, rows, columns, layout, bytes, name);
+    const bool i4b = format == GGUF_FMT_Q40 && rows % GGUF_TILE_COLUMNS == 0 && decodeI4bEnabled() && decodeI4bProjection(name);
+    if (i4b) {
+      const uint32_t bits = kGgufDescriptorI4b;
+      static_assert(offsetof(GgufTensorDescriptor, reserved) + sizeof(bits) <= sizeof(GgufTensorDescriptor));
+      std::memcpy(image_.fills.back().bytes.data() + offsetof(GgufTensorDescriptor, reserved),
+                  &bits, sizeof(bits));
+    }
     Repack repack;
     repack.format = format;
     repack.rows = storedRows;
     repack.columns = columns;
+    repack.i4b = i4b;
     repack.plane0 = section(bytes.plane0);
     repack.plane1 = bytes.plane1 ? section(bytes.plane1) : 0;
     repack.meta = section(bytes.meta);
     return repack;
+  }
+
+  // The metadata-only descriptor of a padded expert tensor in a stream
+  // image: full engine-native plane sizes, but no plane sections after it.
+  void streamedPaddedDescriptor(const GgufTensor &tensor, uint64_t rows,
+                                uint64_t columns) {
+    const uint32_t format = gguf_format_of(tensor.type);
+    if (!rows || columns % quant_register_unit(format))
+      throw GgufError("tensor is not tile aligned: " + tensor.name);
+    const uint64_t storedRows =
+        (rows + QUANT_TILE_ROWS - 1) / QUANT_TILE_ROWS * QUANT_TILE_ROWS;
+    const QuantFormat &layout = kQuantFormats[format];
+    const GgufPlaneBytes bytes = ggufPlaneBytes(layout, storedRows, columns);
+    descriptor(layout.ggml_type, rows, columns, layout, bytes, tensor.name);
   }
 
   // The descriptor of a tensor of `type`, quantized in `format` (a float
@@ -587,10 +768,17 @@ void requireNemotronMetadata(const GgufFile &file, const TargetGeometry &geometr
 // The target geometry the metadata declares, with the rotary embedding and
 // norms the kernels compute: the RoPE base and rotated dimensions, the RMS
 // epsilon and no RoPE scaling. One error names every mismatch.
+void requireQwen4Metadata(const GgufFile &file, const TargetGeometry &geometry,
+                          const std::string &arch);
+
 void requireMetadata(const GgufFile &file, const TargetGeometry &geometry) {
   const std::string arch = geometry.architecture();
   if (file.architecture() != arch)
     throw GgufError("GGUF architecture is " + file.architecture() + ", but the package's target is " + arch);
+  if (arch == "qwen4exp") {
+    requireQwen4Metadata(file, geometry, arch);
+    return;
+  }
   if (arch == "maxwell-moe") {
     requireMaxwellMetadata(file, geometry, arch);
     return;
@@ -876,8 +1064,13 @@ Image nemotronLayerImage(const GgufFile &file, const TargetGeometry &g,
       }
       b.floatTensor(p + "ffn_gate_inp.weight", experts, hidden);
       b.floatTensor(p + "exp_probs_b.bias", 1, experts);
-      b.quantized(p + "ffn_up_exps.weight", experts * width, latent);
-      b.quantized(p + "ffn_down_exps.weight", experts * latent, width);
+      if (g.streamExperts) {
+        b.streamedQuantized(p + "ffn_up_exps.weight", experts * width, latent);
+        b.streamedQuantized(p + "ffn_down_exps.weight", experts * latent, width);
+      } else {
+        b.quantized(p + "ffn_up_exps.weight", experts * width, latent);
+        b.quantized(p + "ffn_down_exps.weight", experts * latent, width);
+      }
       b.quantized(p + "ffn_up_shexp.weight", shared, hidden);
       b.quantized(p + "ffn_down_shexp.weight", hidden, shared);
       // The latent projections append to the MoE sections: the reader's
@@ -1085,6 +1278,188 @@ Image layerImage(const GgufFile &file, const TargetGeometry &g, std::vector<std:
   return b.finish();
 }
 
+// qwen4exp's metadata beyond the hybrid geometry: hyper-connections, the
+// QSA indexer, PLE and the per-layer compress ratios. The target layout is
+// the supported checkpoint shape; anything else is rejected before images
+// are planned.
+void requireQwen4Metadata(const GgufFile &file, const TargetGeometry &geometry,
+                          const std::string &arch) {
+  std::string mismatched;
+  const auto expect = [&](const char *key, uint64_t value) {
+    const std::optional<uint64_t> found = file.unsignedValue(arch + "." + key);
+    if (found != value)
+      mismatched += (mismatched.empty() ? "" : ", ") + std::string(key) + " " +
+                    (found ? std::to_string(*found) : "missing") + " (expected " +
+                    std::to_string(value) + ")";
+  };
+  const auto expectFloat = [&](const char *key, double value) {
+    const std::optional<double> found = file.floatValue(arch + "." + key);
+    if (found && std::abs(*found - value) <= value * 1e-6) return;
+    mismatched += (mismatched.empty() ? "" : ", ") + std::string(key) + " mismatch";
+  };
+  expect("block_count", geometry.layers);
+  expect("embedding_length", geometry.hiddenSize);
+  expect("attention.head_count", geometry.attentionWidth / geometry.attentionHeadDimension);
+  expect("attention.head_count_kv", geometry.attentionKvHeads);
+  expect("attention.key_length", geometry.attentionHeadDimension);
+  expect("attention.value_length", geometry.attentionHeadDimension);
+  expect("full_attention_interval", geometry.fullAttentionPeriod);
+  expect("ssm.conv_kernel", kGdnConvolutionTaps);
+  expect("ssm.group_count", geometry.gdnKeyHeads);
+  expect("ssm.time_step_rank", geometry.gdnValueHeads);
+  expect("ssm.state_size", geometry.gdnHeadDimension);
+  expect("ssm.inner_size", uint64_t{geometry.gdnValueHeads} * geometry.gdnHeadDimension);
+  expect("expert_count", geometry.experts);
+  expect("expert_used_count", geometry.expertsPerToken);
+  expect("expert_feed_forward_length", geometry.expertIntermediateSize);
+  expect("expert_shared_feed_forward_length", geometry.expertIntermediateSize);
+  expect("hyper_connection.count", geometry.hyperConnections);
+  expect("hyper_connection.low_rank", geometry.hyperRank);
+  expect("attention.indexer.head_count", geometry.indexerHeads);
+  expect("attention.indexer.key_length", geometry.indexerHeadDimension);
+  expect("attention.indexer.top_k", uint64_t{geometry.indexerTopBlocks} * geometry.indexerBlockTokens);
+  expect("ple.ngram_size", geometry.pleNgram);
+  expect("ple.heads_per_ngram", geometry.pleHeadsPerNgram);
+  expect("ple.conv_kernel", geometry.pleConvolutionTaps);
+  expect("embedding_length_per_layer_input", geometry.pleHeadDimension);
+  expectFloat("rope.freq_base", geometry.rotaryTheta);
+  expectFloat("attention.layer_norm_rms_epsilon", geometry.rmsEpsilon);
+  if (const auto ratios = file.numericArray(arch + ".attention.compress_ratios")) {
+    bool matches = ratios->size() >= geometry.layers;
+    for (uint32_t layer = 0; matches && layer < geometry.layers; ++layer)
+      matches = (*ratios)[layer] == (geometry.isFullAttentionLayer(layer) ? geometry.indexerBlockTokens : 0);
+    if (!matches) mismatched += (mismatched.empty() ? "" : ", ") + std::string("attention.compress_ratios");
+  } else {
+    mismatched += (mismatched.empty() ? "" : ", ") + std::string("attention.compress_ratios missing");
+  }
+  if (const auto layers = file.numericArray(arch + ".ple.layers")) {
+    if (layers->size() != 1 || (*layers)[0] != geometry.pleLayer)
+      mismatched += (mismatched.empty() ? "" : ", ") + std::string("ple.layers");
+  } else {
+    mismatched += (mismatched.empty() ? "" : ", ") + std::string("ple.layers missing");
+  }
+  if (!mismatched.empty()) throw GgufError("GGUF metadata does not match the target: " + mismatched);
+}
+
+// One hyper-connection mix in the order Qwen4Exp.cpp reads it: norm, down,
+// up, then (for the layer mixes) the injection rows. The projections run only
+// through the float-projection kernels, so their GGUF BF16 rows stay BF16.
+void qwen4HyperImage(Builder &b, const TargetGeometry &g, const std::string &stem,
+                     bool inject) {
+  const uint64_t streams = g.streamWidth();
+  b.floatNorm(stem + "_norm.weight", streams);
+  b.floatSegment(stem + "_down.weight", g.hyperRank, streams, FloatTensorLayout::NativeBF16);
+  b.floatSegment(stem + "_up.weight", streams, g.hyperRank, FloatTensorLayout::NativeBF16);
+  if (inject) b.float32Rows(stem + "_inject.weight", uint64_t{g.hyperConnections} * streams);
+}
+
+// The QSA indexer after a full-attention mixer. Its query/key projections run
+// through addGgufFloat, which handles BF16 rows exactly.
+void qwen4IndexerImage(Builder &b, const TargetGeometry &g, const std::string &p) {
+  b.floatSegment(p + "indexer.q_proj.weight", uint64_t{g.indexerHeads} * g.indexerHeadDimension,
+                 g.hiddenSize, FloatTensorLayout::NativeBF16);
+  b.floatSegment(p + "indexer.k_proj.weight", g.indexerHeadDimension, g.hiddenSize,
+                 FloatTensorLayout::NativeBF16);
+  b.floatNorm(p + "indexer.q_norm.weight", g.indexerHeadDimension);
+  b.floatNorm(p + "indexer.k_norm.weight", g.indexerHeadDimension);
+}
+
+// qwen4exp's mixer sections. GDN layers carry the fused qkv/gate tensors;
+// full-attention layers carry q/k/v and the gated query rows.
+void qwen4MixerImage(Builder &b, const TargetGeometry &g, const std::string &p,
+                     bool fullAttention) {
+  const uint64_t hidden = g.hiddenSize;
+  // readMixer's exact consumption order: the fused input projection's
+  // tensors consecutively (a norm between q and k would read as a segment
+  // descriptor), then the per-head norms, then the output projection. The
+  // GDN order is qkv/gate/alpha-beta, convolution, decay, time bias, mixer
+  // norm, output.
+  if (fullAttention) {
+    const uint64_t kvRows = uint64_t{g.attentionKvHeads} * g.attentionHeadDimension;
+    const uint64_t queryRows = uint64_t{g.attentionWidth} * (g.attentionQueryGate ? 2 : 1);
+    b.quantized(p + "attn_q.weight", queryRows, hidden);
+    b.quantized(p + "attn_k.weight", kvRows, hidden);
+    b.quantized(p + "attn_v.weight", kvRows, hidden);
+    b.floatNorm(p + "attn_q_norm.weight", g.attentionHeadDimension);
+    b.floatNorm(p + "attn_k_norm.weight", g.attentionHeadDimension);
+    b.quantized(p + "attn_output.weight", hidden, g.attentionWidth);
+    return;
+  }
+  // q and k occupy the first convolutionDimension - valueRows rows; the
+  // value rows behind them are llama.cpp's tiled value-head order, which the
+  // recurrent state and depthwise convolution read grouped by key head.
+  const uint64_t valueRows = uint64_t{g.gdnValueHeads} * g.gdnHeadDimension;
+  const uint64_t keyRows = g.convolutionDimension - valueRows;
+  const RowOrder valueOrder = b.grouped(keyRows, g.gdnHeadDimension);
+  b.quantized(p + "attn_qkv.weight", g.convolutionDimension, hidden, valueOrder);
+  b.quantized(p + "attn_gate.weight", valueRows, hidden, b.grouped(0, g.gdnHeadDimension));
+  b.alphaBeta(p + "ssm_beta.weight", p + "ssm_alpha.weight", FloatTensorLayout::NativeBF16);
+  b.convolution(p + "ssm_conv1d.weight", keyRows);
+  b.headVector(p + "ssm_a", Conversion::None);
+  b.headVector(p + "ssm_dt.bias", Conversion::NarrowToBfloat16);
+  b.floatNorm(p + "ssm_norm.weight", g.gdnHeadDimension);
+  b.quantized(p + "ssm_out.weight", hidden, valueRows);
+}
+
+// qwen4exp's MoE block in Qwen4Exp.cpp's section order. The routed experts
+// pad their logical 640-wide intermediate to the kernel/slab width (768 on
+// the supported target): gate/up pad rows expert by expert, down pads input
+// columns. The shared expert stays dense because it has no per-expert slab
+// stride.
+void qwen4MoeImage(Builder &b, const TargetGeometry &g, const std::string &p) {
+  const uint64_t experts = g.experts, width = g.expertIntermediateSize;
+  const uint64_t padded = g.packedExpertWidth ? g.packedExpertWidth : width;
+  const uint64_t hidden = g.hiddenSize;
+  // The router runs through addGgufFloat; its BF16 rows stay BF16.
+  b.floatSegment(p + "ffn_gate_inp.weight", experts, hidden, FloatTensorLayout::NativeBF16);
+  if (g.streamExperts) {
+    b.streamedPaddedExpertGateUp(p + "ffn_gate_exps.weight", experts, width, padded, hidden);
+    b.streamedPaddedExpertGateUp(p + "ffn_up_exps.weight", experts, width, padded, hidden);
+    b.streamedPaddedExpertDown(p + "ffn_down_exps.weight", experts, hidden, width, padded);
+  } else {
+    b.paddedExpertGateUp(p + "ffn_gate_exps.weight", experts, width, padded, hidden);
+    b.paddedExpertGateUp(p + "ffn_up_exps.weight", experts, width, padded, hidden);
+    b.paddedExpertDown(p + "ffn_down_exps.weight", experts, hidden, width, padded);
+  }
+  // The execution shape uses the padded expert width for the shared expert
+  // too: gate/up pad their tail rows, down their input columns. The padding
+  // is zero through the SwiGLU and keeps every kernel tile self-contained.
+  b.quantized(p + "ffn_gate_shexp.weight", padded, hidden);
+  b.quantized(p + "ffn_up_shexp.weight", padded, hidden);
+  b.paddedExpertDown(p + "ffn_down_shexp.weight", 1, hidden, width, padded);
+  // moe_route_select_f32 reads this vector through device const float *, not
+  // through a float-projection kernel, so it must stay widened F32.
+  b.floatSegment(p + "ffn_gate_inp_shexp.weight", 1, hidden, FloatTensorLayout::WidenedF32);
+}
+
+// The PLE projections/norms/convolution after the PLE layer's FFN. Both
+// projections run through ops::Linear's float kernels, so BF16 stays native.
+void qwen4PleImage(Builder &b, const TargetGeometry &g, const std::string &p) {
+  const uint64_t streams = g.streamWidth();
+  const uint64_t pleWidth = g.pleWidth();
+  b.floatSegment(p + "ple_key.weight", streams, pleWidth, FloatTensorLayout::NativeBF16);
+  b.floatSegment(p + "ple_value.weight", g.hiddenSize, pleWidth, FloatTensorLayout::NativeBF16);
+  b.floatNorm(p + "ple_norm_key.weight", streams);
+  b.floatNorm(p + "ple_norm_query.weight", streams);
+  b.floatNorm(p + "ple_norm_conv.weight", streams);
+  b.float32Rows(p + "ple_conv1d.weight", streams * g.pleConvolutionTaps);
+}
+
+// One qwen4exp layer in the exact order loadQwen4ExpWeights reads it.
+Image qwen4LayerImage(const GgufFile &file, const TargetGeometry &g,
+                      std::vector<std::string> &problems, uint32_t layer) {
+  Builder b(file, g, problems, "layer-" + std::to_string(layer) + ".bin", layer, 1);
+  const std::string p = prefix(layer);
+  const bool full = g.isFullAttentionLayer(layer);
+  qwen4HyperImage(b, g, p + "hc_attn", true);
+  qwen4MixerImage(b, g, p, full);
+  if (full) qwen4IndexerImage(b, g, p);
+  qwen4HyperImage(b, g, p + "hc_ffn", true);
+  qwen4MoeImage(b, g, p);
+  if (layer == g.pleLayer) qwen4PleImage(b, g, p);
+  return b.finish();
+}
+
 // A rotated GGUF (GgufRotation) must name exactly what the loader rotates:
 // every tensor the images of a dense target repack, whose segments read
 // H (D x) (ops::InputRotation) while float segments (F32 or BF16 alpha/beta)
@@ -1110,11 +1485,15 @@ void requireRotation(const GgufFile &file, const TargetGeometry &g, const std::v
 
 std::vector<Image> planImages(const GgufFile &file, const TargetGeometry &geometry) {
   requireMetadata(file, geometry);
+  const bool qwen4 = geometry.architecture() == "qwen4exp";
   std::vector<std::string> problems;
   std::vector<Image> images;
   for (uint32_t layer = 0; layer < geometry.layers; ++layer)
-    images.push_back(layerImage(file, geometry, problems, layer));
+    images.push_back(qwen4 ? qwen4LayerImage(file, geometry, problems, layer)
+                           : layerImage(file, geometry, problems, layer));
   Builder head(file, geometry, problems, "head.bin", geometry.layers, 2);
+  // qwen4exp's final hyper-connection replaces the output norm.
+  if (qwen4) qwen4HyperImage(head, geometry, "output_hc", false);
   // maxwell-moe's head image leads with the HC head — its fp32 mapping
   // projection (BF16 stored), base and scale — before the final norm.
   if (geometry.mhcHead) {
@@ -1126,10 +1505,11 @@ std::vector<Image> planImages(const GgufFile &file, const TargetGeometry &geomet
   // The LFM2 targets name their final norm token_embd_norm and tie their
   // output head to the token embedding; an lfm3 GGUF ties the head but
   // keeps the dense targets' output_norm name.
-  head.floatNorm(geometry.tiedOutput && geometry.architecture() != "lfm3"
-                     ? "token_embd_norm.weight"
-                     : "output_norm.weight",
-                 geometry.hiddenSize);
+  if (!qwen4)
+    head.floatNorm(geometry.tiedOutput && geometry.architecture() != "lfm3"
+                       ? "token_embd_norm.weight"
+                       : "output_norm.weight",
+                   geometry.hiddenSize);
   if (!geometry.tiedOutput && ggufHasTrellis(file) && ggufTrellisBandCount(file, "trellis.lm_head_bands")) {
     head.trellisHead(ggufTrellisBandCount(file, "trellis.lm_head_bands"),
                      paddedVocabularySize(geometry.vocabularySize), geometry.hiddenSize);
@@ -1141,6 +1521,12 @@ std::vector<Image> planImages(const GgufFile &file, const TargetGeometry &geomet
   Builder embedding(file, geometry, problems, "embedding.bin", geometry.vocabularySize, geometry.hiddenSize);
   embedding.embeddingRows("token_embd.weight");
   images.push_back(embedding.finish());
+  if (qwen4) {
+    const GgufTensor &tableTensor = file.require("per_layer_token_embd.weight");
+    Builder table(file, geometry, problems, "ple.bin", tableTensor.rows(), tableTensor.columns());
+    table.embeddingRowsShape("per_layer_token_embd.weight", tableTensor.rows(), tableTensor.columns());
+    images.push_back(table.finish());
+  }
   if (!problems.empty()) {
     std::string names;
     for (const std::string &problem : problems) names += (names.empty() ? "" : ", ") + problem;

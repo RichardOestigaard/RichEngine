@@ -14,28 +14,28 @@ namespace richengine::model {
 namespace {
 
 // The family's real DFlash2 draft — incoai/Qwen3.8-Flash-Next-DFlash2:
-// three sliding-attention layers over hidden 2560, the shared 32x8x128
-// head pattern (fused QKV 6144, attention 4096), intermediate 5120,
+// five sliding-attention layers over hidden 2560, the shared 32x8x128
+// head pattern (fused QKV 6144, attention 4096), intermediate 7680,
 // selector rank 256, block size 8 and a 640-wide dynamic convolution
 // (hidden/4), bound to DraftContextCore::Hidden2560's compiled
 // draft_conv_h2560 kernel. Its context projection reads the target
-// layers 3, 17, 31 and 47's stream-mean hidden captures — 4 x 2560 =
-// 10240 wide — which Qwen4Exp.cpp's capture path already produces.
+// layers 5, 15, 25, 35 and 45's stream-mean hidden captures —
+// 5 x 2560 = 12800 wide — which Qwen4Exp.cpp's capture path already produces.
 DFlashDraftLayout qwen4DraftLayout() {
   const TargetLayout target = qwen4ExpTargetLayout();
   DFlashDraftLayout layout;
   layout.kind = DraftKind::DFlashTwo;
-  layout.layers = 3;
+  layout.layers = 5;
   layout.hiddenSize = 2560;
   layout.vocabularySize = target.vocabularySize;
   layout.dynamicSize = 640;
   layout.qkvSize = 6144;
   layout.attentionSize = 4096;
-  layout.intermediateSize = 5120;
+  layout.intermediateSize = 7680;
   layout.selectorRank = 256;
   layout.kvHeads = 8;
   layout.attentionHeadDimension = 128;
-  layout.rotaryTheta = 1'000'000.0F;
+  layout.rotaryTheta = 10'000.0F;
   layout.blockSize = 8;
   layout.targetHiddenSize = target.capturedHiddenSize();
   layout.headCore = ops::DraftHeadCore::Q32K8D128;
@@ -85,9 +85,17 @@ ops::VisionLayout qwen4VisionLayout(uint32_t outputHiddenSize) {
 }
 
 ModelDescriptor qwen4ExpDescriptor(std::string name) {
-  return makeModelDescriptor(std::move(name), qwen4ExpTargetLayout(),
-                             qwen4DraftDefaults(),
-                             qwen4VisionLayout(qwen4ExpTargetLayout().hiddenSize));
+  ModelDescriptor descriptor =
+      makeModelDescriptor(std::move(name), qwen4ExpTargetLayout(),
+                          qwen4DraftDefaults(),
+                          qwen4VisionLayout(qwen4ExpTargetLayout().hiddenSize));
+  // Sustained 15G decode favored adaptive VerifyBudget row pricing over a
+  // hard confidence cut: the hard prune discarded correct low-confidence
+  // continuations on harder prompts. A 1.5 marginal-cost scale preserves the
+  // budget's prompt adaptivity while pricing expert rows closer to measured
+  // cost. Environment overrides remain authoritative.
+  descriptor.tuning.verifyCostScale = 1.5;
+  return descriptor;
 }
 
 // The registry's erased-signature entry for the qwen4exp target.

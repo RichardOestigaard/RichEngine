@@ -60,6 +60,270 @@ inline void project(device const bfloat *input, device const W *weights, device 
   out[1] = T(total.y);
 }
 
+// Decode's one-fragment form over one or more adjacent 8-column tiles. Every
+// simdgroup keeps its K partition of every tile, so a column's accumulation
+// and split reduction are the same ordered chain as project<..., Splits, 1>:
+// only the dispatch geometry changes. Wide expansions use ColumnTiles > 1 to
+// give a thread useful work and reuse its activation load; tall reductions use
+// LiveColumns < 8 to put more threadgroups on the same columns, at the matrix
+// unit's cost, where memory parallelism is the scarcer resource.
+template <typename T, typename W, uint Splits, uint ColumnTiles, uint LiveColumns>
+inline void project_m8(device const bfloat *input, device const W *weights, device T *output,
+                       GgufFloatParams p, uint2 tg, uint sg, uint lane,
+                       threadgroup float2 *parts) {
+  static_assert(LiveColumns <= 8, "an 8x8 matrix tile holds at most eight columns");
+  static_assert(LiveColumns == 8 || ColumnTiles == 1, "a partial matrix tile covers one column tile");
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  // A half-wide threadgroup still runs the 8-column matrix at its aligned
+  // base. Adjacent grid pairs split that tile in halves, so every global
+  // column keeps the same logical matrix column it has in the baseline tile.
+  // The host pitches grid.x by the live width, not by this aligned base.
+  const uint K = p.input_size,
+               column0 = LiveColumns == 8 ? tg.x * (8 * ColumnTiles) : (tg.x / 2) * 8;
+  const uint firstLive = LiveColumns == 8 ? 0 : (tg.x & 1) * LiveColumns;
+  const bool liveLane = LiveColumns == 8 || (l.fn >= firstLive && l.fn < firstLive + LiveColumns);
+  const uint live = min(8u, p.rows);
+  const uint steps = K / 8, first = sg * steps / Splits, last = (sg + 1) * steps / Splits;
+  float2 acc[ColumnTiles];
+#pragma unroll
+  for (uint tile = 0; tile < ColumnTiles; ++tile) acc[tile] = float2(0);
+  const uint row = l.fm;
+#pragma unroll(4)
+  for (uint step = first; step < last; ++step) {
+    const uint k = step * 8;
+    const float2 a = row < live
+        ? float2(*reinterpret_cast<device const bfloat2 *>(input + ulong(row) * K + k + l.fn))
+        : float2(0);
+#pragma unroll
+    for (uint tile = 0; tile < ColumnTiles; ++tile) {
+      const uint column = column0 + tile * 8 + l.fn;
+      // Dead columns of a half-wide tile clamp their address into the live
+      // half: even a speculated or predicated load stays inside the weights.
+      device const W *w = weights + ulong(liveLane ? column : column0 + tile * 8 + firstLive) * K + l.fm;
+      const float2 b = liveLane ? float2(w[k], w[K + k]) : float2(0);
+      sgmatrix::mma_acc<float>(acc[tile], a, b);
+    }
+  }
+#pragma unroll
+  for (uint tile = 0; tile < ColumnTiles; ++tile)
+    parts[(sg * ColumnTiles + tile) * 32 + lane] = acc[tile];
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  if (sg || row >= live || !liveLane) return;
+  for (uint tile = 0; tile < ColumnTiles; ++tile) {
+    float2 total = float2(0);
+    for (uint s = 0; s < Splits; ++s) total += parts[(s * ColumnTiles + tile) * 32 + lane];
+    device T *out = output + ulong(row) * p.out_stride + p.out_offset + column0 + tile * 8 + l.fn;
+    out[0] = T(total.x);
+    out[1] = T(total.y);
+  }
+}
+
+// Tiled-B forms. Their weights are repacked as [K tile][column tile][k row]
+// [column], so one 8x8 logical-B tile is 128 contiguous bytes. The direct
+// simdgroup load materializes exactly the same fragment as project()/project_m8:
+// B[k row fm][column fn] = W[column fn][k + fm]. Arithmetic, K partitioning
+// and split reduction are unchanged; only the weight-memory layout moves.
+template <typename T, uint Splits, uint Fragments>
+inline void project_tiled(device const bfloat *input, device const bfloat *weights, device T *output,
+                          constant GgufFloatParams &p, uint2 tg, uint sg, uint lane,
+                          threadgroup float2 *parts) {
+  static_assert(Splits >= Fragments, "simdgroup f reduces fragment f");
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint K = p.input_size, column = tg.x * 8 + l.fn, row0 = tg.y * (8 * Fragments);
+  const uint live = min(8 * Fragments, p.rows - row0);
+  const uint steps = K / 8, first = sg * steps / Splits, last = (sg + 1) * steps / Splits;
+  const uint columnTiles = p.output_size / 8;
+  float2 acc[Fragments];
+#pragma unroll
+  for (uint f = 0; f < Fragments; ++f) acc[f] = float2(0);
+#pragma unroll(4)
+  for (uint step = first; step < last; ++step) {
+    const uint k = step * 8;
+    simdgroup_matrix<bfloat, 8, 8> loaded;
+    simdgroup_load(loaded, weights + (ulong(step) * columnTiles + tg.x) * 64, 8, ulong2(0, 0), false);
+    const vec<bfloat, 2> bv = sgmatrix::te(loaded);
+    const float2 b = float2(bv[0], bv[1]);
+#pragma unroll
+    for (uint f = 0; f < Fragments; ++f) {
+      if (f * 8 >= live) break;
+      const uint row = f * 8 + l.fm;
+      const float2 a = row < live
+          ? float2(*reinterpret_cast<device const bfloat2 *>(input + ulong(row0 + row) * K + k + l.fn))
+          : float2(0);
+      sgmatrix::mma_acc<float>(acc[f], a, b);
+    }
+  }
+#pragma unroll
+  for (uint f = 0; f < Fragments; ++f) parts[(sg * Fragments + f) * 32 + lane] = acc[f];
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  const uint f = sg, row = f * 8 + l.fm;
+  if (f >= Fragments || row >= live) return;
+  float2 total = float2(0);
+  for (uint s = 0; s < Splits; ++s) total += parts[(s * Fragments + f) * 32 + lane];
+  device T *out = output + ulong(row0 + row) * p.out_stride + p.out_offset + column;
+  out[0] = T(total.x);
+  out[1] = T(total.y);
+}
+
+// Multi-column rows<=24 form. Each output keeps the same ordered K partition
+// and split reduction as project_tiled; grouping adjacent column tiles only
+// reuses the activation load and reduces dispatch overhead.
+template <typename T, uint ColumnTiles, uint Fragments, uint LiveColumns = 8>
+inline void project_rows_tiled(device const bfloat *input, device const bfloat *weights,
+                               device T *output, GgufFloatParams p, uint2 tg, uint sg,
+                               uint lane, threadgroup float2 *parts) {
+  static_assert(Fragments <= 3, "decode rows forms cover at most 24 rows");
+  static_assert(LiveColumns == 8 || ColumnTiles == 1,
+                "a partial matrix tile covers one column tile");
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint K = p.input_size,
+             column0 = LiveColumns == 8 ? tg.x * (8 * ColumnTiles) : (tg.x / 2) * 8;
+  const uint firstLive = LiveColumns == 8 ? 0 : (tg.x & 1) * LiveColumns;
+  const bool liveLane = LiveColumns == 8 ||
+                        (l.fn >= firstLive && l.fn < firstLive + LiveColumns);
+  const uint live = min(8 * Fragments, p.rows);
+  const uint steps = K / 8, first = sg * steps / 16, last = (sg + 1) * steps / 16;
+  const uint weightColumnTiles = p.output_size / 8;
+  float2 acc[ColumnTiles][Fragments];
+#pragma unroll
+  for (uint tile = 0; tile < ColumnTiles; ++tile)
+#pragma unroll
+    for (uint f = 0; f < Fragments; ++f) acc[tile][f] = float2(0);
+#pragma unroll(4)
+  for (uint step = first; step < last; ++step) {
+    const uint k = step * 8;
+    float2 a[Fragments];
+#pragma unroll
+    for (uint f = 0; f < Fragments; ++f) {
+      const uint row = f * 8 + l.fm;
+      a[f] = f * 8 < live && row < live
+          ? float2(*reinterpret_cast<device const bfloat2 *>(input + ulong(row) * K + k + l.fn))
+          : float2(0);
+    }
+#pragma unroll
+    for (uint tile = 0; tile < ColumnTiles; ++tile) {
+      simdgroup_matrix<bfloat, 8, 8> loaded;
+      simdgroup_load(loaded,
+                     weights + (ulong(step) * weightColumnTiles + column0 / 8 + tile) * 64,
+                     8, ulong2(0, 0), false);
+      const vec<bfloat, 2> bv = sgmatrix::te(loaded);
+      const float2 b = float2(bv[0], bv[1]);
+#pragma unroll
+      for (uint f = 0; f < Fragments; ++f) {
+        if (f * 8 >= live) break;
+        sgmatrix::mma_acc<float>(acc[tile][f], a[f], b);
+      }
+    }
+  }
+#pragma unroll
+  for (uint tile = 0; tile < ColumnTiles; ++tile)
+#pragma unroll
+    for (uint f = 0; f < Fragments; ++f)
+      parts[(sg * ColumnTiles * Fragments + tile * Fragments + f) * 32 + lane] = acc[tile][f];
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  const uint f = sg, row = f * 8 + l.fm;
+  if (f >= Fragments || row >= live || !liveLane) return;
+#pragma unroll
+  for (uint tile = 0; tile < ColumnTiles; ++tile) {
+    float2 total = float2(0);
+    for (uint s = 0; s < 16; ++s)
+      total += parts[(s * ColumnTiles * Fragments + tile * Fragments + f) * 32 + lane];
+    device T *out = output + ulong(row) * p.out_stride + p.out_offset + column0 + tile * 8 + l.fn;
+    out[0] = T(total.x);
+    out[1] = T(total.y);
+  }
+}
+
+template <typename T, uint ColumnTiles>
+inline void project_m8_tiled(device const bfloat *input, device const bfloat *weights, device T *output,
+                             GgufFloatParams p, uint2 tg, uint sg, uint lane,
+                             threadgroup float2 *parts) {
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint K = p.input_size, column0 = tg.x * (8 * ColumnTiles);
+  const uint live = min(8u, p.rows);
+  const uint steps = K / 8, first = sg * steps / 16, last = (sg + 1) * steps / 16;
+  const uint weightColumnTiles = p.output_size / 8;
+  float2 acc[ColumnTiles];
+#pragma unroll
+  for (uint tile = 0; tile < ColumnTiles; ++tile) acc[tile] = float2(0);
+  const uint row = l.fm;
+#pragma unroll(4)
+  for (uint step = first; step < last; ++step) {
+    const uint k = step * 8;
+    const float2 a = row < live
+        ? float2(*reinterpret_cast<device const bfloat2 *>(input + ulong(row) * K + k + l.fn))
+        : float2(0);
+#pragma unroll
+    for (uint tile = 0; tile < ColumnTiles; ++tile) {
+      simdgroup_matrix<bfloat, 8, 8> loaded;
+      simdgroup_load(loaded,
+                     weights + (ulong(step) * weightColumnTiles + column0 / 8 + tile) * 64,
+                     8, ulong2(0, 0), false);
+      const vec<bfloat, 2> bv = sgmatrix::te(loaded);
+      sgmatrix::mma_acc<float>(acc[tile], a, float2(bv[0], bv[1]));
+    }
+  }
+#pragma unroll
+  for (uint tile = 0; tile < ColumnTiles; ++tile)
+    parts[(sg * ColumnTiles + tile) * 32 + lane] = acc[tile];
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  if (sg || row >= live) return;
+  for (uint tile = 0; tile < ColumnTiles; ++tile) {
+    float2 total = float2(0);
+    for (uint s = 0; s < 16; ++s) total += parts[(s * ColumnTiles + tile) * 32 + lane];
+    device T *out = output + ulong(row) * p.out_stride + p.out_offset + column0 + tile * 8 + l.fn;
+    out[0] = T(total.x);
+    out[1] = T(total.y);
+  }
+}
+
+// Experimental one-fragment form whose weight tile uses Metal's transposed
+// simdgroup_load. GGUF stores W as [column][K], the transpose of the B[K,
+// column] fragment the MMA consumes. The cooperative load preserves that
+// logical fragment exactly: after conversion to fp32 every MMA receives the
+// same two elements, in the same K-step order, as project_m8's scalar loads.
+// Only the memory instruction sequence changes. LiveColumns is fixed at eight
+// because the builtin always materializes the whole aligned tile.
+template <typename T, uint ColumnTiles>
+inline void project_m8_sgload(device const bfloat *input, device const bfloat *weights, device T *output,
+                              GgufFloatParams p, uint2 tg, uint sg, uint lane,
+                              threadgroup float2 *parts) {
+  const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const uint K = p.input_size, column0 = tg.x * (8 * ColumnTiles);
+  const uint live = min(8u, p.rows);
+  const uint steps = K / 8, first = sg * steps / 16, last = (sg + 1) * steps / 16;
+  float2 acc[ColumnTiles];
+#pragma unroll
+  for (uint tile = 0; tile < ColumnTiles; ++tile) acc[tile] = float2(0);
+  const uint row = l.fm;
+#pragma unroll(2)
+  for (uint step = first; step < last; ++step) {
+    const uint k = step * 8;
+    const float2 a = row < live
+        ? float2(*reinterpret_cast<device const bfloat2 *>(input + ulong(row) * K + k + l.fn))
+        : float2(0);
+#pragma unroll
+    for (uint tile = 0; tile < ColumnTiles; ++tile) {
+      simdgroup_matrix<bfloat, 8, 8> loaded;
+      simdgroup_load(loaded, weights + ulong(column0 + tile * 8) * K + k, K, ulong2(0, 0), true);
+      const vec<bfloat, 2> bv = sgmatrix::te(loaded);
+      sgmatrix::mma_acc<float>(acc[tile], a, float2(bv[0], bv[1]));
+    }
+  }
+#pragma unroll
+  for (uint tile = 0; tile < ColumnTiles; ++tile)
+    parts[(sg * ColumnTiles + tile) * 32 + lane] = acc[tile];
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  if (sg || row >= live) return;
+  for (uint tile = 0; tile < ColumnTiles; ++tile) {
+    float2 total = float2(0);
+    for (uint s = 0; s < 16; ++s) total += parts[(s * ColumnTiles + tile) * 32 + lane];
+    device T *out = output + ulong(row) * p.out_stride + p.out_offset + column0 + tile * 8 + l.fn;
+    out[0] = T(total.x);
+    out[1] = T(total.y);
+  }
+}
+
 } // namespace gguf_float
 
 // Grid (output_size / 8, ceil(rows / (8 Fragments))), 32 threads per K split.
@@ -78,7 +342,166 @@ GGUF_FLOAT_KERNEL(gguf_float_wbf16_f32, float, bfloat, 16, 4)
 GGUF_FLOAT_KERNEL(gguf_float_wbf16_bf16_s8, bfloat, bfloat, 8, 4)
 GGUF_FLOAT_KERNEL(gguf_float_wbf16_bf16_s4, bfloat, bfloat, 4, 4)
 GGUF_FLOAT_KERNEL(gguf_float_wbf16_bf16_m8, bfloat, bfloat, 16, 1)
+GGUF_FLOAT_KERNEL(gguf_float_bf16_m8, bfloat, float, 16, 1)
+GGUF_FLOAT_KERNEL(gguf_float_f32_m8, float, float, 16, 1)
+GGUF_FLOAT_KERNEL(gguf_float_wbf16_f32_m8, float, bfloat, 16, 1)
+GGUF_FLOAT_KERNEL(gguf_float_wbf16_bf16_m16, bfloat, bfloat, 16, 2)
+GGUF_FLOAT_KERNEL(gguf_float_bf16_m16, bfloat, float, 16, 2)
+GGUF_FLOAT_KERNEL(gguf_float_f32_m16, float, float, 16, 2)
+GGUF_FLOAT_KERNEL(gguf_float_wbf16_f32_m16, float, bfloat, 16, 2)
+GGUF_FLOAT_KERNEL(gguf_float_wbf16_bf16_m24, bfloat, bfloat, 16, 3)
+GGUF_FLOAT_KERNEL(gguf_float_bf16_m24, bfloat, float, 16, 3)
+GGUF_FLOAT_KERNEL(gguf_float_f32_m24, float, float, 16, 3)
+GGUF_FLOAT_KERNEL(gguf_float_wbf16_f32_m24, float, bfloat, 16, 3)
 #undef GGUF_FLOAT_KERNEL
+
+// Shape-specialized decode forms of the BF16-in/BF16-out projection. Rows <=
+// 8; the wide form takes output_size in whole 32-column threadgroup tiles,
+// the tall form in whole 4-column tiles (ops/LinearGguf.cpp gates both).
+#define GGUF_FLOAT_M8_TILES_KERNEL(Name, T, W, ColumnTiles, LiveColumns)                                      \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const W *weights [[buffer(1)]],            \
+                   device T *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],                  \
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],      \
+                   uint lane [[thread_index_in_simdgroup]]) {                                                  \
+    threadgroup float2 parts[16 * ColumnTiles * 32];                                                           \
+    gguf_float::project_m8<T, W, 16, ColumnTiles, LiveColumns>(input, weights, output, p, tg, sg,              \
+                                                               lane, parts);                                   \
+  }
+GGUF_FLOAT_M8_TILES_KERNEL(gguf_float_wbf16_bf16_w4m8, bfloat, bfloat, 1, 4)
+GGUF_FLOAT_M8_TILES_KERNEL(gguf_float_wbf16_bf16_w16m8, bfloat, bfloat, 2, 8)
+GGUF_FLOAT_M8_TILES_KERNEL(gguf_float_wbf16_bf16_w32m8, bfloat, bfloat, 4, 8)
+GGUF_FLOAT_M8_TILES_KERNEL(gguf_float_bf16_w16m8, bfloat, float, 2, 8)
+GGUF_FLOAT_M8_TILES_KERNEL(gguf_float_f32_w16m8, float, float, 2, 8)
+GGUF_FLOAT_M8_TILES_KERNEL(gguf_float_wbf16_f32_w16m8, float, bfloat, 2, 8)
+#undef GGUF_FLOAT_M8_TILES_KERNEL
+
+// Contiguous-tile forms for segments repacked as kBfloat16Tiled8x8.
+#define GGUF_FLOAT_TILED_KERNEL(Name, T, Splits, Fragments)                                                  \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const bfloat *weights [[buffer(1)]],     \
+                   device T *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],                \
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],    \
+                   uint lane [[thread_index_in_simdgroup]]) {                                                \
+    threadgroup float2 parts[Splits * Fragments * 32];                                                       \
+    gguf_float::project_tiled<T, Splits, Fragments>(input, weights, output, p, tg, sg, lane, parts);         \
+  }
+GGUF_FLOAT_TILED_KERNEL(gguf_float_wbf16t_bf16, bfloat, 16, 4)
+GGUF_FLOAT_TILED_KERNEL(gguf_float_wbf16t_f32, float, 16, 4)
+#undef GGUF_FLOAT_TILED_KERNEL
+
+#define GGUF_FLOAT_TILED_M8_KERNEL(Name, T, ColumnTiles)                                                     \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const bfloat *weights [[buffer(1)]],     \
+                   device T *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],                \
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],    \
+                   uint lane [[thread_index_in_simdgroup]]) {                                                \
+    threadgroup float2 parts[16 * ColumnTiles * 32];                                                         \
+    gguf_float::project_m8_tiled<T, ColumnTiles>(input, weights, output, p, tg, sg, lane, parts);            \
+  }
+GGUF_FLOAT_TILED_M8_KERNEL(gguf_float_wbf16t_bf16_m8, bfloat, 1)
+GGUF_FLOAT_TILED_M8_KERNEL(gguf_float_wbf16t_f32_m8, float, 1)
+GGUF_FLOAT_TILED_M8_KERNEL(gguf_float_wbf16t_bf16_w16m8, bfloat, 2)
+GGUF_FLOAT_TILED_M8_KERNEL(gguf_float_wbf16t_f32_w16m8, float, 2)
+#undef GGUF_FLOAT_TILED_M8_KERNEL
+
+// Rows 9-24 use the same contiguous-tile loads and split-reduction order as
+// the four-fragment form, but omit statically dead row fragments. Decode
+// verify batches commonly land here; the generic four-fragment kernel remains
+// the fallback for larger row counts.
+#define GGUF_FLOAT_TILED_ROWS_KERNEL(Name, T, Fragments)                                                   \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const bfloat *weights [[buffer(1)]],   \
+                   device T *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],              \
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],  \
+                   uint lane [[thread_index_in_simdgroup]]) {                                              \
+    threadgroup float2 parts[16 * Fragments * 32];                                                         \
+    gguf_float::project_tiled<T, 16, Fragments>(input, weights, output, p, tg, sg, lane, parts);           \
+  }
+GGUF_FLOAT_TILED_ROWS_KERNEL(gguf_float_wbf16t_bf16_m16, bfloat, 2)
+GGUF_FLOAT_TILED_ROWS_KERNEL(gguf_float_wbf16t_f32_m16, float, 2)
+GGUF_FLOAT_TILED_ROWS_KERNEL(gguf_float_wbf16t_bf16_m24, bfloat, 3)
+GGUF_FLOAT_TILED_ROWS_KERNEL(gguf_float_wbf16t_f32_m24, float, 3)
+#undef GGUF_FLOAT_TILED_ROWS_KERNEL
+
+#define GGUF_FLOAT_TILED_ROWS_WIDE_KERNEL(Name, T, ColumnTiles, Fragments)                                \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const bfloat *weights [[buffer(1)]],   \
+                   device T *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],              \
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],  \
+                   uint lane [[thread_index_in_simdgroup]]) {                                              \
+    threadgroup float2 parts[16 * ColumnTiles * Fragments * 32];                                           \
+    gguf_float::project_rows_tiled<T, ColumnTiles, Fragments>(input, weights, output, p, tg, sg, lane,     \
+                                                              parts);                                      \
+  }
+GGUF_FLOAT_TILED_ROWS_WIDE_KERNEL(gguf_float_wbf16t_bf16_w16m16, bfloat, 2, 2)
+GGUF_FLOAT_TILED_ROWS_WIDE_KERNEL(gguf_float_wbf16t_f32_w16m16, float, 2, 2)
+GGUF_FLOAT_TILED_ROWS_WIDE_KERNEL(gguf_float_wbf16t_bf16_w16m24, bfloat, 2, 3)
+GGUF_FLOAT_TILED_ROWS_WIDE_KERNEL(gguf_float_wbf16t_f32_w16m24, float, 2, 3)
+GGUF_FLOAT_TILED_ROWS_WIDE_KERNEL(gguf_float_wbf16t_bf16_w32m16, bfloat, 4, 2)
+GGUF_FLOAT_TILED_ROWS_WIDE_KERNEL(gguf_float_wbf16t_f32_w32m16, float, 4, 2)
+#undef GGUF_FLOAT_TILED_ROWS_WIDE_KERNEL
+
+// Experimental tall-reduction half-width tiled form. Adjacent grid pairs
+// duplicate the same aligned 8-column weight tile and publish disjoint halves;
+// every live output keeps the baseline K partition and reduction order while
+// narrow projections get twice as many threadgroups.
+#define GGUF_FLOAT_TILED_ROWS_HALF_KERNEL(Name, T, Fragments)                              \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const bfloat *weights [[buffer(1)]],   \
+                   device T *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],              \
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],  \
+                   uint lane [[thread_index_in_simdgroup]]) {                                              \
+    threadgroup float2 parts[16 * Fragments * 32];                                                         \
+    gguf_float::project_rows_tiled<T, 1, Fragments, 4>(input, weights, output, p, tg, sg, lane, parts);    \
+  }
+GGUF_FLOAT_TILED_ROWS_HALF_KERNEL(gguf_float_wbf16t_bf16_w4m16, bfloat, 2)
+GGUF_FLOAT_TILED_ROWS_HALF_KERNEL(gguf_float_wbf16t_f32_w4m16, float, 2)
+#undef GGUF_FLOAT_TILED_ROWS_HALF_KERNEL
+
+// Opt-in transposed-load probes in the same width-8 and width-16 geometries.
+#define GGUF_FLOAT_M8_SGLOAD_KERNEL(Name, T, ColumnTiles)                                                     \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const bfloat *weights [[buffer(1)]],       \
+                   device T *output [[buffer(2)]], constant GgufFloatParams &p [[buffer(3)]],                  \
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],      \
+                   uint lane [[thread_index_in_simdgroup]]) {                                                  \
+    threadgroup float2 parts[16 * ColumnTiles * 32];                                                           \
+    gguf_float::project_m8_sgload<T, ColumnTiles>(input, weights, output, p, tg, sg, lane, parts);             \
+  }
+GGUF_FLOAT_M8_SGLOAD_KERNEL(gguf_float_wbf16_bf16_sgl_m8, bfloat, 1)
+GGUF_FLOAT_M8_SGLOAD_KERNEL(gguf_float_wbf16_bf16_sgl_w16m8, bfloat, 2)
+GGUF_FLOAT_M8_SGLOAD_KERNEL(gguf_float_wbf16_f32_sgl_m8, float, 1)
+GGUF_FLOAT_M8_SGLOAD_KERNEL(gguf_float_wbf16_f32_sgl_w16m8, float, 2)
+#undef GGUF_FLOAT_M8_SGLOAD_KERNEL
+
+// Two independent projections of one input in one dispatch. Every
+// threadgroup reconstructs the scalar parameters and natural width-8 or
+// width-16 tile geometry of the unpaired projection it belongs to, so the MMA
+// chain, memory parallelism and split reduction are bitwise/structurally the
+// same; only dispatch count changes.
+template <typename T>
+inline void pair_m8(device const bfloat *input, device const bfloat *weights0, device T *output0,
+                    device const bfloat *weights1, device T *output1, constant GgufFloatPairParams &p,
+                    uint2 tg, uint sg, uint lane, threadgroup float2 *parts) {
+  const uint tiles0 = p.output_size[0] / p.tile_cols[0];
+  const bool second = tg.x >= tiles0;
+  const uint slot = second ? 1 : 0;
+  GgufFloatParams one{p.rows, p.input_size, p.output_size[slot], p.out_stride[slot], p.out_offset[slot]};
+  uint2 local = tg;
+  local.x -= second ? tiles0 : 0;
+  device const bfloat *weights = second ? weights1 : weights0;
+  device T *output = second ? output1 : output0;
+  if (p.tile_cols[slot] == 8)
+    gguf_float::project_m8<T, bfloat, 16, 1, 8>(input, weights, output, one, local, sg, lane, parts);
+  else
+    gguf_float::project_m8<T, bfloat, 16, 2, 8>(input, weights, output, one, local, sg, lane, parts);
+}
+#define GGUF_FLOAT_PAIR_KERNEL(Name, T)                                                                         \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const bfloat *weights0 [[buffer(1)]],      \
+                   device T *output0 [[buffer(2)]], device const bfloat *weights1 [[buffer(3)]],               \
+                   device T *output1 [[buffer(4)]], constant GgufFloatPairParams &p [[buffer(5)]],             \
+                   uint2 tg [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]],      \
+                   uint lane [[thread_index_in_simdgroup]]) {                                                  \
+    threadgroup float2 parts[16 * 2 * 32];                                                                      \
+    pair_m8<T>(input, weights0, output0, weights1, output1, p, tg, sg, lane, parts);                           \
+  }
+GGUF_FLOAT_PAIR_KERNEL(gguf_float_pair_wbf16_bf16_m8, bfloat)
+GGUF_FLOAT_PAIR_KERNEL(gguf_float_pair_wbf16_f32_m8, float)
+#undef GGUF_FLOAT_PAIR_KERNEL
 
 // The same projections on the neural accelerator (ops::FloatTile::NeuralAccelerator), whose matmul takes bf16
 // operands: each F32 weight is split into three bf16 parts, its leading 8 significant bits, the next 8 and the last 8,

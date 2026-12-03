@@ -15,6 +15,7 @@
 #include "model/WeightStore.hpp"
 #include "ops/DraftSelector.hpp"
 #include "ops/Embedding.hpp"
+#include "ops/LaneBindings.hpp"
 #include "ops/RowCopy.hpp"
 #include "ops/KernelNames.hpp"
 
@@ -140,6 +141,7 @@ void MaxwellMtpDraft::addDecode(
     metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
     const ops::Projection &vocabularyProjection,
     std::span<const uint32_t> cacheLengths,
+    const metal::MetalBuffer & /*devicePack*/,
     std::span<const uint32_t> passLimits) const {
   const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
   const DFlashDraftLayout &layout = weights_.layout;
@@ -262,10 +264,12 @@ void MaxwellMtpDraft::addDecode(
                                  kHidden, 1);
       if (!pass) {
         // Source 1 reads the lane's anchor row — every row is the a0
-        // slot on a one-row dispatch, so the anchor binds four times.
-        graph.add("mtp_ehtoken",
-                  {eh, embedNormed, weights_.hnorm.buffer, anchor, anchor,
-                   anchor, anchor, eh},
+        // slot on a one-row dispatch, so the anchor binds every lane slot.
+        metal::BufferList ehBindings = {eh, embedNormed,
+                                                      weights_.hnorm.buffer};
+        ops::appendLaneRepeat(ehBindings, anchor);
+        ehBindings.push_back(eh);
+        graph.add("mtp_ehtoken", ehBindings,
                   MtpEhTokenParams{kHidden, kStreams, 1, 1, 0},
                   {1, kStreams, 1}, {1024, 1, 1});
       } else {
@@ -332,27 +336,21 @@ void MaxwellMtpDraft::addDecode(
       kv.posStride = stride;
       kv.pass = pass;
       kv.rmsEps = weights_.queryNorm.rmsEpsilon;
-      graph.add("mtp_kv_store",
-                {queries, keys, values, weights_.queryNorm.buffer,
-                 weights_.keyNorm.buffer, positions, positions, queries,
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentValues[0][lane],
-                 buffers.persistentValues[0][lane],
-                 buffers.persistentValues[0][lane],
-                 buffers.persistentValues[0][lane]},
+      // One lane's ring rows per dispatch: the batch index never leaves
+      // zero, so its key and value rings repeat across every lane slot.
+      metal::BufferList kvBindings =
+          {queries, keys, values, weights_.queryNorm.buffer,
+           weights_.keyNorm.buffer, positions, positions, queries};
+      ops::appendLaneRepeat(kvBindings, buffers.persistentKeys[0][lane]);
+      ops::appendLaneRepeat(kvBindings, buffers.persistentValues[0][lane]);
+      graph.add("mtp_kv_store", kvBindings,
                 kv, {1, uint32_t{kv.heads + kv.kvHeads}, 1}, {32, 1, 1});
-      graph.add("mtp_attention",
-                {queries, buffers.persistentKeys[0][lane],
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentKeys[0][lane],
-                 buffers.persistentValues[0][lane],
-                 buffers.persistentValues[0][lane],
-                 buffers.persistentValues[0][lane],
-                 buffers.persistentValues[0][lane], positions, attention},
+      metal::BufferList attentionBindings = {queries};
+      ops::appendLaneRepeat(attentionBindings, buffers.persistentKeys[0][lane]);
+      ops::appendLaneRepeat(attentionBindings, buffers.persistentValues[0][lane]);
+      attentionBindings.insert(attentionBindings.end(),
+                               {positions, attention});
+      graph.add("mtp_attention", attentionBindings,
                 MtpAttentionParams{1, kv.heads, kv.kvHeads, kv.headDim,
                                    ring, stride, pass},
                 {1, kv.heads, 1}, {32, 1, 1});
@@ -494,15 +492,18 @@ void MaxwellMtpDraft::addContextCommit(
                       buffers.mtp.embed, rows);
   ops::Normalization::addRms(graph, buffers.mtp.embed, weights_.enorm,
                              buffers.mtp.embedNormed, kHidden, rows);
-  // Anchors for lanes beyond the batch alias lane 0: the kernel only
+  // Anchors for lanes beyond the batch pad lane 0's: the kernel only
   // reads a row's own lane, so the extra bindings are never touched.
-  const auto anchor = [&](uint32_t lane) {
-    return buffers.mtpAnchors[std::min(lane, lanes - 1)];
-  };
-  graph.add("mtp_ehtoken",
-            {buffers.capturedTargetHidden, buffers.mtp.embedNormed,
-             weights_.hnorm.buffer, anchor(0), anchor(1), anchor(2),
-             anchor(3), buffers.mtp.eh},
+  std::vector<metal::MetalBuffer> liveAnchors;
+  liveAnchors.reserve(lanes);
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    liveAnchors.push_back(buffers.mtpAnchors[lane]);
+  metal::BufferList ehBindings =
+      {buffers.capturedTargetHidden, buffers.mtp.embedNormed,
+       weights_.hnorm.buffer};
+  ops::appendLaneBindings(ehBindings, liveAnchors);
+  ehBindings.push_back(buffers.mtp.eh);
+  graph.add("mtp_ehtoken", ehBindings,
             MtpEhTokenParams{kHidden, kStreams, rows, 0, 0},
             {rows, kStreams, 1}, {1024, 1, 1});
   // The eh rows are stream-expanded — each verify row's four [e|h]
@@ -567,21 +568,21 @@ void MaxwellMtpDraft::addContextCommit(
   kv.stride = stride;
   kv.rmsEps = weights_.keyNorm.rmsEpsilon;
   std::copy_n(startPositions.begin(), lanes, kv.startPositions);
-  graph.add("mtp_kv_store",
-            {buffers.mtp.keys, buffers.mtp.keys, buffers.mtp.values,
-             weights_.queryNorm.buffer, weights_.keyNorm.buffer,
-             buffers.retainedCounts, buffers.retainedCounts,
-             buffers.mtp.keys,
-             buffers.persistentKeys[0][0], buffers.persistentKeys[0][1],
-             buffers.persistentKeys[0][2], buffers.persistentKeys[0][3],
-             buffers.persistentValues[0][0], buffers.persistentValues[0][1],
-             buffers.persistentValues[0][2], buffers.persistentValues[0][3]},
+  metal::BufferList kvBindings =
+      {buffers.mtp.keys, buffers.mtp.keys, buffers.mtp.values,
+       weights_.queryNorm.buffer, weights_.keyNorm.buffer,
+       buffers.retainedCounts, buffers.retainedCounts,
+       buffers.mtp.keys};
+  ops::appendLaneBindings(kvBindings, buffers.persistentKeys[0]);
+  ops::appendLaneBindings(kvBindings, buffers.persistentValues[0]);
+  graph.add("mtp_kv_store", kvBindings,
             kv, {rows, uint32_t{kv.kvHeads}, 1}, {32, 1, 1});
   // The pass-0 anchor of the next decode: each lane's last retained
   // capture row.
-  graph.add("mtp_anchor_commit",
-            {buffers.capturedTargetHidden, buffers.retainedCounts,
-             anchor(0), anchor(1), anchor(2), anchor(3)},
+  metal::BufferList anchorBindings =
+      {buffers.capturedTargetHidden, buffers.retainedCounts};
+  ops::appendLaneBindings(anchorBindings, liveAnchors);
+  graph.add("mtp_anchor_commit", anchorBindings,
             MtpAnchorParams{kStreams * kHidden, stride, lanes},
             {lanes, 1, 1}, {256, 1, 1});
 }
@@ -619,9 +620,11 @@ void MaxwellMtpDraft::addContextPrefill(
           buffers.capturedTargetHidden,
           uint64_t{rowBase} * kStreams * kHidden * sizeof(uint16_t),
           uint64_t{rows} * kStreams * kHidden * sizeof(uint16_t));
-      graph.add("mtp_ehtoken",
-                {captured, buffers.mtp.embedNormed, weights_.hnorm.buffer,
-                 captured, captured, captured, captured, buffers.mtp.eh},
+      metal::BufferList ehBindings =
+          {captured, buffers.mtp.embedNormed, weights_.hnorm.buffer};
+      ops::appendLaneRepeat(ehBindings, captured);
+      ehBindings.push_back(buffers.mtp.eh);
+      graph.add("mtp_ehtoken", ehBindings,
                 MtpEhTokenParams{kHidden, kStreams, rows, 0, 0},
                 {rows, kStreams, 1}, {1024, 1, 1});
       linear.addPrefill(graph, buffers.mtp.eh, weights_.ehProjection,

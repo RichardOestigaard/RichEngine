@@ -1,6 +1,6 @@
 #include "Linear.hpp"
 #include "Tuning.hpp"
-#include "model/ModelPolicy.hpp"
+#include "ModelPolicy.hpp"
 #include "ops/DeviceTuning.hpp"
 #include "ops/KernelNames.hpp"
 
@@ -999,12 +999,19 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
   plan.packedInput_ = plan.packs_ &&
                       (w.phase == LinearPhase::Decode || w.rows <= 32) &&
                       singleTensor(&p) && singleTensor(gate);
+  for (const Projection *q : projections) {
+    if (!q || q->layout() != WeightLayout::Block32) continue;
+    for (const QuantizedSegment &segment : q->blocks().segments) plan.oqi4b_ |= segment.oqi4b;
+  }
   return plan;
 }
 
 LinearPlan Linear::decodePlan(const Projection &p, uint32_t lanes, LinearEpilogue epilogue,
                               const Projection *gate, uint32_t verifyRows) const {
-  if (!verifyRows || verifyRows > RICHENGINE_TARGET_VERIFY_ROWS)
+  if (!verifyRows || verifyRows > RICHENGINE_TREE_VERIFY_NODES ||
+      uint64_t{lanes} * verifyRows >
+          uint64_t{RICHENGINE_MAXIMUM_BATCH_WIDTH} *
+              RICHENGINE_TARGET_VERIFY_ROWS)
     throw std::invalid_argument("invalid decode lane row stride");
   LinearWorkload w{LinearMatrix{p.outputSize, p.inputSize},
                    lanes * verifyRows, LinearPhase::Decode, epilogue};
@@ -1032,6 +1039,11 @@ LinearScratchSize Linear::decodeScratchSize(ProjectionShape shape) const {
       w.weightLayout = shape.layout;
       bound.include(shape.layout == WeightLayout::Block32 ? ggufDecodeScratchSize(w) : plan(w).scratchSize());
     }
+  if (shape.oqi4b) {
+    LinearScratchSize correction{};
+    correction.input = uint64_t{kMaximumDecodeTileRows} * (shape.inputSize / 64) * sizeof(float);
+    bound.include(correction);
+  }
   // Decode plans store at most every lane's rows.
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, kMaximumDecodeTileRows);
   if (shape.trellis) {
@@ -1064,6 +1076,11 @@ LinearScratchSize Linear::prefillScratchSize(ProjectionShape shape) const {
       bound.include(plan({{shape.outputSize, shape.inputSize}, RICHENGINE_PREFILL_TOKEN_BUDGET,
                           LinearPhase::Prefill, epilogue, shape.layout})
                         .scratchSize());
+  if (shape.oqi4b) {
+    LinearScratchSize correction{};
+    correction.input = uint64_t{RICHENGINE_PREFILL_TOKEN_BUDGET} * (shape.inputSize / 64) * sizeof(float);
+    bound.include(correction);
+  }
   // Every prefill plan stores at most the token budget.
   static_assert(RICHENGINE_PREFILL_TOKEN_BUDGET % GGUF_PREFILL_ROWS == 0, "the prefill tiles cover the budget exactly");
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, RICHENGINE_PREFILL_TOKEN_BUDGET);
@@ -1122,7 +1139,8 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
                      (w.phase == LinearPhase::Decode &&
                       tuning().ggufDecodeGpuSpans);
     gpu ? graph.beginGpuSpan() : graph.suspendBakedSpan();
-    addGguf(graph, b, p, selected, gate);
+    bool ggufInt8Input = false;
+    addGguf(graph, b, p, selected, gate, &ggufInt8Input);
     gpu ? graph.endGpuSpan() : graph.resumeBakedSpan();
     // Only quantized segments run the plan's tile: float segments alone
     // leave the scratch table as it was.
@@ -1134,6 +1152,17 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
     // holds H (D input), which another projection of the same input and
     // signs reuses.
     if (p.rotation) return tiled ? PreparedInput{b.input, LinearInput::Rotated, p.rotation.signs} : PreparedInput{};
+    // The GGUF prefill int8 operand lives outside the table scratch. Its
+    // quantization is a pure function of the source rows, so the up pass of
+    // a gate/up pair reuses the gate pass's operand unchanged.
+    if (ggufInt8Input) return {b.input, LinearInput::GgufInt8};
+    // oQ-i4b reuses scratch.input for its per-group activation sums. That
+    // deliberately destroys any Table16/Table64 preparation a preceding
+    // projection left there, so the prepared-input cookie cannot survive a
+    // direct-oQ dispatch even though the direct kernels read plain rows.
+    const bool clobbersPreparedInput =
+        std::any_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.oqi4b; });
+    if (clobbersPreparedInput) return {};
     return tiled && selected.input() != LinearInput::Plain ? PreparedInput{b.input, selected.input()} : b.prepared;
   }
   requireAffineProjection(p, w.matrix);
@@ -1177,7 +1206,9 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
                       Q4Params{n, k}, 9,
                       {rows / kAffinePrefillTileRows, n / 256, 1},
                       {256, 1, 1});
-    return b.prepared;
+    // The affine and GGUF int8 operands share these buffers in different
+    // layouts; this pass destroys a GGUF operand cookie, but no table cookie.
+    return b.prepared.layout == LinearInput::GgufInt8 ? PreparedInput{} : b.prepared;
   }
   if (selected.usesSimdgroup()) {
     const bool paired = b.prepared.layout == LinearInput::Table64Paired &&
@@ -1195,7 +1226,7 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
                    "paired sums");
     }
     const AffineWeights &first = gate ? gate->affine() : weights;
-    std::vector<metal::MetalBuffer> bindings{b.scratch.input, first.weights, first.scales, first.biases,
+    metal::BufferList bindings{b.scratch.input, first.weights, first.scales, first.biases,
                                              b.output,
                                              paired ? b.scratch.intermediate : b.scratch.sums,
                                              b.scratch.partials, b.scratch.counters};
@@ -1229,12 +1260,12 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
       } else if (config.splits > 1) {
         // The K-split kernels take the split's partials and counters after
         // the epilogue buffers and dispatch one split column per z.
-        std::vector<metal::MetalBuffer> buffers(bindings);
+        metal::BufferList buffers(bindings);
         buffers.insert(buffers.end(), {b.scratch.partials, b.scratch.counters});
         graph.add(std::string(name), std::move(buffers), Q4Params{n, k},
                   {rowTiles, colTiles, config.splits}, threads);
       } else if (config.groups) {
-        graph.add(std::string(name), std::vector<metal::MetalBuffer>(bindings),
+        graph.add(std::string(name), metal::BufferList(bindings),
                   Q4PersistentParams{n, k, config.groups}, {rowTiles, config.groups, 1}, threads);
       } else {
         graph.add(std::string(name), bindings, Q4Params{n, k}, {rowTiles, colTiles, 1}, threads);
@@ -1243,7 +1274,7 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
       // Split128 binds its partials and counters after the sequential
       // kernel's buffers; every other decode tile runs one K split.
       const LinearConfig config = selected.configuration();
-      std::vector<metal::MetalBuffer> buffers(bindings);
+      metal::BufferList buffers(bindings);
       if (config.tile == LinearTile::Split128)
         buffers.insert(buffers.end(), {b.scratch.partials, b.scratch.counters});
       const std::string kernel = kernelInstance(name, selected.destination());

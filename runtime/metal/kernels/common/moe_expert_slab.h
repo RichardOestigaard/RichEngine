@@ -132,32 +132,55 @@ inline MoeGgufSegment moe_gguf_segment(uint expert, constant MoeGgufExpertParams
 // resident segment's, so the same tile math applies with `local` for
 // `expert`. The shared expert (id `experts`) keeps its resident segment.
 // `resident` reports whether the tile has weights to read.
-inline MoeGgufSegment moe_gguf_stream_segment(
-    uint expert, constant MoeGgufStreamParams &p, device const uint *slots,
-    device const ulong *chunks, device uchar *shared_w0, device uchar *shared_w1,
-    device uchar *shared_meta, thread bool &resident) {
-  if (expert == p.experts) {
-    resident = true;
-    return {shared_w0, shared_w1, shared_meta, p.shared_format, 0};
+inline MoeGgufSegment moe_gguf_stream_segment_fmt(
+    uint expert, uint experts, uint output_size, uint plane0_stride,
+    uint plane1_stride, uint meta_stride, uint routed_format,
+    uint shared_format, uint floor_slots, uint chunk_slots, uint projection,
+    uint skip_shared, device const uint *slots, device const ulong *chunks,
+    device uchar *shared_w0, device uchar *shared_w1, device uchar *shared_meta,
+    thread bool &resident) {
+  if (expert == experts) {
+    resident = skip_shared == 0;
+    return {shared_w0, shared_w1, shared_meta, shared_format, 0};
   }
   const uint slot = slots[expert];
   if (slot == 0xffffffffu) {
     resident = false;
-    return {nullptr, nullptr, nullptr, p.routed_format, 0};
+    return {nullptr, nullptr, nullptr, routed_format, 0};
   }
   resident = true;
   uint chunk = 0, local = slot;
-  if (slot >= p.floor_slots) {
-    const uint elastic = slot - p.floor_slots;
-    chunk = 1 + elastic / p.chunk_slots;
-    local = elastic - (chunk - 1) * p.chunk_slots;
+  if (slot >= floor_slots) {
+    const uint elastic = slot - floor_slots;
+    chunk = 1 + elastic / chunk_slots;
+    local = elastic - (chunk - 1) * chunk_slots;
   }
   device const ulong *regions =
-      chunks + ulong(chunk) * MOE_GGUF_STREAM_REGIONS + ulong(p.projection) * 3;
+      chunks + ulong(chunk) * MOE_GGUF_STREAM_REGIONS + ulong(projection) * 3;
   device uchar *w0 = reinterpret_cast<device uchar *>(regions[0]);
   device uchar *w1 = reinterpret_cast<device uchar *>(regions[1]);
   device uchar *meta = reinterpret_cast<device uchar *>(regions[2]);
-  // The region's planes pack its slots' segments back to back: the same
-  // row0 convention as the resident segment's.
-  return {w0, w1, meta, p.routed_format, local * p.output_size};
+  if (!plane0_stride) {
+    // Legacy padded streams packed one compact byte stream per expert and
+    // used output_size as its row stride.
+    return {w0, w1, meta, routed_format, local * output_size};
+  }
+  // Compact-native regions pack plane-sized slots back to back. Their row0
+  // is zero: the partial final tile's row count comes from valid_rows in
+  // the streamed tile kernels.
+  return {w0 + ulong(local) * plane0_stride,
+          w1 + ulong(local) * plane1_stride,
+          meta + ulong(local) * meta_stride,
+          routed_format, 0};
+}
+
+inline MoeGgufSegment moe_gguf_stream_segment(
+    uint expert, constant MoeGgufStreamParams &p, device const uint *slots,
+    device const ulong *chunks, device uchar *shared_w0, device uchar *shared_w1,
+    device uchar *shared_meta, thread bool &resident) {
+  return moe_gguf_stream_segment_fmt(
+      expert, p.experts, p.output_size, p.plane0_stride, p.plane1_stride,
+      p.meta_stride, p.routed_format, p.shared_format,
+      p.floor_slots, p.chunk_slots, p.projection, p.skip_shared, slots, chunks,
+      shared_w0, shared_w1, shared_meta, resident);
 }

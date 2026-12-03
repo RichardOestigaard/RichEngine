@@ -8,14 +8,17 @@
 #include "model/LiLiCorrGgufDraft.hpp"
 #include "model/MaxwellMtpDraft.hpp"
 #include "model/NemotronMtpDraft.hpp"
+#include "model/NemotronStreaming.hpp"
 #include "model/ModelRegistry.hpp"
 #include "model/OqTarget.hpp"
 #include "model/TargetLoader.hpp"
 
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace richengine::model {
@@ -87,25 +90,12 @@ ModelPackage loadModelPackage(metal::MetalBackend &backend,
                    result.descriptor.target.arch == "nemotron_h_moe");
   std::optional<WeightFile> mtpImage;
   uint64_t mtpBaseline = 0;
-  std::optional<DFlash2CheckpointLoader> draft;
-  std::optional<DFlashV1DraftCheckpointLoader> dflashV1DraftLoader;
-  std::optional<DSparkCheckpointLoader> dsparkDraftLoader;
-  std::optional<DSplineCheckpointLoader> dspineDraftLoader;
-  std::optional<NemotronMtpCheckpointLoader> nemotronMtpDraftLoader;
+  // One loader for every checkpoint kind; the layout's kind picks its
+  // image plan inside.
+  std::optional<DraftCheckpointLoader> draft;
   if (result.descriptor.draftFromCheckpoint() && !nullDraft && !lilicorrDraft &&
-      !(mtpDraft && !nemotronMtpDraft)) {
-    if (nemotronMtpDraft)
-      nemotronMtpDraftLoader.emplace(images, root / "draft",
-                                     result.descriptor.draft);
-    else if (dflashV1Draft)
-      dflashV1DraftLoader.emplace(images, root / "draft", result.descriptor.draft);
-    else if (dsparkDraft)
-      dsparkDraftLoader.emplace(images, root / "draft", result.descriptor.draft);
-    else if (dspineDraft)
-      dspineDraftLoader.emplace(images, root / "draft", result.descriptor.draft);
-    else
-      draft.emplace(images, root / "draft", result.descriptor.draft);
-  }
+      !(mtpDraft && !nemotronMtpDraft))
+    draft.emplace(images, root / "draft", result.descriptor.draft);
   // The kernel layout the target's weights loaded in, for /status.
   bool targetBlock = false;
   const TargetLayout &layout = result.descriptor.target;
@@ -130,23 +120,21 @@ ModelPackage loadModelPackage(metal::MetalBackend &backend,
       targetBlock = true;
       result.target = readTarget(backend, layout, std::ref(loader));
     } else if (layout.mlxBlockWeights) {
-      // Dense's block path bypasses the registered loader so
-      // preferBlockWeights can reach loadDenseWeights: it plans and reads
-      // the images' projections in the block layout. Sections without a
-      // block form load affine instead.
+      // A block-capable MLX target tries the AF4 conversion under the
+      // explicit layout preference, then falls back to its affine tiles when
+      // a section has no block form. The registered family loader reads either
+      // plan: TargetLoader.hpp selects the format the loader converted to.
       if (preferBlockWeights) {
         try {
           AffineTargetLoader loader(images, directory, layout, true);
-          result.target =
-              loadDenseWeights(backend, layout, std::ref(loader), true);
+          result.target = readTarget(backend, layout, std::ref(loader));
           targetBlock = true;
         } catch (const WeightStoreError &) {
         }
       }
       if (!targetBlock) {
         AffineTargetLoader loader(images, directory, layout);
-        result.target =
-            loadDenseWeights(backend, layout, std::ref(loader), false);
+        result.target = readTarget(backend, layout, std::ref(loader));
       }
     } else {
       AffineTargetLoader loader(images, directory, layout);
@@ -157,8 +145,21 @@ ModelPackage loadModelPackage(metal::MetalBackend &backend,
     // ggufTargetGeometry throws for a layout without a GGUF image plan —
     // the packed-only ones (Gemma 4) named in its message.
     {
-      GgufTargetLoader loader(backend, images, findTargetGguf(directory),
-                              ggufTargetGeometry(layout));
+      gguf::TargetGeometry ggufGeometry = ggufTargetGeometry(layout);
+      // Bolt defaults to its measured offload40 SSD expert streaming when
+      // physical memory permits. RICHENGINE_EXPERT_OFFLOAD remains the
+      // explicit override, including zero for the fully resident GGUF path.
+      if (nemotronExpertOffloadFraction(layout) > 0.0F)
+        ggufGeometry.streamExperts = true;
+      if (layout.ggufArch == "qwen4exp") {
+        // The production IQ3_XXS experts are tens of gigabytes. Streaming is
+        // therefore the GGUF default; zero is an explicit resident-plan debug
+        // escape, not a supported 48 GiB serving configuration.
+        const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_STREAM");
+        ggufGeometry.streamExperts = !value || std::string_view(value) != "0";
+      }
+      GgufTargetLoader loader(backend, images, findTargetGgufs(directory),
+                              ggufGeometry);
       targetBlock = true;
       result.target = readTarget(backend, layout, std::ref(loader));
       // The MTP draft's weights are sections of the same GGUF's mtp.bin
@@ -178,20 +179,25 @@ ModelPackage loadModelPackage(metal::MetalBackend &backend,
   }
   result.weightLayout =
       targetBlock ? ops::WeightLayout::Block32 : ops::WeightLayout::Affine64;
-  if (nullDraft) {
+  // RICHENGINE_NO_DRAFT (presence, diagnostic): serve the target without any
+  // speculation, whatever draft the package selected. Bisects verify/rollback
+  // corruption from plain decode-state corruption.
+  if (std::getenv("RICHENGINE_NO_DRAFT")) {
+    result.draft = NullDraftWeights{result.descriptor.draft, {}, 1};
+  } else if (nullDraft) {
     result.draft = NullDraftWeights{result.descriptor.draft, {}, 0};
   } else if (dflashV1Draft) {
     result.draft = loadDFlashV1DraftWeights(
         backend,
-        dflashV1DraftLoader
-            ? DFlashV1DraftFiles(std::ref(*dflashV1DraftLoader))
+        draft
+            ? DFlashV1DraftFiles(std::ref(*draft))
             : DFlashV1DraftFiles(PackedDFlashV1DraftFiles{images, root / "draft", result.descriptor.draft}),
         result.descriptor.draft);
   } else if (dsparkDraft) {
     result.draft = loadDSparkDraftWeights(
         backend,
-        dsparkDraftLoader
-            ? DSparkDraftFiles(std::ref(*dsparkDraftLoader))
+        draft
+            ? DSparkDraftFiles(std::ref(*draft))
             : DSparkDraftFiles(PackedDSparkDraftFiles{images, root / "draft", result.descriptor.draft}),
         result.descriptor.draft);
   } else if (dspineDraft) {
@@ -204,8 +210,8 @@ ModelPackage loadModelPackage(metal::MetalBackend &backend,
         result.target);
     result.draft = loadDSplineDraftWeights(
         backend,
-        dspineDraftLoader
-            ? DSplineDraftFiles(std::ref(*dspineDraftLoader))
+        draft
+            ? DSplineDraftFiles(std::ref(*draft))
             : DSplineDraftFiles(PackedDSplineDraftFiles{images, root / "draft", result.descriptor.draft}),
         result.descriptor.draft, &head);
   } else if (lilicorrDraft) {
@@ -215,8 +221,8 @@ ModelPackage loadModelPackage(metal::MetalBackend &backend,
     if (nemotronMtpDraft) {
       result.draft = loadNemotronMtpDraftWeights(
           backend,
-          nemotronMtpDraftLoader
-              ? NemotronMtpDraftFiles(std::ref(*nemotronMtpDraftLoader))
+          draft
+              ? NemotronMtpDraftFiles(std::ref(*draft))
               : NemotronMtpDraftFiles(
                     PackedNemotronMtpFiles{images, root / "draft",
                                            result.descriptor.draft}),
@@ -307,14 +313,61 @@ loadSpeechWeights(metal::MetalBackend &backend, WeightImages &images,
   return loadLfmSpeechWeights(backend, images, loader);
 }
 
+// The GGUF geometry the boot's loader plans with: the streaming defaults
+// of the target-source branch below, factored so modelWeightBytes budgets
+// the same residency the loader produces.
+gguf::TargetGeometry ggufBootGeometry(const TargetLayout &layout) {
+  gguf::TargetGeometry ggufGeometry = ggufTargetGeometry(layout);
+  if (nemotronExpertOffloadFraction(layout) > 0.0F)
+    ggufGeometry.streamExperts = true;
+  if (layout.ggufArch == "qwen4exp") {
+    const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_STREAM");
+    ggufGeometry.streamExperts = !value || std::string_view(value) != "0";
+  }
+  return ggufGeometry;
+}
+
 uint64_t modelWeightBytes(const std::filesystem::path &root, const ModelDescriptor &descriptor,
                           bool preferBlockWeights) {
   uint64_t bytes = 0;
   const TargetLayout &layout = descriptor.target;
   if (descriptor.targetSource == TargetSource::Gguf) {
-    WeightSource source(findTargetGguf(root / "target"));
-    const GgufFile file(source);
-    bytes = imageBytes(gguf::planImages(file, ggufTargetGeometry(layout)));
+    // A split GGUF's tensors span its parts (qwen4exp's PLE table sits in
+    // the last shard): the planner must see the merged inventory, not the
+    // first part alone.
+    std::vector<std::unique_ptr<WeightSource>> owned;
+    std::vector<WeightSource *> parts;
+    for (const std::filesystem::path &path : findTargetGgufs(root / "target")) {
+      owned.push_back(std::make_unique<WeightSource>(path));
+      parts.push_back(owned.back().get());
+    }
+    const GgufFile file(parts);
+    const gguf::TargetGeometry ggufGeometry = ggufBootGeometry(layout);
+    const std::vector<gguf::Image> images = gguf::planImages(file, ggufGeometry);
+    bytes = imageBytes(images);
+    if (layout.ggufArch == "qwen4exp") {
+      // The GGUF PLE table always serves from its source rows
+      // (Qwen4Exp.cpp: resident GGUF tables are unsupported); its image is
+      // index scaffolding, never a resident plane.
+      if (!images.empty() && images.back().name == "ple.bin")
+        bytes -= std::min(bytes, images.back().bytes);
+      if (ggufGeometry.streamExperts) {
+        // The streaming execution's own memory: per layer the device arena
+        // of expert slots and the host read-through cache, as
+        // openGgufExpertSizing reads them.
+        const auto streamBytes = [](const char *name, uint64_t fallback) {
+          if (const char *value = std::getenv(name)) {
+            const uint64_t parsed = std::strtoull(value, nullptr, 10);
+            if (parsed) return parsed;
+          }
+          return fallback;
+        };
+        const uint64_t perLayer =
+            streamBytes("RICHENGINE_QWEN4_EXPERT_ARENA_BYTES", uint64_t{64} << 20) +
+            streamBytes("RICHENGINE_QWEN4_EXPERT_CACHE_BYTES", uint64_t{128} << 20);
+        bytes += perLayer * layout.layers;
+      }
+    }
   } else if (descriptor.targetSource == TargetSource::Mlx) {
     const std::filesystem::path directory = root / "target";
     // A packed-only layout never reaches this branch's planners (the

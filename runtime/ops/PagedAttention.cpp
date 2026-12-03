@@ -444,10 +444,7 @@ void requireSparseLayout(const kv::Layout &layout, KernelLayout kernel) {
 // Whether the layout's core compiles DuoAttention kernels: the kv cores,
 // on int8 or packed-int4 pages, without a sliding window or block
 // lists of its own.
-void requireDuoLayout(const kv::Layout &layout, KernelLayout kernel,
-                      bool tree) {
-  if (tree)
-    throw std::invalid_argument("tree verify has no duo attention kernels");
+void requireDuoLayout(const kv::Layout &layout, KernelLayout kernel) {
   if (kernel != KernelLayout::Kv4Group6 && kernel != KernelLayout::Kv4Group4 &&
       kernel != KernelLayout::Kv2Group8)
     throw std::invalid_argument("no duo attention kernel for layout");
@@ -468,6 +465,18 @@ void requireDuoLayout(const kv::Layout &layout, KernelLayout kernel,
   kernel += tableTag;
   kernel += kernelSuffix(layout);
   return kernel;
+}
+
+// The QKV-prepare kernel of a layout. Most cores encode one fixed query
+// packing, so their base names need no gate bit. Kv2Group16D128 serves both
+// Nemotron's ungated NoPE rows and MiniCPM5-MoE's gated rotary rows; the
+// latter's kernels carry `_gate` before the core suffix.
+[[nodiscard]] std::string qkvProjectionKernel(std::string_view stem,
+                                               KernelLayout layout,
+                                               bool queryGate) {
+  if (queryGate && layout == KernelLayout::Kv2Group16D128)
+    return std::string(stem) + "_gate" + std::string(kernelSuffix(layout));
+  return std::string(stem) + std::string(kernelSuffix(layout));
 }
 
 // The variant of `kernel` whose q/k norms are F32 (_f32), bf16 otherwise.
@@ -551,7 +560,7 @@ PrefillAttentionPlan PagedAttention::prefillPlan(uint32_t rows, uint32_t queryHe
   if (duo) {
     if (sparse)
       throw std::invalid_argument("duo attention has no sparse kernels");
-    requireDuoLayout(layout, kernelLayout, false);
+    requireDuoLayout(layout, kernelLayout);
   }
   const uint64_t pages = (uint64_t{committedTokens} + rows +
                           kv::kPageTokens - 1) /
@@ -663,14 +672,12 @@ VerifyAttentionPlan PagedAttention::verifyPlan(
     throw std::invalid_argument("paged attention requires a kv format");
   if (tree && layout.format == kv::Format::Float8E4M3)
     throw std::invalid_argument("tree verify has no fp8 kernels");
-  if (tree && sparse)
-    throw std::invalid_argument("tree verify has no sparse kernels");
   if (sparse) requireSparseLayout(layout, kernelLayout);
   const bool duo = kv::duoEnabled(layout.duo);
   if (duo) {
     if (sparse)
       throw std::invalid_argument("duo attention has no sparse kernels");
-    requireDuoLayout(layout, kernelLayout, tree);
+    requireDuoLayout(layout, kernelLayout);
   }
   if (!lanes || lanes > RICHENGINE_MAXIMUM_BATCH_WIDTH ||
       historyTokens.size() != lanes)
@@ -743,7 +750,8 @@ VerifyAttentionPlan PagedAttention::verifyPlan(
       splitReads >= int8QueriesFromPages;
   std::string split =
       sparse
-          ? sparseSplitKernel(kVerifyAttention, layout.format, kernelLayout)
+          ? sparseSplitKernel(tree ? kVerifyTreeAttention : kVerifyAttention,
+                              layout.format, kernelLayout)
           : splitPipeline(
                 tree ? kVerifyTreeAttention : kVerifyAttention, layout,
                 kernelLayout, chainR2, duo, int8Queries);
@@ -758,7 +766,7 @@ VerifyAttentionPlan PagedAttention::verifyPlan(
   // and stays fp32.
   const bool acc16 = attentionAcc16() && !int8Queries &&
                      layout.format != kv::Format::Float8E4M3 &&
-                     (sparse ||
+                     ((sparse && !tree) ||
                       (!tree && !layout.windowTokens &&
                        (narrow || chainR2) &&
                        kernelLayout != KernelLayout::GemmaKv8H256 &&
@@ -800,11 +808,11 @@ void PagedAttention::addPrefillProjection(
     metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
     metal::MetalBuffer queries, metal::MetalBuffer chunkKeys,
     metal::MetalBuffer chunkValues, uint32_t tokens, uint32_t stride,
-    uint32_t queryHeads, kv::Layout layout) {
+    uint32_t queryHeads, kv::Layout layout, bool queryGate) {
   const KernelLayout kernelLayout = attentionKernelLayout(layout, queryHeads);
   const bool hasNorms = queryNorm.buffer && keyNorm.buffer;
-  std::string kernel = std::string(kPrefillAttentionQkv) +
-                       std::string(kernelSuffix(kernelLayout));
+  std::string kernel = qkvProjectionKernel(kPrefillAttentionQkv,
+                                             kernelLayout, queryGate);
   if (hasNorms) kernel = qkNormKernel(kernel, queryNorm, keyNorm);
   FullPrefillParams params{.tokens = tokens, .stride = stride};
   // Unused norm and rope slots (a NoPE core's rope tensors are empty) keep
@@ -856,11 +864,11 @@ void PagedAttention::addVerifyProjection(
     metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
     metal::MetalBuffer queries, metal::MetalBuffer chunkKeys,
     metal::MetalBuffer chunkValues, uint32_t queryHeads,
-    kv::Layout layout, uint32_t lanes, uint32_t rows) {
+    kv::Layout layout, uint32_t lanes, uint32_t rows, bool queryGate) {
   const KernelLayout kernelLayout = attentionKernelLayout(layout, queryHeads);
   const bool hasNorms = queryNorm.buffer && keyNorm.buffer;
-  std::string kernel = std::string(kVerifyAttentionQkv) +
-                       std::string(kernelSuffix(kernelLayout));
+  std::string kernel = qkvProjectionKernel(kVerifyAttentionQkv,
+                                             kernelLayout, queryGate);
   if (hasNorms) kernel = qkNormKernel(kernel, queryNorm, keyNorm);
   FullDecodeBatchParams params{.lanes = lanes,
                                .rows = rows,
@@ -926,10 +934,9 @@ kv::ChunkedPrefillParams PagedAttention::verifyParams(
 
 kv::ChunkedPrefillParams PagedAttention::verifyTreeParams(
     uint64_t logicalPosition, uint32_t pageTableEntries, uint32_t liveNodes) {
-  return prefillParams(
-      logicalPosition,
-      std::min(liveNodes, RICHENGINE_TREE_VERIFY_NODES),
-      kv::kVerifyChunkStride, pageTableEntries);
+  const uint32_t nodes = std::min(liveNodes, RICHENGINE_TREE_VERIFY_NODES);
+  return prefillParams(logicalPosition, nodes ? nodes - 1 : 0,
+                       kv::kVerifyChunkStride, pageTableEntries);
 }
 
 void PagedAttention::addPrefillStore(
@@ -1076,7 +1083,7 @@ void PagedAttention::addVerify(
   // patchable for a baked span's replays.
   graph.addPatchable(plan.storePipeline_,
             [&] {
-              std::vector<metal::MetalBuffer> bindings{buffers.chunkKeys,
+              metal::BufferList bindings{buffers.chunkKeys,
                                                        buffers.chunkValues};
               appendLaneBindings(bindings, buffers.pageTables);
               return bindings;
@@ -1086,17 +1093,20 @@ void PagedAttention::addVerify(
   // page tables; the chain kernels have no such binding. The stem names it —
   // a tree tile's row capacity can equal the chain's row count.
   const bool tree = plan.splitPipeline.starts_with(kVerifyTreeAttention);
-  if (tree && !buffers.treeMasks)
+  if (tree && !plan.sparse && !buffers.treeMasks)
     throw std::invalid_argument("tree verify requires its ancestor masks");
+  if (tree && plan.sparse && !blocks.rowMasks)
+    throw std::invalid_argument("sparse tree verify requires its row masks");
   auto splitBuffers = [&] {
-    std::vector<metal::MetalBuffer> bindings{
+    metal::BufferList bindings{
         buffers.queries, buffers.partials, buffers.statistics};
     appendLaneBindings(bindings, buffers.pageTables);
-    if (tree) {
+    if (tree && !plan.sparse) {
       bindings.push_back(buffers.treeMasks);
     } else if (plan.sparse) {
       bindings.push_back(blocks.lists);
       bindings.push_back(blocks.counts);
+      if (tree) bindings.push_back(blocks.rowMasks);
     }
     return bindings;
   }();
@@ -1234,9 +1244,10 @@ void PagedAttention::addVerifyTreeCompact(
   std::string kernel = std::string(kVerifyTreeAttention) + "_" +
                        formatTag(layout.format) + "_compact" +
                        std::string(storageSuffix(layout));
+  if (layout.valuesTokenMajor) kernel += "_tm";
   graph.add(kernel,
             [&] {
-              std::vector<metal::MetalBuffer> bindings;
+              metal::BufferList bindings;
               appendLaneBindings(bindings, pageTables);
               bindings.push_back(retainedPath);
               bindings.push_back(retained);

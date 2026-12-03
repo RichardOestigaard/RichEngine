@@ -8,15 +8,23 @@
 inline   StateAdmission Runtime::Impl::activate(const ModelRequest &request, uint32_t stateLane,
                           std::vector<ImageState> &images,
                           std::vector<AudioState> &audios) {
+    // Audio state is staged first, but committed with any image state in the
+    // same lane admission below. The allocation callback's inputs therefore
+    // live here, outside the audio staging scope.
+    const LfmAudioWeights *audioWeights = nullptr;
+    uint64_t audioBytes = 0;
+    uint64_t audioEncoderBytes = 0;
+    // The mel frames of the largest staged clip that still needs its encode.
+    uint32_t encodeFrames = 0;
+    std::shared_ptr<ops::LfmAudioEnc> audioEncoder;
+    const uint8_t *mel = request.audioMel.data();
+    std::function<void()> allocateAudio = [] {};
     if (!request.audio.empty()) {
       // The engine rejects audio requests at submission without the tower.
-      const auto *weights = std::get_if<LfmAudioWeights>(&package.audio);
-      if (!weights || !package.descriptor.hasAudio())
+      audioWeights = std::get_if<LfmAudioWeights>(&package.audio);
+      if (!audioWeights || !package.descriptor.hasAudio())
         throw std::logic_error("audio request reached a model without audio");
       audios.reserve(request.audio.size());
-      uint64_t audioBytes = 0;
-      // The mel frames of the largest staged clip that still needs its encode.
-      uint32_t encodeFrames = 0;
       for (const AudioSpan &span : request.audio) {
         if (span.end() <= request.restoredTokens) {
           audios.push_back({span, nullptr});
@@ -33,16 +41,14 @@ inline   StateAdmission Runtime::Impl::activate(const ModelRequest &request, uin
           encodeFrames = std::max(encodeFrames, span.melFrames);
         audios.push_back({span, std::move(rows)});
       }
-      const uint64_t audioEncoderBytes =
+      audioEncoderBytes =
           encodeFrames && !(audio && audio->maximumMelFrames() >= encodeFrames)
-              ? ops::LfmAudioEnc::scratchBytes(weights->tensors.layout, encodeFrames)
+              ? ops::LfmAudioEnc::scratchBytes(audioWeights->tensors.layout, encodeFrames)
               : 0;
-      std::shared_ptr<ops::LfmAudioEnc> audioEncoder;
-      const uint8_t *mel = request.audioMel.data();
-      const auto allocateAudio = [&] {
+      allocateAudio = [&] {
         if (audioEncoderBytes) {
           audioEncoder = std::make_shared<ops::LfmAudioEnc>(
-              backend, weights->tensors, encodeFrames);
+              backend, audioWeights->tensors, encodeFrames);
         }
         for (AudioState &clip : audios) {
           const AudioSpan &span = clip.span;
@@ -59,25 +65,24 @@ inline   StateAdmission Runtime::Impl::activate(const ModelRequest &request, uin
           mel += span.melBytes();
         }
       };
+    }
+    if (request.images.empty()) {
       StateAdmission admission = laneAdmission(
           stateLane, states.tryActivateLane(stateLane, request.id,
                                             audioEncoderBytes + audioBytes,
                                             allocateAudio));
       if (!admission.granted()) {
         admission.held = std::make_shared<const Matched>(
-            Matched{{}, nullptr, audioEncoderBytes ? nullptr : audio});
+            Matched{{}, nullptr,
+                    encodeFrames && !audioEncoderBytes ? audio : nullptr});
         return admission;
       }
       if (audioEncoder)
         audio = std::move(audioEncoder);
-      if (request.images.empty())
-        return admission;
-    }
-    if (request.images.empty()) {
       // A freshly admitted lane has no prior step's rows to fold.
       gdnPendingRows_[stateLane] = 0;
       gdnTapeParity_[stateLane] = 0;
-      return laneAdmission(stateLane, states.tryActivateLane(stateLane, request.id));
+      return admission;
     }
     // The engine rejects image requests at submission when there is no vision.
     if (!package.descriptor.hasVision())
@@ -159,19 +164,26 @@ inline   StateAdmission Runtime::Impl::activate(const ModelRequest &request, uin
       }
     };
     StateAdmission admission = laneAdmission(
-        stateLane, states.tryActivateLane(stateLane, request.id, encoderBytes + bytes, allocate));
-    if (admission.granted()) {
-      gdnPendingRows_[stateLane] = 0;
-      gdnTapeParity_[stateLane] = 0;
-    }
+        stateLane, states.tryActivateLane(
+                       stateLane, request.id,
+                       audioEncoderBytes + audioBytes + encoderBytes + bytes,
+                       [&] {
+                         allocateAudio();
+                         allocate();
+                       }));
     if (!admission.granted()) {
       admission.held = std::make_shared<const Matched>(
           Matched{std::move(shared),
-                  encodePatches && !encoderBytes ? vision : nullptr, nullptr});
+                  encodePatches && !encoderBytes ? vision : nullptr,
+                  encodeFrames && !audioEncoderBytes ? audio : nullptr});
       return admission;
     }
+    if (audioEncoder)
+      audio = std::move(audioEncoder);
     if (encoder)
       vision = std::move(encoder);
+    gdnPendingRows_[stateLane] = 0;
+    gdnTapeParity_[stateLane] = 0;
     counters.imageEmbeddingReuses += shared.size();
     images = std::move(staged);
     return admission;
@@ -343,8 +355,9 @@ inline   uint64_t Runtime::Impl::releaseOneCache() noexcept {
     return 0;
   }
 
-inline   MetalBuffer Runtime::Impl::synchronizedPageTable(Request &entry,
-                                                  const ModelBatchItem &item) {
+inline   Runtime::Impl::SynchronizedPageTables
+Runtime::Impl::synchronizedPageTable(Request &entry,
+                                     const ModelBatchItem &item) {
     if (entry.stateLane >= pageTableBindings.size())
       throw std::out_of_range("request state lane is outside page tables");
     if (item.pageTable.empty() ||
@@ -356,6 +369,16 @@ inline   MetalBuffer Runtime::Impl::synchronizedPageTable(Request &entry,
     PageTableBinding &binding = pageTableBindings[entry.stateLane];
     MetalBuffer destination =
         decodeArena->get(entry.stateLane, DecodeTensor::PageTable);
+    const bool packedWindow = kvPages.layout().windowedLayers != 0;
+    MetalBuffer windowDestination;
+    if (packedWindow) {
+      if (item.windowPageTable.size() != item.pageTable.size())
+        throw std::invalid_argument("request window page table has invalid length");
+      windowDestination =
+          decodeArena->get(entry.stateLane, DecodeTensor::WindowPageTable);
+    } else if (!item.windowPageTable.empty()) {
+      throw std::invalid_argument("linear KV storage received a window page table");
+    }
     // Rewrite only what changed since the table was written: nothing at the
     // same revision, the entries from the first changed page on at the next
     // one, and everything after two changes or for another request.
@@ -372,6 +395,8 @@ inline   MetalBuffer Runtime::Impl::synchronizedPageTable(Request &entry,
     }
     if (first < size) {
       kvPages.writeEntries(item.pageTable, first, destination);
+      if (packedWindow)
+        kvPages.writeEntries(item.windowPageTable, first, windowDestination);
       // The block index rides the same revision: its entries name the same
       // pages, an extent's index plane instead of its data.
       if (kvPages.layout().indexDimension)
@@ -394,7 +419,7 @@ inline   MetalBuffer Runtime::Impl::synchronizedPageTable(Request &entry,
               size > 1 && te ? (unsigned long long)te[1] : 0);
     }
     binding = {entry.id, item.pageTableRevision};
-    return destination;
+    return {destination, windowDestination};
   }
 
 inline   ops::SamplingBuffers Runtime::Impl::samplingBuffers(uint32_t lanes) const {
@@ -463,6 +488,17 @@ inline   void Runtime::Impl::bindPageTables(
                 e ? (unsigned long long)e[0] : 0);
       }
     }
+  }
+
+inline   void Runtime::Impl::bindWindowPageTables(
+      std::span<Request *const> entries,
+      std::array<MetalBuffer, kLaneCount> &pageTables) const {
+    if (!kvPages.layout().windowedLayers)
+      return;
+    for (uint32_t lane = 0; lane < kLaneCount; ++lane)
+      pageTables[lane] =
+          decodeArena->get(laneEntry(entries, lane).stateLane,
+                           DecodeTensor::WindowPageTable);
   }
 
 inline   void Runtime::Impl::bindIndexTables(

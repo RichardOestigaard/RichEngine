@@ -42,7 +42,9 @@ uint64_t budgetPages(const EngineMemoryBreakdown &budget) {
 void testUnifiedElasticBudget() {
   EngineMemoryPlan plan = test::requireMemoryPlan(device(), model());
   const auto &budget = plan.breakdown();
-  require(budget.kvPageTokens == 32 && budget.maximumBatchWidth == 4 &&
+  require(budget.kvPageTokens == 32 &&
+              budget.maximumBatchWidth ==
+                  model::ExecutionLimits::maximumBatchWidth &&
               budget.kvExtentPages == 128,
           "execution geometry did not reach memory planning");
   require(budget.fixedRuntimeBytes == model().fixedRuntimeBytes(),
@@ -135,6 +137,29 @@ void testMinimumRequiredBytesIsThePlans() {
   require(!minimumRequiredBytes(std::numeric_limits<uint64_t>::max(), 1,
                                 model().targetKvLayout),
           "an overflowing minimum was not refused");
+}
+
+void testAffordableBatchWidthFollowsLaneStateAndRunway() {
+  EngineMemoryBreakdown budget =
+      test::requireMemoryPlan(device(), model()).breakdown();
+  const uint64_t runway =
+      kvRunwayPages(budget.kvExtentPages) * budget.kvPageBytes;
+  for (uint32_t width = 1;
+       width <= model::ExecutionLimits::maximumBatchWidth; ++width) {
+    EngineMemoryBreakdown sized = budget;
+    sized.dynamicBudgetBytes = runway + width * sized.laneStateBytes +
+                               sized.laneStateBytes / 2;
+    require(affordableBatchWidth(sized) == width,
+            "memory affordability did not count the lanes that fit");
+  }
+  EngineMemoryBreakdown tight = budget;
+  tight.dynamicBudgetBytes = runway - 1;
+  require(affordableBatchWidth(tight) == 1,
+          "a budget short of the KV runway admitted no lane or many lanes");
+  EngineMemoryBreakdown overflow = budget;
+  overflow.kvPageBytes = std::numeric_limits<uint64_t>::max();
+  require(affordableBatchWidth(overflow) == 1,
+          "runway arithmetic overflow did not clamp to one lane");
 }
 
 void testUserCeilingAndFailure() {
@@ -375,6 +400,7 @@ int main() {
     testBf16BudgetAndStatus();
     testMinimumHoldsTheWarmupRunway();
     testMinimumRequiredBytesIsThePlans();
+    testAffordableBatchWidthFollowsLaneStateAndRunway();
     testUserCeilingAndFailure();
     testDiskTierStateStagingIsBudgeted();
     testNeuralEngineSplitIsBudgeted();

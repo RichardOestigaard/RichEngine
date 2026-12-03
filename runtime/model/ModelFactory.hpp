@@ -28,6 +28,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <variant>
@@ -45,6 +46,17 @@ using DraftWeights =
     std::variant<NullDraftWeights, DFlashDraftWeights, DFlashV1DraftWeights,
                  DSparkDraftWeights, DSplineDraftWeights,
                  MaxwellMtpDraftWeights, NemotronMtpDraftWeights>;
+
+class DraftRuntime;
+
+// The runtime draft a package's draft weights build: the no-op null draft
+// for a draft-less target or under RICHENGINE_NO_DRAFT, the DFlash2 width
+// pathway the layout's trained block selects, or the weights' own kind.
+// Defined in DraftFactory.cpp — the one translation unit that parses every
+// draft implementation's header.
+[[nodiscard]] std::unique_ptr<DraftRuntime> makeDraftRuntime(
+    const DraftWeights &weights, const DFlashDraftLayout &layout,
+    metal::MetalBackend &backend, const ops::ExecutionPlans &operators);
 
 // The vision tower's weights, whichever tower the model serves; the default
 // alternative is the empty Qwen weights a text-only model carries.
@@ -84,10 +96,33 @@ struct ModelPackage final {
     return descriptor.capabilities.maximumContextTokens;
   }
   [[nodiscard]] uint64_t targetActualAllocatedBytes() const noexcept {
-    return std::visit([](const TargetModelWeightsBase &weights) {
-      return weights.actualAllocatedBytes;
+    return std::visit([](const auto &weights) {
+      uint64_t bytes = weights.actualAllocatedBytes;
+      if constexpr (requires { weights.expertMaterializedBytes; }) {
+        if (weights.expertMaterializedBytes)
+          bytes += weights.expertMaterializedBytes->load(
+              std::memory_order_relaxed);
+      }
+      return bytes;
     }, target);
   }
+  // The memory plan must reserve the expert arena's full capacity, not only
+  // the chunks materialized so far. Lazy materialization otherwise lets the
+  // elastic KV/state cache spend memory that expert demand later needs.
+  [[nodiscard]] uint64_t targetPlannedAllocatedBytes() const noexcept {
+    return std::visit([](const auto &weights) {
+      uint64_t bytes = weights.actualAllocatedBytes;
+      if constexpr (std::is_same_v<std::decay_t<decltype(weights)>,
+                                   Qwen4ExpWeights>) {
+        bytes += weights.expertStreaming.arenaBytes *
+                 weights.expertStreaming.arenas.size();
+      }
+      if constexpr (requires { weights.expertPlannedBytes; })
+        bytes += weights.expertPlannedBytes;
+      return bytes;
+    }, target);
+  }
+
   [[nodiscard]] uint64_t draftActualAllocatedBytes() const noexcept {
     return std::visit([](const auto &weights) {
       uint64_t bytes = weights.actualAllocatedBytes;
@@ -227,7 +262,8 @@ void withPrefillArena(
 plannedRuntimeMemory(const DeviceCapabilities &device,
                      const ModelPackage &package,
                      const ops::ExecutionPlans &operators,
-                     kv::Format format);
+                     kv::Format format,
+                     const std::optional<kv::Layout> &storageKvLayout = std::nullopt);
 [[nodiscard]] std::unique_ptr<RuntimeModel>
 createRuntime(RuntimeContext context);
 

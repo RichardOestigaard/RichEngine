@@ -73,6 +73,8 @@ MixerWeights readMixer(WeightFile &file, const Format &format,
 
 template MixerWeights readMixer(WeightFile &, const AffineTargetFormat &,
                                         const MixerGeometry &, bool);
+template MixerWeights readMixer(WeightFile &, const AffineBlockTargetFormat &,
+                                        const MixerGeometry &, bool);
 template MixerWeights readMixer(WeightFile &, const BlockTargetFormat &,
                                         const MixerGeometry &, bool);
 template MixerWeights readMixer(WeightFile &, const OqTargetFormat &,

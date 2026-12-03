@@ -134,8 +134,16 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
       bytesFor<float>(r * geometry.draftRotaryPairs()));
   put(DecodeTensor::DraftRopeSin,
       bytesFor<float>(r * geometry.draftRotaryPairs()));
+  // The exact oQ head's narrow decode runs the M16 direct tile even for one
+  // width-row lane. FinalHidden has no per-lane consumers; give each lane's
+  // stride the padded rows so the packed single-lane view satisfies the
+  // projection contract. Wider batches still read their contiguous live rows
+  // from the start of the view and merely have spare tail capacity.
+  uint64_t finalHiddenRows = r;
+  for (const ops::ProjectionShape &shape : geometry.target.decodeProjections)
+    if (shape.oqi4b) finalHiddenRows = std::max<uint64_t>(finalHiddenRows, 16);
   put(DecodeTensor::FinalHidden,
-      bytesFor<uint16_t>(r * geometry.target.hiddenSize));
+      bytesFor<uint16_t>(finalHiddenRows * geometry.target.hiddenSize));
   put(DecodeTensor::Logits,
       bytesFor<float>(r * geometry.target.paddedVocabularySize));
   put(DecodeTensor::ArgmaxValues, samplingWorkspace.argmaxValuesBytes);
@@ -144,9 +152,9 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
   // kernel's tiles are 128 wide, the GGUF one's 64 — reserve the latter's.
   const uint64_t headTiles = geometry.target.paddedVocabularySize / 64;
   put(DecodeTensor::HeadArgmaxValues,
-      bytesFor<float>(uint64_t{r} * headTiles));
+      bytesFor<float>(finalHiddenRows * headTiles));
   put(DecodeTensor::HeadArgmaxIndices,
-      bytesFor<uint32_t>(uint64_t{r} * headTiles));
+      bytesFor<uint32_t>(finalHiddenRows * headTiles));
   put(DecodeTensor::TargetPartialMasses, samplingWorkspace.partialMassesBytes);
   put(DecodeTensor::TargetVocabularyRows, samplingWorkspace.vocabularyRowsBytes);
   put(DecodeTensor::TargetVocabularyRanges,
@@ -229,6 +237,10 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
         bytesFor<uint16_t>(geometry.draft.hiddenSize));
   }
   put(DecodeTensor::PageTable, bytesFor<RichKvPage>(kMaximumPageTableEntries));
+  put(DecodeTensor::WindowPageTable,
+      geometry.target.kvLayout.windowedLayers
+          ? bytesFor<RichKvPage>(kMaximumPageTableEntries)
+          : 0);
   put(DecodeTensor::IndexTable,
       geometry.target.kvLayout.indexDimension
           ? bytesFor<RichKvPage>(kMaximumPageTableEntries)
@@ -413,7 +425,12 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
   for (const ops::ProjectionShape shape : draftProjectionShapes(d)) {
     // A plain draft's dynamic and selector projections are absent (size 0).
     if (!shape.outputSize || !shape.inputSize) continue;
-    if (!nemotronDraft)
+    // Reserve the affine bound only where an affine decode plan can exist:
+    // DFlash2's 640-wide dynamic projections are block-only float segments,
+    // and validating their impossible affine form rejects the whole model.
+    const bool affinePossible =
+        shape.outputSize % kQ4StorageN == 0 && shape.inputSize % kQ4StorageN == 0;
+    if (!nemotronDraft && affinePossible)
       result.include(operators.linear().decodeScratchSize(shape));
     // Draft checkpoint images load as AF4 blocks (affine::blockImages):
     // the GGUF decode plans need their own, larger scratch bound.

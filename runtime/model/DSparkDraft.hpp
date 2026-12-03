@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DFlashDraft.hpp"
+#include "DraftRuntime.hpp"
 #include "Model.hpp"
 #include "DFlashV1Draft.hpp"
 #include "WeightImages.hpp"
@@ -62,11 +63,11 @@ struct PackedDSparkDraftFiles final {
   [[nodiscard]] WeightFile model() const;
 };
 
-class DSparkCheckpointLoader;
+class DraftCheckpointLoader;
 
 using DSparkDraftFiles =
     std::variant<PackedDSparkDraftFiles,
-                 std::reference_wrapper<DSparkCheckpointLoader>>;
+                 std::reference_wrapper<DraftCheckpointLoader>>;
 
 [[nodiscard]] DSparkDraftWeights
 loadDSparkDraftWeights(metal::MetalBackend &backend,
@@ -77,21 +78,39 @@ loadDSparkDraftWeights(metal::MetalBackend &backend,
 // (ops::DraftSelector::addDSpark) from packed buffers and the same
 // persistent context ring DFlashDraft uses. The four entry points mirror
 // DFlashDraft's so the runtime dispatches either model identically.
-class DSparkDraft final {
+class DSparkDraft final : public DraftRuntime {
 public:
   DSparkDraft(const DSparkDraftWeights &weights, metal::MetalBackend &backend,
               const ops::ExecutionPlans &operators);
 
   void addContextPrefill(metal::CommandGraph &graph,
                          DFlashPrefillBuffers buffers, uint32_t rows,
-                         std::span<const DFlashPrefillSpan> spans) const;
+                         std::span<const DFlashPrefillSpan> spans) const override;
+  // The GPU draft's explicit phases. addTransformer does not open or close
+  // a baked span: addDecode wraps all three phases in the same span the
+  // historical monolithic implementation used, while an alternate backbone
+  // backend can reuse the vocabulary/head boundary without inheriting that
+  // scheduling decision.
+  void addTransformer(metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
+                      std::span<const uint32_t> cacheLengths,
+                      const metal::MetalBuffer &devicePack = {}) const;
+  ops::PreparedInput addFinalNorm(metal::CommandGraph &graph,
+                                  const DFlashDecodeBuffers &buffers,
+                                  uint32_t lanes,
+                                  const ops::LinearPlan &headPlan) const;
+  void addVocabularyHead(metal::CommandGraph &graph,
+                         const DFlashDecodeBuffers &buffers,
+                         const ops::Projection &vocabularyProjection,
+                         const ops::LinearPlan &headPlan,
+                         const ops::PreparedInput &prepared) const;
   // `devicePack` binds the committed step's DecodeStepPackLane block: the
   // attention splits read each lane's cache length from it, which the
   // GPU-chained predraft needs — the encode cannot know them yet.
   void addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
                  const ops::Projection &vocabularyProjection,
                  std::span<const uint32_t> cacheLengths,
-                 const metal::MetalBuffer &devicePack = {}) const;
+                 const metal::MetalBuffer &devicePack,
+                 std::span<const uint32_t> passLimits) const override;
   // treeMask marks greedy, unconstrained lanes whose selector emits the
   // pool's biased runner-up per position as a comb tree's sibling leaf; 0
   // selects the chain-only pipeline.
@@ -99,10 +118,17 @@ public:
                     const ops::DraftSelectorBuffers &buffers,
                     std::span<const uint32_t> anchors,
                     std::span<const ops::SamplingPolicy> policies,
-                    uint32_t treeMask) const;
+                    uint32_t treeMask) const override;
   void addContextCommit(metal::CommandGraph &graph,
                         DFlashContextBuffers buffers,
-                        std::span<const uint32_t> startPositions) const;
+                        std::span<const uint32_t> startPositions) const override;
+  [[nodiscard]] DraftKind draftKind() const noexcept override {
+    return DraftKind::DSpark;
+  }
+  [[nodiscard]] bool chainable() const noexcept override { return true; }
+  [[nodiscard]] const DSparkDraft *asDSpark() const noexcept override {
+    return this;
+  }
   // The loaded weights: RICHENGINE_DRAFT_CONF scores the proposals the
   // loaded-but-unused confidence head gives them.
   const DSparkDraftWeights &weights() const { return weights_; }

@@ -129,6 +129,42 @@ struct GgufDecodeParams {
 };
 static_assert(sizeof(GgufDecodeParams) == 20, "GGUF decode parameters are 20 bytes on both sides");
 
+// Direct packed-int4 Q4_0 decode (kernels/shared/gguf_i4b.metal). Weights are
+// K-major packed signed nibbles with adjacent output columns in one byte and
+// fp16 scales per 32 inputs, both planes row-pitched by `weight_rows` (the
+// image's padded row count). The dispatch contract otherwise mirrors the
+// staged decode's, including split partials and counters.
+struct GgufI4bDecodeParams {
+  uint32_t input_size;   // K
+  uint32_t splits;       // K partitions; 1 = no cross-threadgroup reduction
+  uint32_t out_stride;   // columns of a destination row
+  uint32_t out_offset;   // first destination column of the tensor
+  uint32_t spread;       // kept for dispatch-shape parity; the direct walk is lockstep
+  uint32_t weight_rows;  // padded output rows backing the K-major planes
+  uint32_t sum_rows;     // row stride of the oQ-i4b activation group sums; unused by Q4_0 i4b
+};
+static_assert(sizeof(GgufI4bDecodeParams) == 28, "i4b decode parameters are 28 bytes on both sides");
+
+// Direct packed-int4 prefill: one threadgroup per 16-row by 64-column tile.
+struct GgufI4bPrefillParams {
+  uint32_t input_size;   // K
+  uint32_t rows;         // live rows of the chunk
+  uint32_t storage_rows; // row stride/storage of input and output
+  uint32_t out_stride;   // columns of a destination row
+  uint32_t out_offset;   // first destination column of the segment
+  uint32_t weight_rows;  // padded output rows backing the K-major planes
+  uint32_t sum_rows;     // row stride of the oQ-i4b activation group sums; unused by Q4_0 i4b
+};
+static_assert(sizeof(GgufI4bPrefillParams) == 28, "i4b prefill parameters are 28 bytes on both sides");
+
+// Per-64-input activation sums of the exact affine oQ-i4b correction path.
+struct GgufOqi4SumParams {
+  uint32_t input_size;    // K
+  uint32_t rows;          // live rows
+  uint32_t storage_rows;  // padded row storage
+};
+static_assert(sizeof(GgufOqi4SumParams) == 12, "oQ-i4b sum parameters are 12 bytes on both sides");
+
 // The fused greedy head (gguf_decode_sg_*_l*_amax): the decode's parameters
 // plus the fused argmax's lane semantics, one payload for the kernel.
 struct GgufHeadArgmaxParams {
@@ -138,6 +174,17 @@ struct GgufHeadArgmaxParams {
 static_assert(sizeof(GgufHeadArgmaxParams) ==
                   52 + 4 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
               "GGUF head argmax parameters differ across the ABI");
+
+// Same fused greedy head over a direct oQ-i4b plane: the base head payload
+// plus the padded K-major weight-row pitch and activation-sum row stride.
+struct GgufOqi4HeadParams {
+  GgufHeadArgmaxParams head;
+  uint32_t weight_rows;
+  uint32_t sum_rows;
+};
+static_assert(sizeof(GgufOqi4HeadParams) ==
+                  60 + 4 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
+              "oQ-i4b head argmax parameters differ across the ABI");
 
 // Decode of a fused projection: up to three column segments of any formats in
 // one dispatch, tiles in segment order.
@@ -212,3 +259,17 @@ struct GgufFloatParams {
   uint32_t out_offset;  // first destination column
 };
 static_assert(sizeof(GgufFloatParams) == 20, "GGUF float parameters are 20 bytes on both sides");
+
+// Two independent same-input float projections in one flattened width-8/16
+// tile grid (gguf_float_pair_*): output0's tiles first, then output1's. The
+// per-projection scalar parameters are reconstructed in the kernel, so each
+// column keeps the unpaired kernel's arithmetic and reduction order exactly.
+struct GgufFloatPairParams {
+  uint32_t rows;
+  uint32_t input_size;
+  uint32_t output_size[2];
+  uint32_t out_stride[2];
+  uint32_t out_offset[2];
+  uint32_t tile_cols[2];  // 8 or 16, matching each projection's unpaired geometry
+};
+static_assert(sizeof(GgufFloatPairParams) == 40, "GGUF float pair parameters are 40 bytes on both sides");

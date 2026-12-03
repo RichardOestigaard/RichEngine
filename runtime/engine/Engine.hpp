@@ -4,7 +4,7 @@
 #include "engine/cache/Cache.hpp"
 #include "engine/memory/MemoryGovernor.hpp"
 #include "engine/Scheduler.hpp"
-#include "engine/wire/Types.hpp"
+#include "engine/Types.hpp"
 #include "engine/memory/WriteBehind.hpp"
 #include "ops/PagedKv.hpp"
 
@@ -35,6 +35,10 @@ inline constexpr double kResourceWaitTimeoutMilliseconds = 30000.0;
 struct EngineConfig final {
   uint32_t maxContext = kv::kMaximumLogicalTokens;
   uint32_t vocabularySize = std::numeric_limits<uint32_t>::max();
+  // Runtime admission ceiling. Zero selects the automatic width, which a
+  // bootstrap resolves once from the memory plan; direct engines use the
+  // physical width. A larger value is bounded by the compiled ABI width.
+  uint32_t maxBatchWidth = 0;
   // Patches per image the server's --max-image-pixels allows; zero rejects
   // images.
   uint32_t maxImagePatches = ops::kMaximumImagePatches;
@@ -59,6 +63,14 @@ struct EngineConfig final {
   // (MemoryGovernor::setServing).
   std::function<void(bool)> serving;
 };
+
+// The effective admission ceiling a config value denotes: automatic or
+// excessive values become the compiled ABI's physical width.
+[[nodiscard]] inline uint32_t
+normalizedMaximumBatchWidth(uint32_t configured) noexcept {
+  constexpr uint32_t physical = model::ExecutionLimits::maximumBatchWidth;
+  return configured && configured < physical ? configured : physical;
+}
 
 // The progress checkpoints a request plans between the point it resumes from
 // and its replay boundary: the multiples of `interval` at least one prefill
@@ -100,6 +112,7 @@ struct EngineSnapshot final {
   SchedulerSnapshot scheduler;
   CacheSnapshot resources;
   uint32_t maximumContextTokens = 0;
+  uint32_t maximumBatchWidth = model::ExecutionLimits::maximumBatchWidth;
   uint64_t submitted = 0;
   uint64_t completed = 0;
   uint64_t cancelled = 0;

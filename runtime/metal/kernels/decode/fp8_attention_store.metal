@@ -1,4 +1,5 @@
 #include "metal/kernels/common/paged_store_row_fp8.h"
+#include "metal/kernels/common/lane_bindings.h"
 
 // FP8 E4M3 verify stores: the INT8 entries' group walk with the e4m3 row
 // quantization of paged_store_row_fp8.h.
@@ -8,8 +9,7 @@
 template <uint KVHeads, uint HeadDim = RICHENGINE_KV_HEAD_DIMENSION>
 inline void richengine_store_fp8_verify_phase(
     device const bfloat *chunk_keys, device const bfloat *chunk_values,
-    device const RichKvPage *page_table0, device const RichKvPage *page_table1,
-    device const RichKvPage *page_table2, device const RichKvPage *page_table3,
+    RICHENGINE_LANE_PARAMS(device const RichKvPage *, page_table),
     constant RichChunkedPrefillParams *params,
     threadgroup float *maxima, uint group, uint thread_index, uint simd_lane,
     uint simd_group) {
@@ -26,9 +26,7 @@ inline void richengine_store_fp8_verify_phase(
       thread_index >= HeadDim)
     return;
   device const RichKvPage *page_table =
-      batch == 0 ? page_table0
-                 : (batch == 1 ? page_table1
-                               : (batch == 2 ? page_table2 : page_table3));
+      RICHENGINE_LANE_SELECT(batch, page_table);
   constexpr ulong lane_tensor_stride =
       ulong(KVHeads) * RICHENGINE_VERIFY_CHUNK_STRIDE * HeadDim;
   chunk_keys += batch * lane_tensor_stride;
@@ -48,19 +46,17 @@ inline void richengine_store_fp8_verify_phase(
   kernel void Name(                                                            \
       device const bfloat *chunk_keys [[buffer(0)]],                           \
       device const bfloat *chunk_values [[buffer(1)]],                         \
-      device const RichKvPage *page_table0 [[buffer(2)]],                    \
-      device const RichKvPage *page_table1 [[buffer(3)]],                    \
-      device const RichKvPage *page_table2 [[buffer(4)]],                    \
-      device const RichKvPage *page_table3 [[buffer(5)]],                    \
-      constant RichChunkedPrefillParams *params [[buffer(6)]],               \
+      RICHENGINE_LANE_BUFFER_ARGS(device const RichKvPage *, page_table, 2), \
+      constant RichChunkedPrefillParams *params                              \
+          [[buffer(2 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                    \
       uint group [[threadgroup_position_in_grid]],                             \
       uint thread_index [[thread_index_in_threadgroup]],                       \
       uint simd_lane [[thread_index_in_simdgroup]],                            \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
     threadgroup float maxima[HeadDim / 32];                                    \
     richengine_store_fp8_verify_phase<Heads, HeadDim>(                             \
-        chunk_keys, chunk_values, page_table0, page_table1, page_table2,       \
-        page_table3, params, maxima, group, thread_index, simd_lane,           \
+        chunk_keys, chunk_values, RICHENGINE_LANE_VALUES(page_table),        \
+        params, maxima, group, thread_index, simd_lane,                        \
         simd_group);                                                           \
   }
 

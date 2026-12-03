@@ -1093,6 +1093,7 @@ PAGED_VERIFY_REDUCE_ENTRY_BOTH(verify_attention_reduce_kv2_g8, verify_attention_
 // factor. `packed_qkv` is the lane's [q|gate]xQHeads + [k|v]xKVHeads rows and
 // `hidden` its [row][query head][dimension] gate output.
 template <uint KVHeads, uint QueryHeadsPerKVHead,
+          uint HeadDim = RICHENGINE_KV_HEAD_DIMENSION,
           uint VRows = RICHENGINE_TARGET_VERIFY_ROWS>
 inline void richengine_verify_attention_reduce_gate_phase(
     device const bfloat *partials, device const float *statistics,
@@ -1102,7 +1103,7 @@ inline void richengine_verify_attention_reduce_gate_phase(
     uint thread_index, threadgroup float *weights, threadgroup float *group_values,
     RichDuoAttentionPolicy duo = {}) {
   constexpr uint QHeads = KVHeads * QueryHeadsPerKVHead;
-  constexpr uint D = RichKvHeadDimension;
+  constexpr uint D = HeadDim;
   constexpr uint PackedStride = 2 * QHeads * D + 2 * KVHeads * D;
   constexpr ushort M = VRows * QueryHeadsPerKVHead;
   const uint kv_head = group.x;
@@ -1115,7 +1116,7 @@ inline void richengine_verify_attention_reduce_gate_phase(
   constexpr ulong group_stride =
       ulong(RICHENGINE_VERIFY_CHUNK_STRIDE) * QueryHeadsPerKVHead * D;
   const bfloat value = richengine_attention_reduce_value<QueryHeadsPerKVHead,
-                                                     VRows>(
+                                                     VRows, HeadDim>(
       partials, statistics, lane_params.committed_tokens, lane_params.active_rows,
       lane_params.split_count,
       (ulong(batch) * KVHeads + kv_head) * lane_params.slot_splits, fused_row,
@@ -1146,7 +1147,9 @@ inline void richengine_verify_attention_reduce_gate_phase(
       uint thread_index [[thread_index_in_threadgroup]]) {                      \
     threadgroup float weights[RichVerifyMaximumSplits];                       \
     threadgroup float group_values[8];                                          \
-    richengine_verify_attention_reduce_gate_phase<Heads, Group, VRows>(           \
+    richengine_verify_attention_reduce_gate_phase<Heads, Group,                \
+                                                   RICHENGINE_KV_HEAD_DIMENSION, \
+                                                   VRows>(                      \
         partials, statistics, output, packed_qkv, hidden, params, group,        \
         thread_index, weights, group_values);                                   \
   }
@@ -1159,6 +1162,33 @@ PAGED_VERIFY_REDUCE_GATE_BOTH(verify_attention_reduce_gate, verify_attention_red
 PAGED_VERIFY_REDUCE_GATE_BOTH(verify_attention_reduce_gate_kv4_g4, verify_attention_reduce_gate_kv4_g4_m8, 4, 4)
 PAGED_VERIFY_REDUCE_GATE_BOTH(verify_attention_reduce_gate_kv2_g8, verify_attention_reduce_gate_kv2_g8_m8, 2, 8)
 #undef PAGED_VERIFY_REDUCE_GATE
+
+// MiniCPM5-MoE's head-dimension-128 form of the fused reduce/gate.
+#define PAGED_VERIFY_REDUCE_GATE_HD(Name, Heads, Group, HeadDim, VRows)       \
+  kernel void Name(                                                             \
+      device const bfloat *partials [[buffer(0)]],                               \
+      device const float *statistics [[buffer(1)]],                             \
+      device bfloat *output [[buffer(2)]],                                      \
+      device const bfloat *packed_qkv [[buffer(3)]],                            \
+      device bfloat *hidden [[buffer(4)]],                                      \
+      constant RichVerifyAttentionParams *params [[buffer(5)]],               \
+      uint3 group [[threadgroup_position_in_grid]],                             \
+      uint thread_index [[thread_index_in_threadgroup]]) {                      \
+    threadgroup float weights[RichVerifyMaximumSplits];                       \
+    threadgroup float group_values[8];                                          \
+    richengine_verify_attention_reduce_gate_phase<Heads, Group, HeadDim,        \
+                                                   VRows>(                      \
+        partials, statistics, output, packed_qkv, hidden, params, group,        \
+        thread_index, weights, group_values);                                   \
+  }
+#define PAGED_VERIFY_REDUCE_GATE_HD_BOTH(Name, Name8, Heads, Group, HeadDim)   \
+  PAGED_VERIFY_REDUCE_GATE_HD(Name, Heads, Group, HeadDim,                     \
+                              RICHENGINE_TARGET_VERIFY_ROWS)                   \
+  PAGED_VERIFY_REDUCE_GATE_HD(Name8, Heads, Group, HeadDim, 8)
+PAGED_VERIFY_REDUCE_GATE_HD_BOTH(verify_attention_reduce_gate_k2q16d128,
+                                 verify_attention_reduce_gate_k2q16d128_m8,
+                                 2, 16, 128)
+#undef PAGED_VERIFY_REDUCE_GATE_HD
 
 // The reduce entries of the head-dimension variants: their threadgroups are
 // the head dimension (128 and 64), the same grids as the 256-dimension

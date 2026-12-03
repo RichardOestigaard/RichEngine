@@ -9,7 +9,7 @@ the current tree (`decisions.py`/`dfa.py` still absent from SERVER_FILES).
 ## Stop-the-line (ship-blocking)
 
 - [ ] **#1 Architecture gate red.** `dev/tools/check_architecture.py` reports
-  ~29 violations on the working tree (5× `ops → model/ModelPolicy.hpp` deps:
+  ~29 violations on the working tree (5× `ops → ModelPolicy.hpp` deps:
   `GDN.cpp:3`, `MoE.cpp:4`, `Linear.cpp:3`, `ExecutionPlans.cpp:4`,
   `DraftAttention.cpp:4`; 1× `metal/MetalEncode.mm:8`; 17× `graph.add(` in
   `model/` TUs; 6× sleep-counting clocks in `Runtime.mm:465,792,796,810`,

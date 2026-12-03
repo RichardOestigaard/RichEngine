@@ -272,6 +272,9 @@ struct AttentionBlocks final {
   metal::MetalBuffer counts;
   uint32_t stride = 0;
   uint32_t list = 0;
+  // Tree verify only: the QSA-filtered scratch-slot masks, one uint per
+  // packed row. Empty in chain and dense verifies.
+  metal::MetalBuffer rowMasks{};
 };
 
 // Rows whose block masks become block lists (PagedAttention::addBlockLists):
@@ -367,7 +370,8 @@ public:
                        metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
                        metal::MetalBuffer queries, metal::MetalBuffer chunkKeys,
                        metal::MetalBuffer chunkValues, uint32_t tokens,
-                       uint32_t stride, uint32_t queryHeads, kv::Layout layout);
+                       uint32_t stride, uint32_t queryHeads, kv::Layout layout,
+                       bool queryGate = false);
   // `queryGate` selects the sigmoid gate of the gated rows or the plain
   // gather of the no-gate targets (dense, LFM2); `headGate` selects LFM3's
   // per-head sigmoid gate, reading `packed` as the [row][head] gate buffer.
@@ -396,7 +400,8 @@ public:
                       metal::MetalBuffer queries, metal::MetalBuffer chunkKeys,
                       metal::MetalBuffer chunkValues, uint32_t queryHeads,
                       kv::Layout layout, uint32_t lanes,
-                      uint32_t rows = kv::kVerifyRows);
+                      uint32_t rows = kv::kVerifyRows,
+                      bool queryGate = false);
   // Also writes the out-projection's `input` table into `scratch` when it is
   // not Plain, and throws when `scratch` cannot hold it.
   static PreparedInput addVerifyGate(metal::CommandGraph &graph,

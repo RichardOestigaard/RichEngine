@@ -959,14 +959,19 @@ Program::DirectTiming Program::evaluate(const Binding &binding, EvalPath path, u
         request = requestWith(statsArg);
         if (!request) continue;
         impl_->guarded("completion handler", [&] {
+          // A block nested in this reference-capturing lambda inherits the
+          // reference: capturing evaluate's outcome directly would leave an
+          // asynchronous completion reading a dead stack slot. The
+          // lambda-local copy is captured by value and retains it.
+          const std::shared_ptr<Outcome> outcomeCopy = outcome;
           [request setCompletionHandler:^(BOOL success, NSError *error) {
-            std::lock_guard lock(outcome->mutex);
-            outcome->finished = true;
+            std::lock_guard lock(outcomeCopy->mutex);
+            outcomeCopy->finished = true;
             if (!success)
-              outcome->failure = std::make_exception_ptr(std::runtime_error(
+              outcomeCopy->failure = std::make_exception_ptr(std::runtime_error(
                   std::string("ANE evaluation reported failure") +
                   (error ? std::string(": ") + error.description.UTF8String : std::string())));
-            outcome->changed.notify_all();
+            outcomeCopy->changed.notify_all();
           }];
         });
         try {

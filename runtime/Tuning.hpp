@@ -6,6 +6,11 @@
 // once-read semantics the scattered `static const` reads had. Flag
 // conventions are preserved from Env.hpp — a "(presence)" comment means
 // envFlag, "=1" means envFlagOn, a bare name means envUint parse-or-default.
+//
+// RICHENGINE_MAX_BATCH_WIDTH is the process admission ceiling resolved in
+// engine/Bootstrap.mm before the runtime exists: a positive integer narrows
+// the configured or memory-afforded width, clamped to the compiled ABI. It
+// cannot widen a width4 build; use the opt-in width8 engine for lanes 5-8.
 
 #include "Env.hpp"
 #include "metal/abi/ExecutionGeometry.h"
@@ -85,8 +90,10 @@ struct Tuning {
   // passes launch tile-major — threadgroups sweep an expert tile's column
   // blocks for every grouped tile at one column, so same-expert row-tiles
   // read identical weight slices back-to-back (L2 reuse) instead of each
-  // tile streaming its whole slab before the next. A/B candidate.
+  // tile streaming its whole slab before the next. Ungated latent GGUF
+  // experts use it by default; the flag opts other layouts in.
   bool moeTileMajor = false;      // RICHENGINE_MOE_TILE_MAJOR (presence)
+  bool moeTileMajorOff = false;   // RICHENGINE_MOE_TILE_MAJOR_OFF (presence)
   // ops/MoE.cpp, metal/kernels/shared/moe*.metal: affine decode gate/up
   // reads each grouped row's input through grouped_routes; fused GGUF decode
   // resolves its column tiles indirectly and sparsely gathers the rest.
@@ -125,6 +132,9 @@ struct Tuning {
   uint32_t ggufFloatSplits = 16; // RICHENGINE_GGUF_FLOAT_SPLITS (16/8/4)
   // ops/Linear.cpp, model/RuntimeArenas.hpp
   bool prefillFastInt8 = false; // RICHENGINE_PREFILL_FAST_INT8 (presence)
+  // Vetoes prefillFastInt8 even when a family maker promotes it on: the
+  // rollback path for a per-family default (PROMOTION.md). Presence.
+  bool prefillFastInt8Off = false; // RICHENGINE_PREFILL_FAST_INT8_OFF (presence)
   // ops/PagedAttention.cpp: opt-in INT8-query (q8q) attention scoring on
   // INT8 pages — RICHENGINE_Q8Q_ATTENTION (presence), and the
   // pages-per-split at which a split's query quantization pays —
@@ -267,6 +277,7 @@ struct Tuning {
   // proposal suffix before verify (draft_conf_score + VerifyRowsParams's
   // conf_min). 0 disables.
   double draftConfMin = 0.0;        // RICHENGINE_DRAFT_CONF_MIN
+  double verifyCostScale = 1.0;     // RICHENGINE_VERIFY_COST_SCALE
   // LiLiCorr's lattice-walk softmax confidence floor: the first proposal
   // under it cuts the lane's suffix before verify. 0 disables.
   double lilicorrPmin = 0.0;        // RICHENGINE_LILICORR_PMIN
@@ -304,6 +315,7 @@ struct Tuning {
   // value is the default and an explicitly set variable overrides it.
   bool draftBypassExpectSet = false;
   bool draftConfMinSet = false;
+  bool verifyCostScaleSet = false;
   bool lilicorrPminSet = false;
   bool ngramDraftExpectSet = false;
   bool ngramWarmupSet = false;
@@ -321,6 +333,7 @@ struct Tuning {
   uint32_t aneWaitMs = 3;           // RICHENGINE_ANE_WAIT_MS
   const char *aneMedusa = nullptr;  // RICHENGINE_ANE_MEDUSA path
   const char *anePredraft = nullptr; // RICHENGINE_ANE_PREDRAFT path
+  const char *aneDspark = nullptr;  // RICHENGINE_ANE_DSPARK path
   bool diffusionAr = false;         // RICHENGINE_DIFFUSION_AR=1
   // model/DFlashTwoDraft.cpp
   bool dflashPoolSet = false;       // RICHENGINE_DFLASH_POOL (presence)
@@ -429,6 +442,7 @@ inline Tuning makeTuning() {
   t.moeSmallRows = envFlag("RICHENGINE_MOE_SMALL_ROWS");
   t.moeRouteM16 = envFlag("RICHENGINE_MOE_ROUTE_M16");
   t.moeTileMajor = envFlag("RICHENGINE_MOE_TILE_MAJOR");
+  t.moeTileMajorOff = envFlag("RICHENGINE_MOE_TILE_MAJOR_OFF");
   t.moeIndirectGather = envFlag("RICHENGINE_MOE_INDIRECT");
   if (const char *value = std::getenv("RICHENGINE_MOE_INDIRECT_DISPATCH")) {
     const std::string_view mode(value);
@@ -443,6 +457,7 @@ inline Tuning makeTuning() {
   t.ggufFloatNaStep = envUint("RICHENGINE_GGUF_FLOAT_NA_STEP", 32);
   t.ggufFloatSplits = envUint("RICHENGINE_GGUF_FLOAT_SPLITS", 16);
   t.prefillFastInt8 = envFlag("RICHENGINE_PREFILL_FAST_INT8");
+  t.prefillFastInt8Off = envFlag("RICHENGINE_PREFILL_FAST_INT8_OFF");
   t.q8qAttention = envFlag("RICHENGINE_Q8Q_ATTENTION");
   t.q8qAttentionPages = envUint("RICHENGINE_Q8Q_ATTENTION_PAGES", 0);
   t.prefillQ4M64 = envFlag("RICHENGINE_PREFILL_Q4_M64");
@@ -520,6 +535,8 @@ inline Tuning makeTuning() {
   t.ngramDraftExpect = envDouble("RICHENGINE_NGRAM_DRAFT_EXPECT", 4.0);
   t.draftConfMinSet = envFlag("RICHENGINE_DRAFT_CONF_MIN");
   t.draftConfMin = envDouble("RICHENGINE_DRAFT_CONF_MIN", 0.0);
+  t.verifyCostScaleSet = envFlag("RICHENGINE_VERIFY_COST_SCALE");
+  t.verifyCostScale = envDouble("RICHENGINE_VERIFY_COST_SCALE", 1.0);
   t.lilicorrPminSet = envFlag("RICHENGINE_LILICORR_PMIN");
   t.lilicorrPmin = envDouble("RICHENGINE_LILICORR_PMIN", 0.0);
   t.ngramWarmupSet = envFlag("RICHENGINE_NGRAM_WARMUP");
@@ -560,6 +577,7 @@ inline Tuning makeTuning() {
   t.aneWaitMs = envUint("RICHENGINE_ANE_WAIT_MS", 3);
   t.aneMedusa = std::getenv("RICHENGINE_ANE_MEDUSA");
   t.anePredraft = std::getenv("RICHENGINE_ANE_PREDRAFT");
+  t.aneDspark = std::getenv("RICHENGINE_ANE_DSPARK");
   t.diffusionAr = envFlagOn("RICHENGINE_DIFFUSION_AR");
   t.dflashPoolSet = envFlag("RICHENGINE_DFLASH_POOL");
   t.dflashPool = envFlagOn("RICHENGINE_DFLASH_POOL");

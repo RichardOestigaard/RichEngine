@@ -10,10 +10,12 @@ import unittest
 
 from dev.tests.tool_output import (
     project,
+    put,
     streamed_arguments,
     streamed_text,
     tool_policy,
 )
+from server import output as model_output
 from server import tool_schema
 
 SCHEMAS = {
@@ -68,9 +70,9 @@ PARSES = {
         "</parameter>\n</function>\n</tool_call>",
         [("roll_cut", {"item": "s1"})],
     ),
-    "a tool not offered": (
-        call("search", ("limit", "5"), ("query", "a b")),
-        [("search", {"limit": 5, "query": "a b"})],
+    "a parameter the tool does not declare": (
+        call("roll_cut", ("item", "s1"), ("count", "2")),
+        [("roll_cut", {"item": "s1", "count": 2})],
     ),
     "a value keeps inner newlines and markup": (
         call("roll_cut", ("item", "\nline 1\n<b>line 2</b>\n")),
@@ -378,6 +380,174 @@ class ToolCallReadingTests(unittest.TestCase):
                     self.read(call("f", *arguments), {"f": schema})[1],
                     [("f", expected)],
                 )
+
+
+class DeclaredToolFilteringTests(unittest.TestCase):
+    """Only the tools a request declares become tool calls: a call of any
+    other is the text the model wrote, counted as rejected; a cut call ends
+    as upstream 1.7.4 hardened output projection."""
+
+    def project(self, text, policy, incomplete=False, size=None):
+        """The content, calls, events and rejections of `text`."""
+        projector = model_output.StreamingToolCallProjector(policy, "test")
+        events = put(projector, text, size)
+        content, calls, owed = projector.finish(incomplete)
+        return content, calls, events + owed, projector.rejections
+
+    def test_a_call_of_an_undeclared_tool_reads_as_its_text(self):
+        text = call("search", ("limit", "5"), ("query", "a b"))
+        for size in (None, 1, 5):
+            with self.subTest(size=size):
+                content, calls, events, rejections = self.project(
+                    text, tool_policy(SCHEMAS), size=size
+                )
+                self.assertEqual((content, calls), (text, []))
+                self.assertEqual(streamed_text(events), text)
+                self.assertNotIn("tool", [kind for kind, _ in events])
+                self.assertEqual(rejections, ["undeclared"])
+
+    def test_an_undeclared_call_keeps_the_text_and_calls_around_it(self):
+        undeclared = call("search", ("query", "x"))
+        declared = call("roll_cut", ("item", "s1"))
+        text = "Before.\n" + undeclared + "Between.\n" + declared + "\nAfter."
+        content, calls, events, rejections = self.project(text, tool_policy(SCHEMAS))
+        self.assertIn(undeclared, content)
+        self.assertTrue(content.startswith("Before.\n"), content)
+        self.assertTrue(content.endswith("After."), content)
+        self.assertEqual(
+            [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls],
+            [("roll_cut", {"item": "s1"})],
+        )
+        self.assertEqual(rejections, ["undeclared"])
+        # The text streamed in order: the rejected call's text is content.
+        self.assertEqual(streamed_text(events), content)
+
+    def test_a_call_names_a_tool_whatever_its_case(self):
+        # A name the model writes in another case is the declared tool,
+        # returned under the declared capitalization, its values converting
+        # by the declared schema.
+        for written in ("Roll_Cut", "ROLL_CUT", "roll_cut"):
+            with self.subTest(written=written):
+                content, calls, _, rejections = self.project(
+                    call(written, ("item", "s1"), ("shift", "-0.5")),
+                    tool_policy(SCHEMAS),
+                )
+                self.assertEqual((content, rejections), ("", []))
+                self.assertEqual(
+                    [
+                        (c["function"]["name"], json.loads(c["function"]["arguments"]))
+                        for c in calls
+                    ],
+                    [("roll_cut", {"item": "s1", "shift": -0.5})],
+                )
+
+    def test_a_case_match_ambiguous_between_tools_is_undeclared(self):
+        schemas = {"Tool": {}, "tool": {}}
+        content, calls, _, rejections = self.project(
+            call("TOOL"), tool_policy(schemas)
+        )
+        self.assertEqual(calls, [])
+        self.assertEqual(rejections, ["undeclared"])
+        self.assertIn("<function=TOOL>", content)
+        # An exact match names its tool even so.
+        _, calls, _, _ = self.project(call("Tool"), tool_policy(schemas))
+        self.assertEqual([c["function"]["name"] for c in calls], ["Tool"])
+
+    def test_a_cut_inside_an_undeclared_call_drops_it(self):
+        # Nothing of the call streamed, so a call the token limit cuts
+        # before its close is no call: it is dropped, and counted cut.
+        text = "Deleting.\n<tool_call>\n<function=search>\n<parameter=query>\nrm"
+        content, calls, events, rejections = self.project(
+            text, tool_policy(SCHEMAS), incomplete=True
+        )
+        self.assertEqual((content, calls), ("Deleting.\n", []))
+        self.assertNotIn("rm", content)
+        self.assertNotIn("tool", [kind for kind, _ in events])
+        self.assertEqual(rejections, ["cut"])
+
+    def test_a_cut_inside_a_declared_call_ends_it_incomplete(self):
+        # A declared call streams as it reads, so a cut ends it with the
+        # arguments it streamed.
+        text = "<tool_call>\n<function=roll_cut>\n<parameter=item>\ns1\n</parameter>\n<parameter=cut_at>\n12:"
+        content, calls, events, rejections = self.project(
+            text, tool_policy(SCHEMAS), incomplete=True
+        )
+        arguments = '{"item":"s1","cut_at":"12:'
+        self.assertEqual(
+            [(c["function"]["name"], c["function"]["arguments"]) for c in calls],
+            [("roll_cut", arguments)],
+        )
+        self.assertEqual(streamed_arguments(events), arguments)
+        self.assertEqual(rejections, ["cut"])
+
+    def test_output_ending_inside_an_undeclared_call_reads_it_as_text(self):
+        # Output the model ended (not the token limit) closes the call it
+        # ended inside, and a call of an undeclared tool is then its text.
+        text = "<tool_call>\n<function=search>\n<parameter=query>\nx\n</parameter>\n"
+        content, calls, _, rejections = self.project(text, tool_policy(SCHEMAS))
+        self.assertEqual(calls, [])
+        self.assertIn("<function=search>", content)
+        self.assertEqual(rejections, ["undeclared"])
+
+    def test_an_undeclared_call_in_the_python_dialect_reads_as_its_text(self):
+        policy = tool_schema.ToolPolicy(
+            schemas=SCHEMAS,
+            required=False,
+            parallel=True,
+            strict=frozenset(),
+            constrained=False,
+            dialect=tool_schema.LFM25_PYTHON,
+        )
+        text = "<|tool_call_start|>[search(query='x')]<|tool_call_end|>"
+        content, calls, events, rejections = self.project(text, policy)
+        self.assertEqual(calls, [])
+        self.assertIn("search(query='x')", content)
+        self.assertEqual(rejections, ["undeclared"])
+        self.assertNotIn("tool", [kind for kind, _ in events])
+
+    def test_a_second_python_call_after_a_rejected_one_still_reads(self):
+        policy = tool_schema.ToolPolicy(
+            schemas=SCHEMAS,
+            required=False,
+            parallel=True,
+            strict=frozenset(),
+            constrained=False,
+            dialect=tool_schema.LFM25_PYTHON,
+        )
+        text = (
+            "<|tool_call_start|>[search(query='x'), roll_cut(item='s1')]"
+            "<|tool_call_end|>"
+        )
+        content, calls, _, rejections = self.project(text, policy)
+        self.assertEqual(
+            [(c["function"]["name"], json.loads(c["function"]["arguments"])) for c in calls],
+            [("roll_cut", {"item": "s1"})],
+        )
+        self.assertIn("search(query='x')", content)
+        self.assertEqual(rejections, ["undeclared"])
+
+    def test_arguments_object_validation(self):
+        self.assertTrue(model_output._arguments_object('{"a": 1}'))
+        self.assertTrue(model_output._arguments_object("{}"))
+        self.assertFalse(model_output._arguments_object('{"a": 1'))
+        self.assertFalse(model_output._arguments_object("[1]"))
+        self.assertFalse(model_output._arguments_object("1"))
+        self.assertFalse(model_output._arguments_object(""))
+
+    def test_rejected_calls_counters(self):
+        counters = model_output.RejectedCalls()
+        self.assertEqual(
+            counters.stats(), {"undeclared": 0, "invalid_arguments": 0, "cut": 0}
+        )
+        counters.add(["undeclared", "cut", "undeclared"])
+        self.assertEqual(
+            counters.stats(), {"undeclared": 2, "invalid_arguments": 0, "cut": 1}
+        )
+        self.assertEqual(
+            model_output.rejected_calls_line(["undeclared", "cut", "undeclared"]),
+            "2 undeclared tool · 1 cut before its close",
+        )
+        self.assertEqual(model_output.rejected_calls_line([]), "")
 
 
 if __name__ == "__main__":

@@ -144,7 +144,9 @@ inline void richengine_sparse_softmax_lane(
     threadgroup atomic<uint, thread_scope_threadgroup> *rescale,
     threadgroup const float *key_scales, threadgroup const float *value_scales,
     threadgroup const uint *entries, uint first_position, uint active_rows,
-    uint lane_index, float qk_scale) {
+    uint lane_index, float qk_scale, device const uint *tree_masks = nullptr,
+    uint tree_anchor = 0) {
+  const bool tree = tree_masks != nullptr;
   constexpr uint TokensPerLane = 8;
   constexpr uint LanesPerRow = Tokens / TokensPerLane;
   static_assert(TokensPerLane == 2 * RichSparseBlockTokens, "a lane's tokens are two blocks");
@@ -153,6 +155,7 @@ inline void richengine_sparse_softmax_lane(
   const uint fused_row = lane_index / LanesPerRow;
   const uint column = lane_index % LanesPerRow * TokensPerLane;
   const uint row = min(fused_row / QueryHeadsPerKVHead, active_rows - 1);
+  const uint tree_row_mask = tree ? tree_masks[row] : 0u;
   const uint causal_end = first_position + row + 1;
   uint allowed = 0;
 #pragma unroll
@@ -162,9 +165,24 @@ inline void richengine_sparse_softmax_lane(
       continue;
     const uint first = (entry >> RICHENGINE_ATTENTION_BLOCK_ROW_BITS) * RichSparseBlockTokens;
 #pragma unroll
-    for (uint t = 0; t < RichSparseBlockTokens; ++t)
-      if (first + t < causal_end)
+    for (uint t = 0; t < RichSparseBlockTokens; ++t) {
+      const uint position = first + t;
+      bool visible = position < causal_end;
+      if (tree) {
+        // Verify scratch slots are physical tree rows, not logical depths.
+        // Committed positions before the anchor are ordinary history. Slots
+        // at or past it are visible only when this row's filtered ancestor
+        // mask names their physical producer row.
+        if (position < tree_anchor) {
+          visible = true;
+        } else {
+          const uint source_row = position - tree_anchor;
+          visible = source_row < 32 && ((tree_row_mask >> source_row) & 1u);
+        }
+      }
+      if (visible)
         allowed |= 1u << (slot * RichSparseBlockTokens + t);
+    }
   }
   float score[TokensPerLane];
 #pragma unroll
@@ -237,7 +255,8 @@ inline void richengine_sparse_attention_tile(
     uint split, device bfloat *partials, device float *statistics, ulong slot,
     float qk_scale,
     threadgroup RichSparseScratch<CacheElement, RowsPerTile * QueryHeadsPerKVHead, D> &scratch,
-    uint thread_index) {
+    uint thread_index, device const uint *tree_masks = nullptr,
+    uint tree_anchor = 0) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
   constexpr ushort N = RichSparseStep<CacheElement>::Tokens;
   constexpr uint Blocks = RichSparseStep<CacheElement>::Blocks;
@@ -341,7 +360,7 @@ inline void richengine_sparse_attention_tile(
           scratch.scores, scratch.probabilities, scratch.row_max, scratch.row_sum,
           scratch.previous_scale, &scratch.rescale, scratch.key_scales,
           scratch.value_scales, scratch.entries, first_position, active_rows, lane,
-          qk_scale);
+          qk_scale, tree_masks, tree_anchor);
     threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
     if (atomic_load_explicit(&scratch.rescale, memory_order_relaxed)) {
 #pragma unroll

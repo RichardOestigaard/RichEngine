@@ -1,8 +1,9 @@
 #pragma once
 
 #include "engine/memory/ElasticMemory.hpp"
+#include <functional>
 #include "engine/memory/MemoryGovernor.hpp"
-#include "engine/wire/NativeRuntime.hpp"
+#include "wire/NativeRuntime.hpp"
 #include "metal/MetalBackend.hpp"
 
 #include <cstdint>
@@ -64,12 +65,38 @@ public:
   // runs the passes without one, as a model without streamed experts does.
   void setElasticMemory(ElasticMemory *elastic) noexcept { elastic_ = elastic; }
 
+  // A pressure sample's observer, wired by the assembly that owns this
+  // control: the effective-pressure flag, whether the host reads below its
+  // reserve, the host headroom and the pass's awake clock. The engine
+  // reports what it measured; which mechanism listens is not its policy.
+  void setPressureListener(
+      std::function<void(bool pressureActive, bool hostBelowReserve,
+                         uint64_t hostHeadroomBytes, MemoryPressure pressure,
+                         double nowMilliseconds)>
+          listener) {
+    pressureListener_ = std::move(listener);
+  }
+
+  // Pressure/headroom sampling and policy-state updates safe while a command
+  // is in flight. This observes only: it never reclaims, allocates, releases
+  // weights, or grows elastic memory. The transport uses it so dwell-based
+  // features can transition during continuous decode; full reclaim still
+  // waits for run()'s command-free point.
+  void observe(MemoryPressure pressure) { static_cast<void>(sample(pressure)); }
+
   // One memory-control pass at a command-free point. True while transfers
   // in flight hold back part of the target: the transport runs it again at
   // the next command-free point.
   [[nodiscard]] bool run(MemoryPressure pressure);
 
 private:
+  struct Observation final {
+    double nowMilliseconds = 0.0;
+    MemoryGovernorSnapshot memory;
+    ResourceWaitSnapshot wait;
+  };
+  [[nodiscard]] Observation sample(MemoryPressure pressure);
+
   // Records when a pass first finds a chunk of the elastic memory that
   // reclaim gave back (its own releases and the rest alike).
   void noteElasticShrinks(double nowMilliseconds);
@@ -84,6 +111,8 @@ private:
   MemoryGovernor &governor_;
   metal::MetalBackend &backend_;
   NativeRuntime &loop_;
+  std::function<void(bool, bool, uint64_t, MemoryPressure, double)>
+      pressureListener_;
   MemoryStatusReporter reporter_;
   MemoryPressurePolicy policy_;
   ElasticMemory *elastic_ = nullptr;

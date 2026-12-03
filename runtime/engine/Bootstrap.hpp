@@ -2,9 +2,9 @@
 
 #include "AwakeClock.hpp"
 #include "engine/memory/MemoryControl.hpp"
-#include "engine/wire/NativeRuntime.hpp"
+#include "wire/NativeRuntime.hpp"
 #include "engine/RuntimeResources.hpp"
-#include "engine/wire/Status.hpp"
+#include "wire/Status.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -101,6 +101,14 @@ private:
 protocolLimitsFor(const model::ModelCapabilities &capabilities,
                   uint32_t maxContext) noexcept;
 
+// The process lifetime admission ceiling: RICHENGINE_MAX_BATCH_WIDTH when it
+// is a positive integer, otherwise `configured`, otherwise the width whose
+// lane state the memory plan affords. Every result clamps to the compiled ABI
+// width and to at least one lane.
+[[nodiscard]] uint32_t
+resolveMaximumBatchWidth(uint32_t configured,
+                         const EngineMemoryBreakdown &budget) noexcept;
+
 struct RuntimeBootstrapConfig {
     RuntimeResourcesConfig resources;
     // Passed to resources as preferBlockWeights: a dense MLX target loads its
@@ -152,6 +160,12 @@ public:
     // (MemoryControl::run).
     [[nodiscard]] bool controlPass(MemoryPressure pressure) {
         return memoryControl_.run(pressure);
+    }
+    // The pressure sample the transport may take while a command is in
+    // flight (MemoryControl::observe); it updates policy state but reclaims
+    // nothing.
+    void observeMemoryPressure(MemoryPressure pressure) {
+        memoryControl_.observe(pressure);
     }
     // The status document, with the metrics and the loop timing the
     // transport keeps.

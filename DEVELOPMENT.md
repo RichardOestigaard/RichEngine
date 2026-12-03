@@ -134,6 +134,7 @@ loopback, so use a listener that includes loopback when launching agents locally
 | `--revision` | Default branch | Select an upstream target branch, tag, or commit. See [revisions](#revisions). |
 | `--draft-model` | Matching DFlash2 checkpoint | Override the draft with a compatible repository or local directory. See [drafts](#drafts). |
 | `--language-only` | Off | Skip vision loading; image and PDF input is rejected. See [vision](#vision). |
+| `--thin` | Off | Experimental MLX target storage: keep packed weights and drop source payload links after the cache validates. See [revisions](#revisions). |
 | `--offline` | Off | Start the installed model without asking the Hub, as `HF_HUB_OFFLINE=1` does. See [revisions](#revisions). |
 | `--host` | `127.0.0.1` | HTTP bind address. |
 | `--port` | `RICHENGINE_PORT` or `8000` | HTTP port. |
@@ -144,6 +145,7 @@ loopback, so use a listener that includes loopback when launching agents locally
 | `--persistent-cache` | Off | Keep the SSD cache across restarts; needs `--max-cache-disk`. See [persistent cache](#persistent-cache). |
 | `--cache-dir` | `~/Library/Caches/RichEngine/prefix-cache` | Where `--persistent-cache` keeps its files. |
 | `--kv-format` | `int8` | Target KV storage: `int8`, `int4`, `bf16`, or `fp8e4m3`. See [KV cache formats](README.md#kv-cache-formats). |
+| `--engine` | `RICHENGINE_ENGINE` or `width4` | Decode engine ABI: `width4`, or opt-in `width8`; a missing or incomplete width8 sibling falls back to width4. `RICHENGINE_MAX_BATCH_WIDTH` can lower either engine's admission width. |
 | `--weight-layout` | `auto` | Kernel layout MLX and draft weights load as: `auto` (the engine's choice — affine for MLX targets today), `block` (the GGUF layout; falls back to affine where a model has no block form), or `affine`. GGUF targets always load `block`. |
 | `--decode-share` | `0.5` | Decode time owed per unit of prefill time while other requests generate. Higher keeps their output faster during a long prompt and slows that prompt; `0` alternates one command each. |
 | `--max-image-pixels` | `4194304` | Maximum resized pixels per image. An image's vision scratch grows with its patches (pixels / 256), to about 600 MiB at the default. |
@@ -155,6 +157,13 @@ loopback, so use a listener that includes loopback when launching agents locally
 | `--allow-idle-sleep` | Off | Let the Mac sleep automatically while requests run; by default it stays awake until they finish (the display may still sleep). |
 | `--disable-ane` | Off | Prefill on the GPU alone. By default a dense model's long prompts also use the Neural Engine when that is faster. See [Neural Engine prefill](#neural-engine-prefill). |
 | `--no-webui` | Off | Disable the chat page. |
+
+Width eight is never the default. Source checkouts build `build-w8` on demand
+when `--engine width8` or `RICHENGINE_ENGINE=width8` selects it; releases ship
+it under `engine/w8`. `RICHENGINE_MAX_BATCH_WIDTH=4` keeps a width8 process at
+the width4 admission ceiling, while lower positive values narrow either engine.
+For GGUF targets, width8 validation used `RICHENGINE_GGUF_DECODE64=1`; that
+kernel path remains a separate runtime opt-in.
 
 RichEngine sizes memory and context when it starts. Its Metal budget is the
 GPU's recommended working set less a small margin; `--max-memory` can only
@@ -353,14 +362,18 @@ richengine serve --model mlx-community/Qwen3.8-27B-4bit --language-only
 A model ID with `--revision`, `--language-only` or `--draft-model` is a
 separate installation from the same ID without them.
 
-The Gemma 4 families (`Gemma4-26B-A4B`,
-`DiffusionGemma-26B-A4B`) are neither GGUF nor MLX targets: upstream.py
-packs the safetensors checkpoint into a local
-`richengine-packed-q4-*` package at install time (`install/pack.py`),
-including the plain DFlash draft for the AR model and the
-self-conditioning/encoder-scalar files for the diffusion model. Their
-packages live under `models/.packed/`, and everything else in this
-section — revisions, pins, atomic links — applies unchanged.
+The packed-install families (`Gemma4-26B-A4B`, `Maxwell-V1.0-Flash` and
+`Qwen3.8-Flash-Next`) use their safetensors checkpoints rather than an MLX or
+GGUF image directly: upstream.py packs the checkpoint into a local
+`richengine-packed-*` package at install time (`install/pack.py`). Gemma 4
+pairs its plain DFlash draft. Maxwell currently binds the null draft because
+its MTP layer is not packed yet. Qwen3.8-Flash-Next is experimental until
+real-weight validation lands. The DiffusionGemma format exists but is disabled
+pending a numerics fix. Packed packages live under `models/.packed/`. A verified package is
+self-contained, so installation does not pin its source snapshots unless
+`RICHENGINE_PACK_KEEP_SOURCES=1` is set for offline repair; pins written by
+earlier releases are retired. Everything else in this section — revisions,
+pins, atomic links — applies unchanged.
 
 ### Revisions
 
@@ -401,6 +414,24 @@ are available, which is enough to rebuild a damaged or deleted assembly; a new
 selection needs the Hub once for its draft's default branch. The installer
 never rewrites upstream files.
 
+`--thin` is an experimental opt-in for MLX affine targets. The assembly then
+carries `target/packed-manifest.json` (a KB-scale tensor index with every
+shard digest) and `target/packed-sources` (the exact shard stamp lines used
+in the packed-cache key). Once the native loader has completed or read the
+matching shared packed-cache entry, it marks that entry validated for the
+assembly; the next start drops the target payload links and retires the
+target snapshot pin. Verification tolerates only those missing payload links,
+and only while that validated cache entry is complete. Assembly GC likewise
+stops treating those payload blobs as live. If the cache entry is removed or
+damaged, verification fails and the next prepare downloads the recorded target
+revision again, rebuilds the assembly and repacks the cache. Small metadata,
+tokenizer files, drafts and vision payload links remain ordinary assembly
+files. Validation markers are tied to the exact engine binary fingerprint;
+rebuilding the engine conservatively requires one source-backed repack before
+sources can be dropped again. Thin mode is separate selection state, is not
+used for GGUF or packed package targets, and currently rejects
+mixed-quantization oQ targets.
+
 ### Model storage
 
 Allow space for the target and BF16 draft downloads: up to about 21 GB for the
@@ -426,23 +457,31 @@ existing downloads are not moved.
 
 ### Drafts
 
-Each family names the repository of the DFlash2 checkpoint trained for it
-(`Draft` in `families.FAMILIES`), which holds it as the release publishes it:
-`config.json` and BF16 `model.safetensors` (or the shards its index names).
-Installation downloads only those files and follows the repository's default
-branch as it follows the target's ([Revisions](#revisions)); `--draft-model`
-accepts another repository, followed the same way, or a local directory that
-holds them. A checkpoint is installed only when its configuration states the
-family's draft signature (`Draft.signature`), every field and value native
-loading requires, so a draft of another architecture never replaces one that
-loads. Native loading validates the configuration against the target and
-loads the draft like a target ([Weight loading](#weight-loading)):
-`DFlash2CheckpointLoader` (`DraftCheckpoint.cpp`) plans the images of a RichEngine
-package's packed draft files, `layer-<N>.bin` and `model.bin`, and
-`AffinePreparation` quantizes each projection to 4 bits in groups of 64 as
-MLX's affine quantization rounds it and copies every other tensor as stored.
-For both families the images are byte for byte the Q4 drafts of the RichEngine
-packages.
+Each family names the repository of the draft checkpoint trained for it when
+one exists (`Draft` in `families.FAMILIES`). The checkpoint kind is
+family-specific: DFlash2/DFlash, DSpark, DSpine, LiLiCorr, or an MTP-derived
+checkpoint. Most drafts install as `config.json` plus BF16 safetensors (or the
+shards its index names); LiLiCorr installs as its published GGUF, and MTP
+support can read a checkpoint directory or sections derived from the target
+GGUF. Granite, LFM3 and the current Maxwell package have no GPU draft: their
+null draft leaves proposal generation to the n-gram predraft.
+
+Installation downloads only the draft files and follows the repository's
+default branch as it follows the target's ([Revisions](#revisions));
+`--draft-model` accepts another repository, followed the same way, or a local
+directory holding the checkpoint. A checkpoint is installed only when its
+configuration states the family's draft signature (`Draft.signature`), every
+field and value native loading requires, so a draft of another architecture
+never replaces one that loads. Families may also name alternates — for
+example Qwen3.8-27B's DSpine beside its default DFlash2.
+
+Native loading validates the configuration against the target and loads the
+draft like a target ([Weight loading](#weight-loading)). Safetensors drafts use
+the checkpoint loaders in `DraftCheckpoint.cpp` and `AffinePreparation`, whose
+projections are quantized to 4 bits in groups of 64 as MLX's affine
+quantization rounds them; packed draft files are read in their package layout.
+LiLiCorr's GGUF is adapted directly by `LiLiCorrGgufDraft.cpp`, while MTP
+checkpoints use the architecture-specific Maxwell or Nemotron loaders.
 
 ### Tokenizer and chat templates
 
@@ -450,8 +489,9 @@ An MLX target's configuration, tokenizer files and chat template come from its
 resolved snapshot. For GGUF, `install/gguf.py` reads the selected file's
 metadata without mapping or decoding weight tensors. Vocabulary IDs, BPE merge
 ranks, control/user-defined token types, BOS/EOS/padding IDs and template text
-come from that file; the supported `gpt2/qwen35` profile supplies the NFC and
-byte-level pre-tokenization algorithms. Unknown profiles, malformed metadata
+come from that file; the supported tokenizer profiles (`qwen35`, `minicpm5`,
+`lfm2`, `maxwell-moe`, `granite-docling` and `pixtral`) supply their own
+normalization and pre-tokenization algorithms. Unknown profiles, malformed metadata
 and automatic BOS/EOS insertion are rejected, with no cross-repository
 fallback; GGUF sidecar tokenizer/config files do not override embedded metadata.
 Model geometry is translated from the same metadata, subtracting any declared
@@ -501,19 +541,20 @@ upstream fixtures are in `dev/tests/fixtures/chat_templates/`.
 Vision comes from the target repository: MLX's `vision_tower.*` tensors,
 linking only `config.json` and the shards holding them, or the GGUF
 repository's root projector, a GGUF whose name holds `mmproj` (as
-`mmproj-BF16.gguf` or `MODEL-mmproj-BF16.gguf`), chosen by its header: a `clip`
-projector whose weights are BF16, or F32; BF16 is preferred. F16 has a narrower
-exponent than BF16, so an F16 projector has already rounded small weights and
-is not used. The processor configuration (MLX `preprocessor_config.json`, the
-GGUF's `clip.vision` metadata) must describe the one preprocessing RichEngine
-implements (`server/images.py`); it is checked before any weight download and
-not installed.
+`mmproj-BF16.gguf` or `MODEL-mmproj-BF16.gguf`). The installer chooses it by
+its header and supports the `qwen3vl_merger`, `lfm3vl` and `nemotron_omni`
+projector kinds, with the tensor types each native loader accepts. The
+processor configuration (MLX `preprocessor_config.json` or the projector GGUF's
+metadata) must describe the preprocessing RichEngine implements
+(`server/images.py`); it is checked before any weight download and not
+installed. LFM3-Omni's shared mmproj can also carry the audio encoder and
+speech decoder sections; their metadata is installed when present.
 
-Both sources are written into the packed `vision/model.bin` layout, which the
-one BF16 vision operator reads: BF16 tensors are copied, and F32 or F16 tensors
-are converted under the exact-BF16 rule of [weight loading](#weight-loading).
-Unsloth's mmproj stores its 1-D tensors, patch embedding and position table as
-F32, all of them BF16-exact, and loads byte-identical to the packed file.
+Both sources are written into the packed `vision/model.bin` layout, whose
+tensors are BF16. Conversion is projector-specific: qwen3vl copies BF16 and
+converts exact F32, rejecting inexact or already-rounded F16 input; lfm3vl
+dequantizes its published Q8_0/F16/F32 tensors; nemotron_omni copies BF16 and
+rounds its source-precision F32/F16 tables, norms, biases and patch kernel once.
 Quantized MLX towers, deepstack projectors and mmproj tensors the tower does not
 use are rejected.
 
@@ -531,8 +572,8 @@ launchers configure OpenCode, Hermes and Pi without attachments.
 ### Weight loading
 
 Every start writes a model's target, draft and vision tensors into weight
-images in memory, in the layouts the kernels read: an MLX target, the DFlash2
-draft and any vision tower in the packed layouts of RichEngine packages, which run
+images in memory, in the layouts the kernels read: an MLX target, a
+safetensors draft and any vision tower in the packed layouts of RichEngine packages, which run
 the same kernels, and a GGUF target in the `MDGG0001` layout of the GGUF
 kernels. Each source adapter is a loader, which validates the source's metadata
 and plans its images, and a writer: `AffineTargetLoader` (`AffineTarget.cpp`)
@@ -842,7 +883,7 @@ buffer, so the queue holds 512. MoE targets, the mixers and decode stay on the
 GPU.
 
 Startup decides the split on the loaded model before it allocates the KV cache
-(`runtime/engine/AneFfnStartup.cpp`), once it has built the memory governor,
+(`runtime/assembly/AneFfnStartup.cpp`), once it has built the memory governor,
 which is the same with the split or without, every step arithmetic until the
 memory plan holds a split. `--disable-ane`, a target the split does not take
 and a Mac whose private ANE interface does not resolve (`ane::unavailable`,
@@ -1620,7 +1661,10 @@ share only the system prompt and tools. Replay points of unfinished requests
 evicted during a phase only print a warning.
 
 `benchmark-backend`, `benchmark-decode-profile` and `tune-kernels` take `MODEL`
-the same way. The models they are run with, one per family and source format:
+the same way. The canonical release matrix uses these representatives; it is
+not the complete supported-family list ([README](README.md#models)). Benchmark
+other families through their documented install examples when a change touches
+their loader or kernel paths.
 
 | Family | MLX | GGUF | RichEngine package |
 | --- | --- | --- | --- |
@@ -1734,7 +1778,7 @@ the AIR of each kernel the decode path may run in the two builds'
 `richengine.metallib` (`--match` for others) and fails if any differs.
 
 When the native wire layout or the status schema changed since the last
-release, bump `kProtocolVersion` (`runtime/engine/wire/Protocol.hpp`) and
+release, bump `kProtocolVersion` (`runtime/wire/Protocol.hpp`) and
 `PROTOCOL_VERSION` (`server/protocol.py`) together: builds between releases
 share a version while its layout changes, and a server refuses an engine of
 another version.
@@ -1832,7 +1876,11 @@ make package-check RELEASE_VERSION=1.0.0
 ```
 
 The archive, checksum, formula and bottle go to `dist/`; these commands do not
-publish. Build bottles on the oldest supported macOS. Bottle/check commands use
+publish. `make package` builds both engine ABIs: the default width4 binary in
+`engine/` and the opt-in width8 sibling in `engine/w8/`, each with both verify
+geometry metallibs. The width8 tree is the root `make width8` target, which
+compiles `build-w8/richengine` with `-DRICHENGINE_MAXIMUM_BATCH_WIDTH=8u`.
+Build bottles on the oldest supported macOS. Bottle/check commands use
 a temporary tap and remove their installation; they refuse to replace an existing
 RichEngine installation. The install check requires a poured bottle and runs the
 bundled launcher without a compiler or separate Python installation.

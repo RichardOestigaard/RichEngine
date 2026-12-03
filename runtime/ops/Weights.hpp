@@ -34,6 +34,8 @@ struct ProjectionShape final {
   bool fourBits = false;
   bool underFourAndHalfBits = false;
   bool trellis = false;
+  // At least one segment uses the exact-affine oQ-i4b correction layout.
+  bool oqi4b = false;
   // The largest trellis segment's rows; scratch need not cover a banded head's whole vocabulary.
   uint32_t trellisSegmentOutput = 0;
   auto operator<=>(const ProjectionShape &) const = default;
@@ -113,6 +115,11 @@ struct QuantizedSegment final {
   // repacked at load, RICHENGINE_DRAFT_WBF16): the same kernels with a
   // half-size weight operand.
   static constexpr uint32_t kBfloat16 = 0xfffffffe;
+  // A bf16 float segment repacked into contiguous 8x8 logical-B tiles
+  // ([K tile][N tile][k row][column]). The tiled float kernels consume the
+  // same values in the same arithmetic order while reading one contiguous
+  // 128-byte tile per K step.
+  static constexpr uint32_t kBfloat16Tiled8x8 = 0xfffffffd;
   // Trellis-coded segments, one id per TRL bit width.
   static constexpr uint32_t kTrellisBase = 0xffffff00;
 
@@ -138,15 +145,31 @@ struct QuantizedSegment final {
   uint32_t columnOffset = 0;
   uint32_t formatId = kFloat32;
   std::optional<TrellisWeight> trellisData;
+  // RICHENGINE_DECODE_I4B's alternate Q4_0 plane layout: K-major signed int4
+  // codes and one fp16 scale per (32-input group, output row). The format id
+  // stays GGUF_FMT_Q40; this bit is what permits the direct kernels to read
+  // the planes differently.
+  bool i4b = false;
+  // RICHENGINE_OQ_I4B alternate AF4 planes: K-major signed int4 codes and
+  // one fp16 scale per (64-input group, output row). As with i4b, formatId
+  // remains the source family's AF4 while this bit names the layout.
+  bool oqi4b = false;
 
   [[nodiscard]] bool isTrellis() const noexcept { return trellisData.has_value(); }
+  // A metadata-only routed-expert segment of the SSD streaming path: shape
+  // and format are known, but no resident weight planes exist. Dense weight
+  // paths must reject it; streamed expert passes bind arena slots instead.
+  [[nodiscard]] bool isStreamed() const noexcept {
+    return !isFloat() && !isTrellis() && !plane0 && outputSize && inputSize;
+  }
   [[nodiscard]] bool isFloat() const noexcept {
-    return formatId == kFloat32 || formatId == kBfloat16;
+    return formatId == kFloat32 || formatId == kBfloat16 ||
+           formatId == kBfloat16Tiled8x8;
   }
   // Bytes per weight element of a float segment's plane0 (4 for kFloat32,
   // 2 for kBfloat16; meaningless on a quantized segment).
   [[nodiscard]] uint64_t floatElementBytes() const noexcept {
-    return formatId == kBfloat16 ? 2 : 4;
+    return formatId == kFloat32 ? 4 : 2;
   }
   // The plane geometry of a quantized segment.
   [[nodiscard]] const QuantFormat &format() const noexcept;
@@ -211,6 +234,7 @@ public:
     if (layout() == WeightLayout::Block32) {
       for (const QuantizedSegment &s : blocks().segments) {
         result.trellis |= s.isTrellis();
+        result.oqi4b |= s.oqi4b;
         if (s.isTrellis()) result.trellisSegmentOutput = std::max(result.trellisSegmentOutput, s.outputSize);
       }
       result.registerFormats = true;

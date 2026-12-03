@@ -164,7 +164,7 @@ int main(int argc, char **argv) {
       const auto loader = richengine::model::planVisionLoader(argv[2], descriptor);
       richengine::model::WeightImages images(backend);
       const richengine::model::QwenVisionWeights model =
-          richengine::model::loadVisionWeights(backend, images, argv[2], descriptor, loader.get());
+          std::get<richengine::model::QwenVisionWeights>(richengine::model::loadVisionWeights(backend, images, argv[2], descriptor, loader));
       const std::string fixture = argv[3];
 
       ImageGrid grid;

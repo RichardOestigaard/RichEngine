@@ -15,15 +15,18 @@ video processor's sample_frames/smart_resize.
 """
 
 import base64
+import contextlib
 import hashlib
 import json
 import math
+import os
 import shutil
 import struct
 import subprocess
+import tempfile
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from . import audio as audio_input
 from .serving import VideoSpec
@@ -65,6 +68,12 @@ class PreparedVideo:
     # (mel bytes, total mel frames, per-pair audio-token bounds) or None.
     soundtrack: tuple | None = None
     geometry: VideoSpec = field(default=VideoSpec, compare=False)
+    # The padded sampled source-frame indices (the repeated final index
+    # included), the real sampled count before padding, and the source fps:
+    # Nemotron's expansion labels each frame by its own sampled time.
+    indices: tuple = ()
+    sampled: int = 0
+    fps: float = 0.0
 
     @property
     def tokens(self) -> int:
@@ -128,19 +137,32 @@ def _run(argv, payload, what):
     return completed.stdout
 
 
-def _probe(payload: bytes, spec: VideoSpec) -> _Source:
+@contextlib.contextmanager
+def _seekable(payload: bytes):
+    """The payload as a seekable temp file: piped mp4 input cannot seek to
+    a trailing moov atom, which demotes most camera/phone clips to
+    undecodable — ffmpeg must read a real file."""
+    handle, path = tempfile.mkstemp(prefix="richengine-video-")
+    try:
+        with os.fdopen(handle, "wb") as stream:
+            stream.write(payload)
+        yield path
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+
+
+def _probe(path: str, spec: VideoSpec) -> _Source:
     """The container's fps, frame count, dimensions and audio presence."""
     ffprobe = _which("ffprobe")
-    # Most containers probe from a pipe; formats that cannot are retried
-    # from a temp file by the caller path that needs them — mp4 seeks fine.
     out = _run(
         [
             ffprobe, "-v", "error", "-show_entries",
             "stream=codec_type,width,height,avg_frame_rate,r_frame_rate,"
             "nb_frames:format=duration",
-            "-of", "json", "pipe:0",
+            "-of", "json", path,
         ],
-        payload,
+        None,
         "ffprobe",
     )
     try:
@@ -234,35 +256,101 @@ def smart_resize(num_frames: int, height: int, width: int, spec: VideoSpec):
     return h_bar, w_bar
 
 
-def _decode_frames(payload: bytes, indices: list, size, spec: VideoSpec):
-    """RGB24 rows of the sampled indices resized to `size` (w, h)."""
+def nemotron_frame_patches(height: int, width: int, spec: VideoSpec):
+    """The aspect-preserving (h, w) patch counts near target_patches of
+    Nemotron's video processor (_compute_target_patches_video), each side a
+    multiple of the merge divisor. Python round semantics are the reference's."""
+    target = spec.target_patches
+    divisor = MERGE
+    if height <= 0 or width <= 0:
+        raise VideoError("video dimensions must be positive")
+    aspect = width / max(height, 1)
+    ph = max(round(math.sqrt(target / aspect)), 1)
+    pw = max(round(math.sqrt(target * aspect)), 1)
+    rem_h = ph % divisor
+    rem_w = pw % divisor
+    ph_up = ph + (divisor - rem_h if rem_h else 0)
+    ph_down = ph - rem_h
+    pw_up = pw + (divisor - rem_w if rem_w else 0)
+    pw_down = pw - rem_w
+    if ph_up * pw_up <= target:
+        ph, pw = ph_up, pw_up
+    else:
+        ph = max(divisor, ph_down)
+        pw = max(divisor, pw_down)
+    return ph, pw
+
+
+def sample_rate(source: _Source, spec: VideoSpec) -> float:
+    """The clip's target sampling rate: the contract's fps, halved-class
+    sources (1080p and above per NVIDIA's guidance) at hd_fps."""
+    if spec.hd_threshold_pixels and source.width * source.height >= spec.hd_threshold_pixels:
+        return spec.hd_fps
+    return spec.fps
+
+
+def _decode_frames(path: str, indices: list, size, spec: VideoSpec):
+    """RGB24 rows of the sampled indices resized to `size` (w, h).
+
+    ffmpeg decodes and scales the stream once while this reads its stdout
+    incrementally, keeping only the sampled indices: memory stays bounded by
+    the kept frames, and the select filter — whose chained-eq expressions
+    misevaluate in ffmpeg 7/8/9 builds, duplicating and dropping frames —
+    is not involved. Indices are non-decreasing and unique."""
     ffmpeg = _which("ffmpeg")
-    # select keeps only the sampled decoded frames; bicubic matches the
-    # reference resample. Indices are non-decreasing and unique.
-    select = "+".join(f"eq(n\\,{index})" for index in indices)
     width, height = size
-    raw = _run(
-        [
-            ffmpeg, "-v", "error", "-i", "pipe:0",
-            "-vf", f"select='{select}',scale={width}:{height}:flags=bicubic",
-            "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
-        ],
-        payload,
-        "ffmpeg",
-    )
     frame_bytes = width * height * 3
-    if len(raw) != frame_bytes * len(indices):
+    try:
+        process = subprocess.Popen(
+            [
+                ffmpeg, "-v", "error", "-i", path,
+                "-vf", f"scale={width}:{height}:flags=bicubic",
+                "-f", "rawvideo", "-pix_fmt", "rgb24", "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+    except OSError as error:
+        raise VideoError("ffmpeg could not run") from error
+    wanted = sorted(set(indices))
+    frames = []
+    decoded = 0
+    next_wanted = 0
+    try:
+        while next_wanted < len(wanted):
+            chunk = process.stdout.read(frame_bytes)
+            if len(chunk) < frame_bytes:
+                break
+            if decoded == wanted[next_wanted]:
+                frames.append(chunk)
+                next_wanted += 1
+            decoded += 1
+    except (OSError, ValueError) as error:
+        process.kill()
+        raise VideoError("ffmpeg could not run") from error
+    # The decoder keeps draining past the last sampled frame only in its
+    # own pipe buffers; closing stdout lets a long tail end early.
+    process.stdout.close()
+    try:
+        process.wait(timeout=SUBPROCESS_SECONDS)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait()
+    if process.returncode != 0 and decoded == 0:
+        raise VideoError("video could not be decoded (ffmpeg)")
+    if len(frames) != len(indices):
         raise VideoError(
             "the decoded frame count does not match the sample "
-            f"({len(raw) // frame_bytes} of {len(indices)})"
+            f"({len(frames)} of {len(indices)})"
         )
-    return [
-        raw[index * frame_bytes : (index + 1) * frame_bytes]
-        for index in range(len(indices))
-    ]
+    # Repeated sampled indices (a slow source upsampled) share one decode.
+    if len(wanted) != len(indices):
+        by_index = dict(zip(wanted, frames))
+        frames = [by_index[index] for index in indices]
+    return frames
 
 
-def _soundtrack(payload: bytes):
+def _soundtrack(path: str):
     """The clip's soundtrack as (mel bytes, mel frames), or None without
     an audio stream: ffmpeg resamples to 16 kHz mono float32 and
     audio.py's front end computes the log-mel."""
@@ -270,11 +358,10 @@ def _soundtrack(payload: bytes):
     try:
         completed = subprocess.run(
             [
-                ffmpeg, "-v", "error", "-i", "pipe:0",
+                ffmpeg, "-v", "error", "-i", path,
                 "-vn", "-ac", "1", "-ar", str(audio_input.SAMPLING_RATE),
                 "-f", "f32le", "pipe:1",
             ],
-            input=payload,
             capture_output=True,
             timeout=SUBPROCESS_SECONDS,
         )
@@ -303,19 +390,25 @@ def _audio_bounds(indices, fps: float, tokens: int, spec: VideoSpec):
     return [max(bounds[: i + 1]) for i in range(len(bounds))]
 
 
-def prepare(payload: bytes, spec: VideoSpec, *, soundtrack: bool = False):
-    """Probe, sample, resize and digest one clip's frames; its soundtrack
-    rides along when asked and the container carries one."""
-    source = _probe(payload, spec)
+def _prepare_path(path: str, spec: VideoSpec, *, soundtrack: bool = False):
+    source = _probe(path, spec)
+    if spec.hd_threshold_pixels:
+        rate = sample_rate(source, spec)
+        if rate != spec.fps:
+            spec = replace(spec, fps=rate)
     indices = sample_indices(source.total_frames, source.fps, spec)
     temporal = spec.temporal_patch_size
     padded = list(indices)
     if pad := -len(padded) % temporal:
         padded.extend([padded[-1]] * pad)
-    height, width = smart_resize(
-        len(indices), source.height, source.width, spec
-    )
-    frames = _decode_frames(payload, indices, (width, height), spec)
+    if spec.target_patches:
+        ph, pw = nemotron_frame_patches(source.height, source.width, spec)
+        height, width = ph * PATCH, pw * PATCH
+    else:
+        height, width = smart_resize(
+            len(indices), source.height, source.width, spec
+        )
+    frames = _decode_frames(path, indices, (width, height), spec)
     pair_pixels, pair_digests = [], []
     for first in range(0, len(frames), temporal):
         second = first + 1 if first + 1 < len(frames) else len(frames) - 1
@@ -332,7 +425,7 @@ def prepare(payload: bytes, spec: VideoSpec, *, soundtrack: bool = False):
     )
     track = None
     if soundtrack and source.has_audio:
-        decoded = _soundtrack(payload)
+        decoded = _soundtrack(path)
         if decoded is not None:
             mel, mel_frames = decoded
             tokens = -(-mel_frames // audio_input.ENCODER_STRIDE)
@@ -347,7 +440,17 @@ def prepare(payload: bytes, spec: VideoSpec, *, soundtrack: bool = False):
         timestamps,
         track,
         spec,
+        tuple(padded),
+        len(indices),
+        source.fps,
     )
+
+
+def prepare(payload: bytes, spec: VideoSpec, *, soundtrack: bool = False):
+    """Probe, sample, resize and digest one clip's frames; its soundtrack
+    rides along when asked and the container carries one."""
+    with _seekable(payload) as path:
+        return _prepare_path(path, spec, soundtrack=soundtrack)
 
 
 class PreparedVideos(list):

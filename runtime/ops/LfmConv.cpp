@@ -3,6 +3,7 @@
 #include "Tuning.hpp"
 #include "metal/abi/LfmConv.h"
 #include "ops/KernelNames.hpp"
+#include "ops/LaneBindings.hpp"
 
 #include <stdexcept>
 #include <utility>
@@ -71,10 +72,9 @@ PreparedInput LfmConv::addVerify(metal::CommandGraph &graph, const LfmConvVerify
     throw std::invalid_argument("invalid conv shape");
   requireStateSet(buffers.currentStates, lanes);
   const auto p = params(rows, shape, tapsMajor, layer, stateLayerBytes, lanes);
-  std::vector<metal::MetalBuffer> bindings =
-      {buffers.packed, buffers.weights, buffers.currentStates[0],
-       buffers.currentStates[1], buffers.currentStates[2],
-       buffers.currentStates[3], buffers.mixed, buffers.output};
+  metal::BufferList bindings = {buffers.packed, buffers.weights};
+  appendLaneBindings(bindings, buffers.currentStates);
+  bindings.insert(bindings.end(), {buffers.mixed, buffers.output});
   const metal::DispatchSize vecGroups =
       {static_cast<uint32_t>(uint64_t{lanes} * shape.dimension / kVerifyChannelBlock), 1, 1};
   const metal::DispatchSize vecThreads =
@@ -110,11 +110,10 @@ void LfmConv::addVerifyTree(metal::CommandGraph &graph, const LfmConvTreeVerifyB
     throw std::invalid_argument("invalid conv tree shape");
   requireStateSet(buffers.currentStates, lanes);
   const auto p = params(nodes, shape, tapsMajor, layer, stateLayerBytes, lanes);
-  const std::vector<metal::MetalBuffer> bindings =
-      {buffers.packed, buffers.weights, buffers.currentStates[0],
-       buffers.currentStates[1], buffers.currentStates[2],
-       buffers.currentStates[3], buffers.mixed, buffers.output,
-       buffers.treeNodes, buffers.treeCounts};
+  metal::BufferList bindings = {buffers.packed, buffers.weights};
+  appendLaneBindings(bindings, buffers.currentStates);
+  bindings.insert(bindings.end(), {buffers.mixed, buffers.output,
+                                   buffers.treeNodes, buffers.treeCounts});
   graph.addPatchable(std::string(kVerifyLfmConvTree), bindings, p,
                      groups(uint64_t{lanes} * nodes * shape.dimension));
 }
@@ -130,12 +129,10 @@ void LfmConv::addCommitTree(metal::CommandGraph &graph, const LfmConvTreeCommitB
   auto p = params(nodes, shape, tapsMajor, layer, stateLayerBytes, lanes);
   p.layers = layers;
   p.mixed_layer_stride = mixedLayerStride;
-  const std::vector<metal::MetalBuffer> bindings =
-      {buffers.mixed, buffers.retainedCounts, buffers.retainedPath,
-       buffers.currentStates[0], buffers.currentStates[1],
-       buffers.currentStates[2], buffers.currentStates[3],
-       buffers.nextStates[0], buffers.nextStates[1],
-       buffers.nextStates[2], buffers.nextStates[3]};
+  metal::BufferList bindings =
+      {buffers.mixed, buffers.retainedCounts, buffers.retainedPath};
+  appendLaneBindings(bindings, buffers.currentStates);
+  appendLaneBindings(bindings, buffers.nextStates);
   const uint64_t tasks =
       uint64_t{layers} * lanes * (shape.taps - 1) * shape.dimension;
   graph.addPatchable(std::string(kCommitLfmConvTree), bindings, p, groups(tasks));
@@ -152,11 +149,10 @@ void LfmConv::addCommit(metal::CommandGraph &graph, const LfmConvCommitBuffers &
   auto p = params(rows, shape, tapsMajor, layer, stateLayerBytes, lanes);
   p.layers = layers;
   p.mixed_layer_stride = mixedLayerStride;
-  const std::vector<metal::MetalBuffer> bindings =
-      {buffers.mixed, buffers.retainedCounts, buffers.currentStates[0],
-       buffers.currentStates[1], buffers.currentStates[2],
-       buffers.currentStates[3], buffers.nextStates[0], buffers.nextStates[1],
-       buffers.nextStates[2], buffers.nextStates[3]};
+  metal::BufferList bindings =
+      {buffers.mixed, buffers.retainedCounts};
+  appendLaneBindings(bindings, buffers.currentStates);
+  appendLaneBindings(bindings, buffers.nextStates);
   const uint64_t tasks =
       uint64_t{layers} * lanes * (shape.taps - 1) * shape.dimension;
   if (shape.dimension % 4 == 0) {

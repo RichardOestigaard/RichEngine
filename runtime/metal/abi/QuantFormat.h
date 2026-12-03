@@ -87,7 +87,10 @@
 // scales, one per 16-element sub-block, and 32 packed E2M1 bytes — with the
 // tensor's fp32 global scale folded into the meta unit at repack.
 #define GGUF_FMT_NVFP4 32u
-#define GGUF_FMT_COUNT 33u
+// Q2_0: llama.cpp ggml type 42, 64 elements — one fp16 scale and 16 bytes
+// of 2-bit codes, code - 1 in {-1, 0, 1, 2}.
+#define GGUF_FMT_Q20 33u
+#define GGUF_FMT_COUNT 34u
 
 // The tensor type AF4 sections carry in a GgufTensorDescriptor (and
 // kQuantFormats' ggml_type column): a private id no GGUF file may use, not
@@ -168,11 +171,13 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     {GGUF_PRIVATE_TYPE_AF3, 64, 28, 12, 0, 4, 2, "af3"},
     {GGUF_PRIVATE_TYPE_AF2G128, 128, 36, 8, 0, 4, 4, "af2g128"},
     {GGUF_PRIVATE_TYPE_AF3G128, 128, 52, 12, 0, 4, 4, "af3g128"},
-    // NVFP4: plane0 the E2M1 nibbles as MXFP4's slot-order bitstream; meta 8
-    // bytes per 64-element unit — the 4 UE4M3 sub-block scales, then the
-    // tensor's fp32 global scale (llama.cpp's separate `.scale` tensor,
-    // folded in by the repack).
-    {40, 64, 36, 16, 0, 8, 2, "nvfp4"},
+    // NVFP4: plane0 the E2M1 nibbles as MXFP4's slot-order bitstream; meta 4
+    // bytes per 64-element unit — the 4 UE4M3 sub-block scales. The
+    // tensor's fp32 global scale rides plane1 as one uniform value.
+    {40, 64, 36, 16, 0, 4, 2, "nvfp4"},
+    // Q2_0: plane0 the 2-bit codes of each 32-element half-block; meta the
+    // fp16 scale once per 64-element native block.
+    {42, 64, 18, 8, 0, 2, 2, "q20"},
 };
 
 // The format that stores a GGUF tensor type; GGUF_FMT_COUNT when none does.
@@ -199,7 +204,7 @@ inline constexpr bool quant_register_tensor(uint32_t format, uint64_t columns) {
 // The register tile's coefficient unit in `format`: one 64-input span for a
 // format of one group per meta unit, else four.
 inline constexpr uint32_t quant_register_unit(uint32_t format) {
-  return kQuantFormats[format].meta_groups == 1 ? 64 : format == GGUF_FMT_Q2K ? 128 : 256;
+  return kQuantFormats[format].meta_groups == 1 || format == GGUF_FMT_Q20 ? 64 : format == GGUF_FMT_Q2K ? 128 : 256;
 }
 // Whether a format stores at least four bits per weight.
 inline constexpr bool quant_four_bits(uint32_t format) {

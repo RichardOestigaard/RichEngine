@@ -97,6 +97,13 @@ MetalBuffer randomBfloat(MetalBackend &backend, uint64_t count, Random &random,
   return buffer;
 }
 
+uint16_t fp16Bits(float value) {
+  const __fp16 converted = static_cast<__fp16>(value);
+  uint16_t bits;
+  std::memcpy(&bits, &converted, sizeof(bits));
+  return bits;
+}
+
 // Reference for one lane and kv head: every row attends to the ring window it
 // can see plus the current rows — causally (only up to its own block row)
 // when causal, all of them otherwise — exactly as the kernel's mask defines.
@@ -838,6 +845,91 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
     }
   };
 
+  const auto shadowRing = [&](uint32_t lanes) {
+    MetalBuffer buffer = backend.allocateBuffer(
+        uint64_t{lanes} * ringElements * 2, BufferStorage::Shared,
+        "draft ANE shadow ring");
+    std::fill_n(static_cast<uint16_t *>(buffer.contents()),
+                uint64_t{lanes} * ringElements, kUntouched);
+    return buffer;
+  };
+  // The shadow conversion is dtype-only at every written ring element and
+  // leaves every unwritten element untouched. `counts` are the commit's raw
+  // retained counts; the kernel clamps them to the packed row stride.
+  const auto checkShadow = [&](std::span<const MetalBuffer> keyRings,
+                               std::span<const MetalBuffer> valueRings,
+                               const MetalBuffer &shadowKeys,
+                               const MetalBuffer &shadowValues,
+                               std::span<const uint32_t> starts,
+                               std::span<const uint32_t> counts,
+                               uint32_t rowLimit) {
+    const uint32_t lanes = static_cast<uint32_t>(starts.size());
+    require(keyRings.size() >= lanes && valueRings.size() >= lanes &&
+                counts.size() >= lanes,
+            "shadow reference geometry is incomplete");
+    // K and V mark their layouts independently below.
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      const uint32_t rows = std::min(counts[lane], rowLimit);
+      const auto *keys = static_cast<const uint16_t *>(keyRings[lane].contents());
+      const auto *values = static_cast<const uint16_t *>(valueRings[lane].contents());
+      auto *outKeys = static_cast<uint16_t *>(shadowKeys.contents()) +
+                      uint64_t{lane} * ringElements;
+      auto *outValues = static_cast<uint16_t *>(shadowValues.contents()) +
+                        uint64_t{lane} * ringElements;
+      for (uint32_t row = 0; row < rows; ++row) {
+        const uint32_t slot = (starts[lane] + row) % kRing;
+        for (uint32_t head = 0; head < kKvHeads; ++head) {
+          for (uint32_t d = 0; d < kHeadDim; ++d) {
+            const uint64_t keyIndex =
+                (uint64_t{head} * kRing + slot) * kHeadDim + d;
+            const uint64_t valueIndex =
+                (uint64_t{head} * kHeadDim + d) * kRing + slot;
+            require(outKeys[keyIndex] ==
+                        fp16Bits(tuning::bf16ToFloat(keys[keyIndex])),
+                    "ANE key shadow differs from its bf16 ring");
+            require(outValues[valueIndex] ==
+                        fp16Bits(tuning::bf16ToFloat(values[valueIndex])),
+                    "ANE value shadow differs from its bf16 ring");
+          }
+        }
+      }
+    }
+    const auto *outKeys = static_cast<const uint16_t *>(shadowKeys.contents());
+    const auto *outValues = static_cast<const uint16_t *>(shadowValues.contents());
+    // Unwritten slots keep their sentinel. Track K and V independently
+    // because their layouts map one row to different element indexes.
+    std::vector<bool> writtenKeys(uint64_t{lanes} * ringElements, false),
+        writtenValues(uint64_t{lanes} * ringElements, false);
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      const uint32_t rows = std::min(counts[lane], rowLimit);
+      for (uint32_t row = 0; row < rows; ++row) {
+        const uint32_t slot = (starts[lane] + row) % kRing;
+        for (uint32_t head = 0; head < kKvHeads; ++head) {
+          for (uint32_t d = 0; d < kHeadDim; ++d) {
+            writtenKeys[uint64_t{lane} * ringElements +
+                        (uint64_t{head} * kRing + slot) * kHeadDim + d] = true;
+            writtenValues[uint64_t{lane} * ringElements +
+                          (uint64_t{head} * kHeadDim + d) * kRing + slot] = true;
+          }
+        }
+      }
+    }
+    for (uint64_t index = 0; index < uint64_t{lanes} * ringElements; ++index) {
+      require(writtenKeys[index] || outKeys[index] == kUntouched,
+              "ANE key shadow wrote an uncommitted slot");
+      if (!(writtenValues[index] || outValues[index] == kUntouched)) {
+        const uint64_t local = index % ringElements;
+        std::cerr << "value shadow lane " << index / ringElements
+                  << " head " << local / (kHeadDim * kRing)
+                  << " dim " << (local / kRing) % kHeadDim
+                  << " slot " << local % kRing << " actual 0x" << std::hex
+                  << outValues[index] << std::dec << '\n';
+      }
+      require(writtenValues[index] || outValues[index] == kUntouched,
+              "ANE value shadow wrote an uncommitted slot");
+    }
+  };
+
   // Prefill: 37 rows from position 6130 (slot 2034), across the ring's end.
   constexpr uint32_t kTokens = 37, kStart = 6130;
   const MetalBuffer kv = randomBfloat(backend, uint64_t{kTokens} * kRowWidth,
@@ -852,6 +944,19 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
   check(keys, values, static_cast<const uint16_t *>(kv.contents()),
         static_cast<const float *>(ropeCos.contents()),
         static_cast<const float *>(ropeSin.contents()), kTokens, kStart);
+  const MetalBuffer prefillShadowKeys = shadowRing(1),
+                    prefillShadowValues = shadowRing(1);
+  CommandGraph prefillShadow;
+  DraftAttention::addAneShadowPrefill(
+      prefillShadow, keys, values, prefillShadowKeys, prefillShadowValues,
+      kTokens, kStart, shape, kRing);
+  static_cast<void>(backend.submitCommand(prefillShadow.dispatches()));
+  {
+    const std::array<MetalBuffer, 1> keyRings{keys}, valueRings{values};
+    const std::array<uint32_t, 1> starts{kStart}, counts{kTokens};
+    checkShadow(keyRings, valueRings, prefillShadowKeys, prefillShadowValues,
+                starts, counts, UINT32_MAX);
+  }
 
   // Commit: three lanes retaining 8, 3 and (clamped) 8 of their verify rows.
   constexpr uint32_t kCommitLanes = 3;
@@ -884,6 +989,17 @@ void contextWriters(MetalBackend &backend, DraftAttentionShape shape) {
           static_cast<const float *>(laneSin.contents()) +
               uint64_t{lane} * kRows * kHeadDim / 2,
           std::min(retained[lane], kRows), starts[lane]);
+  const MetalBuffer shadowKeys = shadowRing(kCommitLanes),
+                    shadowValues = shadowRing(kCommitLanes);
+  CommandGraph shadow;
+  DraftAttention::addAneShadowCommit(shadow, laneKeys, laneValues, shadowKeys,
+                                     shadowValues, retainedCounts, starts,
+                                     shape, kRing);
+  static_cast<void>(backend.submitCommand(shadow.dispatches()));
+  checkShadow(std::span<const MetalBuffer>(laneKeys).first(kCommitLanes),
+              std::span<const MetalBuffer>(laneValues).first(kCommitLanes),
+              shadowKeys, shadowValues, starts,
+              std::span<const uint32_t>(retained, kCommitLanes), kRows);
 
   const auto shorter = [&](const MetalBuffer &buffer) {
     return backend.view(buffer, 0, buffer.sizeBytes() - 2);

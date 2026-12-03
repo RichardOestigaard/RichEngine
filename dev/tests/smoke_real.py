@@ -116,6 +116,10 @@ class RealServer:
         if arguments.max_image_pixels is not None:
             command.extend(("--max-image-pixels", str(arguments.max_image_pixels)))
         command.extend(("--kv-format", arguments.kv_format))
+        if getattr(arguments, "weight_layout", "auto") != "auto":
+            command.extend(("--weight-layout", arguments.weight_layout))
+        if getattr(arguments, "cached_states", None) is not None:
+            command.extend(("--cached-states", arguments.cached_states))
         if getattr(arguments, "branch_checkpoint_state", False):
             command.append("--branch-checkpoint-state")
         self.process = subprocess.Popen(
@@ -1511,6 +1515,7 @@ def add_server_arguments(parser):
     parser.add_argument("--max-cache-disk")
     parser.add_argument("--max-image-pixels", type=int)
     parser.add_argument("--kv-format", choices=("int8", "bf16"), default="int8")
+    parser.add_argument("--weight-layout", choices=("auto", "block", "affine"), default="auto")
     parser.add_argument("--startup-timeout", type=float, default=1800)
 
 

@@ -34,6 +34,9 @@ NemotronVisionWeights loadNemotronVisionWeights(metal::MetalBackend &backend,
   result.tensors.patchEmbedding =
       readSection(file, uint64_t{layout.hiddenSize} * layout.patchDimension,
                   "patch-embed");
+  result.tensors.videoPatchEmbedding =
+      readSection(file, uint64_t{layout.hiddenSize} * layout.videoPatchDimension,
+                  "video-patch-embed");
   result.tensors.positionTable =
       readSection(file, uint64_t{positions} * layout.hiddenSize, "position-table");
   result.tensors.classEmbedding =

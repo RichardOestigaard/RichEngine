@@ -128,7 +128,7 @@ inline void ane_ffn_gguf_values(thread float (&value)[4], device uchar *plane0, 
   const typename F::Chunk q = F::chunk(w, c);
   QuantCoef k;
   if constexpr (F::ScaleInChunk) k = F::coef(header, F::chunk(w, 0));
-  else k = F::coef(header, ushort(group % F::MetaGroups));
+  else k = quant_coef<F>(header, ushort(group % F::MetaGroups), w);
   const float s = h ? k.s.y : k.s.x, m = h ? k.m.y : k.m.x;
   float4 v;
   if constexpr (F::Kind == QuantLinear) {

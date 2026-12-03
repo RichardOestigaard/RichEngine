@@ -54,6 +54,12 @@ public:
   [[nodiscard]] uint64_t fileBytes() const noexcept {
     return file_.load(std::memory_order_relaxed);
   }
+  // Punch-hole operations the volume refused. Their slots stay reusable, so
+  // the cache does not fill logically, but their blocks stay allocated until
+  // the slot is written again or a later punch succeeds.
+  [[nodiscard]] uint64_t punchFailures() const noexcept {
+    return punchFailures_.load(std::memory_order_relaxed);
+  }
 
 private:
   friend class SlotFile;
@@ -62,6 +68,7 @@ private:
   std::atomic<uint64_t> read_{0};
   std::atomic<uint64_t> written_{0};
   std::atomic<uint64_t> file_{0};
+  std::atomic<uint64_t> punchFailures_{0};
 };
 
 // One slot a persistent file keeps from an earlier process, as its record
@@ -186,7 +193,9 @@ public:
   [[nodiscard]] bool persistent() const noexcept;
 
   // The slots earlier processes left in a persistent file, as read when it
-  // opened: empty for a temporary or a new one.
+  // opened: empty for a temporary or a new one. A damaged, truncated or
+  // unreadable record appears with no payload or label, so adoption counts
+  // and drops it like any other copy it cannot use.
   [[nodiscard]] const std::vector<SlotRecord> &records() const noexcept { return records_; }
   // Takes back the slot a record names, before finishAdoption(). It counts
   // against the budget even past its capacity, so that the caller can give
@@ -257,7 +266,7 @@ private:
   // The worker's own, aligned for uncached IO: every chunk that does not
   // move straight between memory and the file goes through it.
   std::unique_ptr<std::byte, Free> buffer_;
-  std::thread worker_;
+  std::jthread worker_;
   std::vector<SlotRecord> records_;
   // Indices adopted until finishAdoption().
   std::vector<bool> adopted_;

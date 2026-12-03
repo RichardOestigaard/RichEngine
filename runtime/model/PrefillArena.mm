@@ -1,7 +1,7 @@
 #include "model/PrefillArena.hpp"
 
 #include "Tuning.hpp"
-#include "model/ModelPolicy.hpp"
+#include "ModelPolicy.hpp"
 #include "ops/GDN.hpp"
 
 namespace richengine::model {

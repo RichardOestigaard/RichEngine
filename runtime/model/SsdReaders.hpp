@@ -30,6 +30,7 @@
 // tasks hold, may go on a reader that holds the readers' lock, so a task
 // owns nothing that owns the readers.
 
+#include <algorithm>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -64,8 +65,18 @@ public:
     // The tasks readers took before stop(): [0, taken()) ran, each once;
     // after finish(), every task.
     [[nodiscard]] size_t taken() const noexcept { return limit_.load(std::memory_order_acquire); }
+    // The tasks readers have actually claimed so far, before any stop()
+    // truncation. Unlike taken(), this is meaningful while an unhalted
+    // background batch still has an unread tail.
+    [[nodiscard]] size_t claimed() const noexcept {
+      return std::min({next_.load(std::memory_order_acquire),
+                       limit_.load(std::memory_order_acquire), count_});
+    }
     // Whether task `index` ended, its last try.
     [[nodiscard]] bool ended(size_t index) const noexcept { return ends_[index].load(std::memory_order_acquire); }
+    // Waits until task `index` ends. Callers use this only for tasks already
+    // taken before halt(); an untaken task properly has no waiter.
+    void waitEnded(size_t index);
     // Whether task `index` failed twice; call once it ended.
     [[nodiscard]] bool failed(size_t index) const;
     // Its first failure, or null.
@@ -79,6 +90,10 @@ public:
           ends_(std::make_unique<std::atomic<bool>[]>(count)), limit_(count) {}
     // Takes the next task; false once none is left.
     bool claim(size_t &index) noexcept;
+    // Reopens the unread tail of a halted batch. Returns false when the
+    // batch was not halted or has no tail. Only SsdReaders::resume calls this,
+    // while no reader can be inside the halted tail.
+    bool resume() noexcept;
     // Task `index` ended, `failure` if it failed.
     void end(size_t index, std::exception_ptr failure);
     [[nodiscard]] bool exhausted() const noexcept { return next_.load(std::memory_order_relaxed) >= limit_; }
@@ -133,6 +148,10 @@ public:
   // Readers take no more of the batch's tasks; returns at once, while those
   // they took may still run (Batch::ended). stop() then waits for them.
   void halt(Batch &batch);
+  // Requeues a halted batch's unread tail in the background. The caller uses
+  // this only after any exact foreground batch that required the halt has
+  // drained; background work still yields to later foreground demand.
+  void resume(const std::shared_ptr<Batch> &batch);
   // Runs the batch's remaining tasks now, and returns once all of them
   // ended (none, once stopped) and its `ended` returned; its failures stay
   // its own (Batch::failed).
@@ -169,7 +188,7 @@ private:
   // shared with criticalBusyProbe().
   const std::shared_ptr<std::atomic<unsigned>> running_ = std::make_shared<std::atomic<unsigned>>(0);
   bool stopping_ = false;
-  std::vector<std::thread> threads_;
+  std::vector<std::jthread> threads_;
 };
 
 } // namespace richengine::model

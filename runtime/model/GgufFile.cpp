@@ -149,7 +149,7 @@ uint64_t GgufTensor::elements() const {
   return elements;
 }
 
-GgufFile::GgufFile(WeightSource &source) : source_(source) {
+GgufFile::GgufFile(WeightSource &source) : source_(source), sources_{&source} {
   Reader reader(source);
   char magic[4];
   reader.bytes(magic, 4);
@@ -249,6 +249,36 @@ GgufFile::GgufFile(WeightSource &source) : source_(source) {
       throw GgufError("tensor data runs past the end of the file: " + tensor.name);
   }
   rotation_ = readRotation();
+}
+
+GgufFile::GgufFile(const std::vector<WeightSource *> &sources) : GgufFile(*sources.at(0)) {
+  if (sources.empty()) throw GgufError("a split GGUF has no files");
+  sources_ = sources;
+  const uint64_t count = unsignedValue("split.count").value_or(1);
+  const uint64_t split = unsignedValue("split.no").value_or(0);
+  if (count != sources.size() || split != 0)
+    throw GgufError("GGUF split metadata does not match its files");
+  for (size_t index = 1; index < sources.size(); ++index) {
+    GgufFile part(*sources[index]);
+    if (part.unsignedValue("split.count").value_or(1) != count ||
+        part.unsignedValue("split.no").value_or(0) != index ||
+        (!part.architecture().empty() && part.architecture() != architecture_))
+      throw GgufError("GGUF split parts are inconsistent: " + sources[index]->path().string());
+    for (GgufTensor tensor : part.tensors()) {
+      tensor.sourceIndex = static_cast<uint32_t>(index);
+      if (!index_.emplace(tensor.name, tensors_.size()).second)
+        throw GgufError("duplicate GGUF tensor across split parts: " + tensor.name);
+      tensors_.push_back(std::move(tensor));
+    }
+  }
+  if (const std::optional<uint64_t> declared = unsignedValue("split.tensors.count");
+      declared && *declared != tensors_.size())
+    throw GgufError("GGUF split tensor count does not match its parts");
+}
+
+const WeightSource &GgufFile::tensorSource(const GgufTensor &tensor) const {
+  if (tensor.sourceIndex >= sources_.size()) throw GgufError("GGUF tensor names no source part");
+  return *sources_[tensor.sourceIndex];
 }
 
 std::optional<GgufRotation> GgufFile::readRotation() const {

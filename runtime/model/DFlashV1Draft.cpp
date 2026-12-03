@@ -227,7 +227,8 @@ void DFlashV1Draft::addDecode(
     metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
     const ops::Projection &vocabularyProjection,
     std::span<const uint32_t> cacheLengths,
-    const metal::MetalBuffer &devicePack) const {
+    const metal::MetalBuffer &devicePack,
+    std::span<const uint32_t> /*passLimits*/) const {
   const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth ||
       buffers.persistentKeys.size() != weights_.layout.layers ||
@@ -486,7 +487,7 @@ DFlashV1DraftWeights loadDFlashV1DraftWeights(metal::MetalBackend &backend,
                                         DFlashDraftLayout layout) {
   requireLayout(layout);
   if (const auto *checkpoint =
-          std::get_if<std::reference_wrapper<DFlashV1DraftCheckpointLoader>>(&files))
+          std::get_if<std::reference_wrapper<DraftCheckpointLoader>>(&files))
     return readDraft(backend, checkpoint->get(), layout);
   return readDraft(backend, std::get<PackedDFlashV1DraftFiles>(files), layout);
 }

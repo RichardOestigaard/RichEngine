@@ -1,6 +1,7 @@
 #include "model/OqWrite.hpp"
 
 #include "Checked.hpp"
+#include "DecodeI4b.hpp"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/WeightImages.hpp"
@@ -69,6 +70,16 @@ struct Segment {
   uint64_t plane0Bytes = 0, metaBytes = 0;
   uint64_t end = 0;
 };
+
+// Whether this segment takes the RICHENGINE_OQ_I4B layout: exactly the
+// hardware-native symmetric 4-bit/group64 case. The layout is column-major
+// [K,N] signed nibbles (N contiguous) plus interleaved bf16 scale/bias
+// pairs per K64 group and output row; kernels form bias + 8*scale in fp32. Expert sections use MoE decode paths
+// that do not know this layout, so they always keep the staged format.
+bool directOqi4b(const Section &section, const Segment &segment) {
+  return section.experts == 1 && segment.bits == 4 && segment.groupSize == 64 && oqI4bEnabled();
+}
+
 
 // The segments tiling the section's rows in part order. The last segment of
 // either kind covers the zero rows the parts leave (the reader wants the
@@ -168,10 +179,15 @@ void layOut(Segment &segment, const Section &section, uint64_t &cursor) {
   segment.offset = cursor;
   segment.plane0 = cursor + kWeightFileAlignment;
   if (segment.bits) {
-    const GgufPlaneBytes planes =
-        ggufPlaneBytes(kQuantFormats[formatOf(segment.bits, segment.groupSize)], segment.rows, section.columns);
-    segment.plane0Bytes = planes.plane0;
-    segment.metaBytes = planes.meta;
+    if (directOqi4b(section, segment)) {
+      segment.plane0Bytes = uint64_t(section.columns) * segment.rows / 2;
+      segment.metaBytes = uint64_t(section.columns / 64) * segment.rows * 4;
+    } else {
+      const GgufPlaneBytes planes =
+          ggufPlaneBytes(kQuantFormats[formatOf(segment.bits, segment.groupSize)], segment.rows, section.columns);
+      segment.plane0Bytes = planes.plane0;
+      segment.metaBytes = planes.meta;
+    }
     segment.meta = segment.plane0 + alignWeightOffset(segment.plane0Bytes);
     segment.end = segment.meta + alignWeightOffset(segment.metaBytes);
   } else {
@@ -217,6 +233,61 @@ uint32_t sourceCode(const uint8_t *row, uint32_t e, uint32_t bits) {
   uint32_t word = row[bit >> 3];
   if ((bit & 7) + bits > 8) word |= uint32_t(row[(bit >> 3) + 1]) << 8;
   return (word >> (bit & 7)) & ((1u << bits) - 1);
+}
+
+// A bf16 value as float.
+float bfloatValue(uint16_t bits) { return std::bit_cast<float>(uint32_t(bits) << 16); }
+
+// One row of a RICHENGINE_OQ_I4B segment. Conversion is exact: the source
+// affine value s*q+b becomes s*(q-shift)+(b+shift*s), where q-shift is the
+// signed hardware operand. Meta holds interleaved bf16 (scale, bias) pairs;
+// the kernel forms the second term in fp32, bitwise the same evaluation a
+// serialized fp32 correction used.
+void repackRowOqi4b(const Section &section, const ProjectionPart &part, const Segment &segment,
+                    uint64_t row, const uint8_t *codes, const uint8_t *scales, const uint8_t *biases,
+                    bool f16, uint8_t *plane0, uint8_t *meta) {
+  const uint32_t columns = section.columns;
+  const uint32_t units = columns / 64;
+  const float shift = static_cast<float>(1u << (part.bits - 1));
+  for (uint32_t unit = 0; unit < units; ++unit) {
+    const uint64_t source = uint64_t(unit) * 64 / part.groupSize;
+    const float scale = bfloatValue(metaValue(scales + 2 * source, f16));
+    const float bias = bfloatValue(metaValue(biases + 2 * source, f16));
+    uint8_t *const metaAt = meta + 4 * (uint64_t(unit) * segment.rows + row);
+    const uint16_t scaleBits = metaValue(scales + 2 * source, f16);
+    const uint16_t biasBits = metaValue(biases + 2 * source, f16);
+    std::memcpy(metaAt, &scaleBits, 2);
+    std::memcpy(metaAt + 2, &biasBits, 2);
+    // scale/bias are the bf16 values those bits name; their fp32 correction
+    // is exact for the affine checkpoints this layout targets (the writer
+    // test checks the identity exactly).
+    static_cast<void>(scale);
+    static_cast<void>(bias);
+    for (uint32_t e = 0; e < 64; ++e) {
+      const int signedCode = static_cast<int>(sourceCode(codes, 64 * unit + e, part.bits)) -
+                             static_cast<int>(shift);
+      const uint64_t linear = (uint64_t(unit) * 64 + e) * segment.rows + row;
+      uint8_t *const byte = plane0 + linear / 2;
+      const uint8_t nibble = static_cast<uint8_t>(static_cast<int8_t>(signedCode)) & 0xF;
+      if (linear & 1)
+        *byte = static_cast<uint8_t>((*byte & 0x0F) | (nibble << 4));
+      else
+        *byte = static_cast<uint8_t>((*byte & 0xF0) | nibble);
+    }
+  }
+}
+
+// Zeroes the RICHENGINE_OQ_I4B scales and signed nibbles of one padded row.
+void zeroRowOqi4b(const Section &section, const Segment &segment, uint64_t row, uint8_t *plane0,
+                  uint8_t *meta) {
+  const uint32_t columns = section.columns;
+  for (uint32_t unit = 0; unit < columns / 64; ++unit)
+    std::memset(meta + 4 * (uint64_t(unit) * segment.rows + row), 0, 4);
+  for (uint32_t k = 0; k < columns; ++k) {
+    const uint64_t linear = uint64_t(k) * segment.rows + row;
+    uint8_t *const byte = plane0 + linear / 2;
+    *byte = static_cast<uint8_t>((linear & 1) ? (*byte & 0x0F) : (*byte & 0xF0));
+  }
 }
 
 // code at slot's bits of a group zeroed before it is filled.
@@ -317,16 +388,23 @@ void repackStep(const Section &section, const Segment &segment, uint64_t firstRo
       done += chunk;
     }
     const bool f16 = part.fields[1].tensor->dtype == "F16";
-    for (uint64_t i = 0; i < count; ++i)
-      repackRow(section, part, segment, format, begin + i, codes + i * codeBytes, scales + i * metaBytes,
-                biases + i * metaBytes, f16, plane0, meta);
+    for (uint64_t i = 0; i < count; ++i) {
+      if (directOqi4b(section, segment))
+        repackRowOqi4b(section, part, segment, begin + i, codes + i * codeBytes, scales + i * metaBytes,
+                       biases + i * metaBytes, f16, plane0, meta);
+      else
+        repackRow(section, part, segment, format, begin + i, codes + i * codeBytes, scales + i * metaBytes,
+                  biases + i * metaBytes, f16, plane0, meta);
+    }
   }
   // The zero rows the parts leave.
   uint64_t covered = 0;
   for (uint32_t p = segment.firstPart; p < segment.firstPart + segment.partCount; ++p)
     covered += partRows(section, section.parts[p]);
-  for (uint64_t row = std::max(firstRow, covered); row < firstRow + rows; ++row)
-    zeroRow(section, segment, format, row, plane0, meta);
+  for (uint64_t row = std::max(firstRow, covered); row < firstRow + rows; ++row) {
+    if (directOqi4b(section, segment)) zeroRowOqi4b(section, segment, row, plane0, meta);
+    else zeroRow(section, segment, format, row, plane0, meta);
+  }
 }
 
 // The widest source rows of the segment's unquantized part: BF16 and F16
@@ -486,6 +564,7 @@ void addSegmentTasks(const Section &section, uint8_t *at,
         descriptor.metaGroups = layout.meta_groups;
         descriptor.plane0Bytes = segment.plane0Bytes;
         descriptor.metaTotalBytes = segment.metaBytes;
+        if (directOqi4b(section, segment)) descriptor.reserved = kGgufDescriptorOqI4b;
       } else {
         descriptor.type = segment.bfloat ? ggml::kBF16 : ggml::kF32;
         descriptor.plane0Bytes = segment.plane0Bytes;

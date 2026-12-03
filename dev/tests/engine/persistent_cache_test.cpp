@@ -39,6 +39,7 @@ struct Shelf final {
   std::set<const ShelvedState *> disk;
   uint32_t capacity = 8;
   bool ready = true;
+  bool failWrites = false;
 };
 
 class ShelvedState final : public CompositeState {
@@ -70,7 +71,7 @@ private:
     Written(std::shared_ptr<Shelf> owner, std::shared_ptr<const CompositeState> copy)
         : shelf(std::move(owner)), disk(std::move(copy)) {}
     bool ready() const noexcept override { return shelf->ready; }
-    bool finish() override { return true; }
+    bool finish() override { return !shelf->failWrites; }
     const std::shared_ptr<const CompositeState> &state() const noexcept override { return disk; }
     std::shared_ptr<Shelf> shelf;
     std::shared_ptr<const CompositeState> disk;
@@ -113,6 +114,17 @@ struct Process final {
     storage.budgetPages = 8;
     tier.capacity = 16;
     tier.transferLimit = 8;
+  }
+
+  // Room for a conversation a few write-behind strides deep, in memory and
+  // on the tier.
+  Process(bool persistent, uint32_t pages, std::shared_ptr<const model::DiskBudget> budget = nullptr)
+      : storage(pages + 1, 100, 1), pool(storage, pages), tier(persistent),
+        cache(pool, &tier, std::move(budget)) {
+    storage.budgetPages = pages;
+    tier.capacity = pages;
+    tier.transferLimit = 64;
+    shelf->capacity = 64;
   }
 
   // Caches the prompt through a finished request and returns
@@ -170,6 +182,65 @@ std::vector<uint32_t> promptOf(uint32_t seed, uint32_t pages) {
     for (uint32_t row = 0; row < KvCache::pageTokens; ++row)
       prompt.push_back(seed + page * 100 + row);
   return prompt;
+}
+
+// Pages of one write-behind stride, and of a test turn half as long.
+constexpr uint32_t kStridePages = WriteBehind::kMinimumTokens / KvCache::pageTokens;
+constexpr uint32_t kTurnPages = kStridePages / 2;
+static_assert(kStridePages * KvCache::pageTokens == WriteBehind::kMinimumTokens);
+static_assert(kTurnPages != 0);
+
+// One turn of a conversation: resume from the deepest cached state, publish
+// the turn's blocks, end the request, and publish the state at its last
+// block, as the engine publishes a replay point.
+uint64_t converse(Process &process, uint64_t requestId, const std::vector<uint32_t> &prompt) {
+  std::vector<uint32_t> asked = prompt;
+  asked.push_back(7);
+  process.cache.beginRequest(requestId);
+  if (CacheLookup lookup = process.cache.lookup(asked, {}); lookup.state) {
+    require(process.cache.restoreRequest(requestId, lookup).granted(),
+            "the turn did not restore its prefix");
+    process.tier.complete();
+    static_cast<void>(process.cache.pollTransfers());
+  }
+  require(admitTokens(process.cache, requestId, prompt.size()).granted(),
+          "the turn's KV was not admitted");
+  process.cache.publishCommittedBlocks(requestId, prompt, static_cast<uint32_t>(prompt.size()), {});
+  const uint64_t block = process.cache.blockAt(requestId, static_cast<uint32_t>(prompt.size()));
+  process.cache.endRequest(requestId);
+  if (!process.cache.stateResident(block))
+    process.publish(block);
+  return block;
+}
+
+// The conversation's next half-stride turn, published to write-behind.
+uint64_t nextTurn(Process &process, WriteBehind &writes, std::vector<uint32_t> &prompt,
+                  uint64_t id, double now, bool head = false) {
+  const std::vector<uint32_t> more = promptOf(1000 * static_cast<uint32_t>(id), kTurnPages);
+  prompt.insert(prompt.end(), more.begin(), more.end());
+  const uint64_t block = converse(process, id, prompt);
+  writes.published(block, static_cast<uint32_t>(prompt.size()), now, head);
+  return block;
+}
+
+// Step write-behind at `now`, landing every write, until nothing moves.
+void land(Process &process, WriteBehind &writes, double now) {
+  for (int step = 0; step < 256; ++step) {
+    const bool settled = writes.run(now);
+    process.tier.complete();
+    if (!process.cache.pollTransfers() && !settled)
+      return;
+  }
+  require(false, "write-behind did not settle");
+}
+
+// Where a next process resumes the conversation from what this one left on
+// the tier.
+uint32_t resumedAfterRestart(const Process &process, std::vector<uint32_t> prompt) {
+  Process next(true, 16 * kStridePages);
+  static_cast<void>(next.adopt(process.kvLabels(), process.stateLabels()));
+  prompt.push_back(7);
+  return next.cache.lookup(prompt, {}).resumeBoundary();
 }
 
 // In a persistent tier every copy is labelled: a KV block with its id, its
@@ -503,21 +574,23 @@ void testDurablePointsStayInRam() {
           "the next process did not take the durable point back whole");
 }
 
-// A point its conversation went on from is not kept, nor one that is gone or
-// only a checkpoint. A point two conversations went on from is kept, and so
-// is one only a checkpoint follows.
-void testOnlyTheNewestPointsAreKept() {
+// A persistent point can be copied after its conversation went on: progress
+// policy belongs to write-behind, while Cache::persist keeps whatever point
+// it is asked to keep. Gone points and checkpoints are still unneeded.
+void testPersistentPointsOutliveSupersession() {
   const std::vector<uint32_t> prompt = promptOf(1000, 4);
   Process process(true);
   const std::vector<uint64_t> blocks = process.cachePrompt(1, prompt);
   process.publish(blocks[1]);
   process.publish(blocks[2], true);
   process.publish(blocks[3]);
-  require(process.cache.persist(blocks[1]) == PersistStatus::Unneeded &&
-              process.cache.persist(blocks[2]) == PersistStatus::Unneeded &&
+  require(process.cache.persist(blocks[2]) == PersistStatus::Unneeded &&
               process.cache.persist(blocks[3] + 100) == PersistStatus::Unneeded &&
               !process.tier.demotions,
-          "a superseded point, a checkpoint or a gone point was written");
+          "a checkpoint or a gone point was written");
+  require(process.cache.persist(blocks[1]) == PersistStatus::Started &&
+              process.tier.demotions == 2,
+          "a superseded persistent point was not kept");
   std::vector<uint32_t> branch(prompt.begin(), prompt.begin() + 2 * KvCache::pageTokens);
   const std::vector<uint32_t> own = promptOf(5000, 2);
   branch.insert(branch.end(), own.begin(), own.end());
@@ -561,58 +634,105 @@ void testRestoresGoFirst() {
   process.cache.endRequest(2);
 }
 
-// A point is written once it has waited the delay, unless its conversation
-// went on from it meanwhile; a short point never is. At a clean stop every
-// waiting point is written, the newest first.
-void testPointsWaitTheirTurn() {
-  constexpr double kDelay = WriteBehind::kDelayMilliseconds;
-  Process process(true);
+// A persistent point falls due by progress, not quiet time: the first point
+// a stride deep is copied at once, one half a stride farther is not, and a
+// due copy continues after the conversation supersedes it. A superseded
+// point that never fell due leaves the queue. A clean stop still copies the
+// newest point that progress had not made due.
+void testPointsFallDueByProgress() {
+  Process process(true, 8 * kStridePages);
   WriteBehind writes(process.cache);
-  const std::vector<uint64_t> first = process.cachePrompt(1, promptOf(1000, 2));
-  process.publish(first[1]);
-  writes.published(first[1], WriteBehind::kMinimumTokens, 0.0);
-  const std::vector<uint64_t> second = process.cachePrompt(2, promptOf(2000, 1));
-  process.publish(second[0]);
-  writes.published(second[0], WriteBehind::kMinimumTokens - 1, 0.0);
-  require(writes.snapshot().waiting == 1 && !writes.run(kDelay - 1) && !process.tier.demotions &&
-              writes.nextWakeup() == kDelay,
-          "a point was written before its delay, or a short one was queued");
-  require(!writes.run(kDelay) && process.tier.demotions == 2 && !writes.nextWakeup(),
-          "a due point was not written, or its writes did not hold the queue");
-  process.tier.complete();
-  require(process.cache.pollTransfers() && writes.run(kDelay + 1) &&
-              writes.snapshot().durable == 1 && !writes.snapshot().waiting,
-          "the point did not become durable once its writes landed");
+  std::vector<uint32_t> prompt;
+  static_cast<void>(nextTurn(process, writes, prompt, 1, 0.0));
+  require(!writes.snapshot().waiting, "a point shorter than a stride was queued");
+  static_cast<void>(nextTurn(process, writes, prompt, 2, 0.0));
+  require(writes.snapshot().waiting == 1 && writes.nextWakeup() == 0.0 &&
+              !writes.run(0.0) && process.tier.demotions,
+          "a point a stride deep did not fall due at once");
 
-  // The conversation goes on before its point falls due.
-  std::vector<uint32_t> longer = promptOf(3000, 2);
-  const std::vector<uint64_t> turn = process.cachePrompt(3, longer);
-  process.publish(turn[1]);
-  writes.published(turn[1], WriteBehind::kMinimumTokens, 2 * kDelay);
-  const std::vector<uint32_t> more = promptOf(4000, 1);
-  longer.insert(longer.end(), more.begin(), more.end());
-  const uint64_t next = process.cachePrompt(4, longer)[2];
-  process.publish(next);
-  writes.published(next, WriteBehind::kMinimumTokens, 2 * kDelay + 1);
-  require(writes.run(3 * kDelay) && writes.snapshot().unneeded == 1 &&
-              writes.snapshot().waiting == 1 && process.tier.demotions == 2,
-          "a point its conversation went on from was written");
+  static_cast<void>(nextTurn(process, writes, prompt, 3, 0.0));
+  land(process, writes, 0.0);
+  require(writes.snapshot().durable == 1 && writes.snapshot().waiting == 1 &&
+              writes.snapshot().unneeded == 0 && process.tier.demotions == kStridePages,
+          "a due copy did not continue after its conversation went on, or a half-stride point was copied");
 
-  // A clean stop takes the newest point first, before it is due.
-  const std::vector<uint64_t> newest = process.cachePrompt(5, promptOf(6000, 1));
-  process.publish(newest[0]);
-  writes.published(newest[0], WriteBehind::kMinimumTokens, 3 * kDelay);
-  process.shelf->ready = false;
-  require(!writes.flush() && process.tier.demotions == 3,
-          "the clean stop did not start with the newest point");
-  process.tier.complete();
-  process.shelf->ready = true;
-  require(process.cache.pollTransfers() && !writes.flush(),
-          "the clean stop did not go on to the next point");
-  process.tier.complete();
-  require(process.cache.pollTransfers() && writes.flush() && writes.snapshot().durable == 3 &&
-              !writes.snapshot().waiting,
-          "the clean stop did not leave every point durable");
+  static_cast<void>(nextTurn(process, writes, prompt, 4, 0.0));
+  require(writes.snapshot().unneeded == 1,
+          "a superseded point that never fell due stayed queued");
+  land(process, writes, 0.0);
+  require(writes.snapshot().durable == 2 && !writes.snapshot().waiting &&
+              process.tier.demotions == 2 * kStridePages,
+          "a point a stride past the durable one did not fall due, or copied what was copied");
+
+  static_cast<void>(nextTurn(process, writes, prompt, 5, 0.0));
+  land(process, writes, 0.0);
+  require(writes.snapshot().durable == 2 && writes.snapshot().waiting == 1 &&
+              process.tier.demotions == 2 * kStridePages,
+          "a point half a stride past the durable one was copied before the stop");
+  for (int step = 0; step < 64 && !writes.flush(); ++step) {
+    process.tier.complete();
+    static_cast<void>(process.cache.pollTransfers());
+  }
+  require(writes.snapshot().durable == 3 && !writes.snapshot().waiting &&
+              resumedAfterRestart(process, prompt) == prompt.size(),
+          "the clean stop did not leave the newest point durable");
+}
+
+// A shared/head point is due promptly even when short, and a later point in
+// its own conversation does not prune it: other conversations can start
+// there whether or not this one went on.
+void testHeadsAreDuePromptlyAndNotPruned() {
+  Process process(true, 2 * kStridePages + 2);
+  WriteBehind writes(process.cache);
+  std::vector<uint32_t> prompt = promptOf(1000, 1);
+  const uint64_t head = converse(process, 1, prompt);
+  writes.published(head, static_cast<uint32_t>(prompt.size()), 0.0, true);
+  require(writes.snapshot().waiting == 1 && writes.nextWakeup() == 0.0,
+          "a short head was not queued for immediate copying");
+
+  const std::vector<uint32_t> more = promptOf(2000, kStridePages);
+  prompt.insert(prompt.end(), more.begin(), more.end());
+  const uint64_t leaf = converse(process, 2, prompt);
+  writes.published(leaf, static_cast<uint32_t>(prompt.size()), 0.0);
+  require(writes.snapshot().waiting == 2 && !writes.snapshot().unneeded,
+          "a later point pruned the shared head");
+  land(process, writes, 0.0);
+  const auto copiedHead = [&] {
+    for (const auto &bytes : process.stateLabels())
+      if (const auto label = decodeLabel<StateLabel>(bytes); label && label->block == head)
+        return true;
+    return false;
+  }();
+  require(writes.snapshot().durable == 2 && process.shelf->disk.size() == 2 && copiedHead,
+          "the head and the progress point did not both become durable");
+}
+
+// Quick consecutive half-stride turns still leave a durable point within one
+// stride after their writes land. A clean stop also copies the newest
+// half-stride point that was not due.
+void testQuickTurnsLoseAtMostAStride() {
+  constexpr uint32_t kTurns = 9;
+  for (const bool clean : {false, true}) {
+    Process process(true, 2 * kTurns * kTurnPages);
+    WriteBehind writes(process.cache);
+    std::vector<uint32_t> prompt;
+    for (uint32_t turn = 1; turn <= kTurns; ++turn) {
+      static_cast<void>(nextTurn(process, writes, prompt, turn, 0.0));
+      static_cast<void>(writes.run(0.0));
+    }
+    if (clean) {
+      for (int step = 0; step < 128 && !writes.flush(); ++step) {
+        process.tier.complete();
+        static_cast<void>(process.cache.pollTransfers());
+      }
+    }
+    land(process, writes, 0.0);
+    const uint32_t resumed = resumedAfterRestart(process, prompt);
+    require(clean ? resumed == prompt.size()
+                  : resumed + WriteBehind::kMinimumTokens >= prompt.size(),
+            "quick turns resumed at token " + std::to_string(resumed) + " of " +
+                std::to_string(prompt.size()));
+  }
 }
 
 // While the tier has written its hourly bytes in the last hour, a due point
@@ -623,21 +743,110 @@ void testWritesKeepToTheHourlyLimit() {
   auto budget = std::make_shared<model::DiskBudget>(4 * kHostPageBytes);
   Process process(true, budget);
   WriteBehind writes(process.cache);
+  // Sample the tier's writes before the test's eviction write.
+  static_cast<void>(writes.run(0.0));
   const std::vector<uint64_t> blocks = process.cachePrompt(1, promptOf(1000, 2));
   process.publish(blocks[1]);
-  writes.published(blocks[1], WriteBehind::kMinimumTokens, 0.0);
-  require(!writes.run(0.0), "a point was written before its delay");
+  writes.published(blocks[1], WriteBehind::kMinimumTokens, 0.0, true);
   // Eviction writes the hour's bytes.
   model::SlotFile file(kHostPageBytes, budget);
   const std::vector<std::byte> payload(kHostPageBytes, std::byte{1});
   require(file.write(file.acquire(), {payload}, {})->wait(), "the eviction write failed");
-  require(!writes.run(WriteBehind::kDelayMilliseconds) && !process.tier.demotions &&
+  require(!writes.run(1.0) && !process.tier.demotions &&
               writes.nextWakeup() == kMinute,
           "a due point was written past the hourly limit");
   require(!writes.run(kMinute) && !writes.run(kHour) && !process.tier.demotions,
           "a due point was written while the hour's writes reached the limit");
   require(!writes.run(kHour + kMinute) && process.tier.demotions == 2,
           "a due point waited once the writes were an hour old");
+}
+
+// A failed state write leaves the valid RAM copy in place and drops only the
+// partial disk copy. The next persist starts a fresh write rather than
+// treating the partial slot as durable.
+void testFailedStateWritePreservesRamAndRetries() {
+  const std::vector<uint32_t> prompt = promptOf(1000, 2);
+  Process process(true);
+  const std::vector<uint64_t> blocks = process.cachePrompt(1, prompt);
+  process.publish(blocks[1]);
+  require(process.cache.persist(blocks[1]) == PersistStatus::Started &&
+              process.tier.demotions == 2 && process.shelf->disk.size() == 1,
+          "the point's writes did not start");
+  process.shelf->failWrites = true;
+  process.tier.complete();
+  require(process.cache.pollTransfers(), "the finished writes did not land");
+  const CacheSnapshot failed = process.cache.snapshot();
+  require(failed.stateCache.offloadFailures == 1 && failed.kvTier.copyFailures == 0 &&
+              failed.kvTier.copies == 2 && process.shelf->disk.empty() &&
+              process.cache.stateResident(blocks[1]),
+          "a failed state write did not drop exactly its partial disk copy");
+  process.shelf->failWrites = false;
+  require(process.cache.persist(blocks[1]) == PersistStatus::Started &&
+              process.tier.demotions == 2 && process.shelf->disk.size() == 1,
+          "the state write did not start over after its failure");
+  process.tier.complete();
+  require(process.cache.pollTransfers() &&
+              process.cache.persist(blocks[1]) == PersistStatus::Durable,
+          "the retried state write did not become durable");
+}
+
+// Failed KV copies clear their partial slots instead of leaving them in the
+// index. The chain stays in RAM, and a retry writes it again.
+void testFailedKvCopiesLeaveNoPartialIndex() {
+  const std::vector<uint32_t> prompt = promptOf(1000, 2);
+  Process process(true);
+  const std::vector<uint64_t> blocks = process.cachePrompt(1, prompt);
+  process.publish(blocks[1]);
+  require(process.cache.persist(blocks[1]) == PersistStatus::Started,
+          "the point's writes did not start");
+  process.tier.complete(false);
+  require(process.cache.pollTransfers(), "the failed copies did not land");
+  const CacheSnapshot failed = process.cache.snapshot();
+  require(failed.kvTier.copyFailures == 2 && failed.kvTier.copies == 0 &&
+              process.tier.slots == 0 && process.shelf->disk.size() == 1,
+          "failed KV copies left partial slots behind");
+  require(process.cache.persist(blocks[1]) == PersistStatus::Started &&
+              process.tier.demotions == 4,
+          "the chain was not written again after its copies failed");
+  process.tier.complete();
+  require(process.cache.pollTransfers() &&
+              process.cache.persist(blocks[1]) == PersistStatus::Durable,
+          "the retried chain copies did not become durable");
+}
+
+// A failed restore poisons its blocks, so the same prompt is a cache miss and
+// recomputation publishes a replacement chain instead of serving bad data.
+void testFailedKvRestoreFallsBackToRecompute() {
+  const std::vector<uint32_t> prompt = promptOf(1000, 2);
+  Process process(true);
+  const std::vector<uint64_t> blocks = process.cachePrompt(1, prompt);
+  process.publish(blocks[1]);
+  process.writeEverything();
+  std::vector<uint32_t> continued = prompt;
+  continued.push_back(7);
+  CacheLookup hit = process.cache.lookup(continued, {});
+  process.cache.beginRequest(2);
+  require(hit.state && process.cache.restoreRequest(2, hit).granted() &&
+              process.tier.restores == 2,
+          "the persistent point did not start restoring");
+  hit = {};
+  process.tier.complete(false);
+  require(process.cache.pollTransfers() &&
+              process.cache.kvRestoreStatus(2) == KvRestoreStatus::Failed,
+          "the failed restores did not fail the wait");
+  require(process.cache.snapshot().kvTier.restoreFailures == 2,
+          "the restore failures were not counted");
+  process.cache.endRequest(2);
+  const CacheLookup missed = process.cache.lookup(continued, {});
+  require(!missed.state && missed.kvBoundary == 0,
+          "a poisoned restore chain still matched a lookup");
+  process.cache.beginRequest(3);
+  require(admitTokens(process.cache, 3, prompt.size()).granted(),
+          "recompute after the failed restore was not admitted");
+  process.cache.publishCommittedBlocks(3, prompt, static_cast<uint32_t>(prompt.size()), {});
+  process.cache.endRequest(3);
+  require(process.cache.lookup(continued, {}).kvBoundary == prompt.size(),
+          "recompute did not publish a replacement chain");
 }
 
 } // namespace
@@ -654,10 +863,15 @@ int main() {
     testPointLargerThanTheQuotaIsRefused();
     testPersistingStateStaysInRam();
     testDurablePointsStayInRam();
-    testOnlyTheNewestPointsAreKept();
+    testPersistentPointsOutliveSupersession();
     testRestoresGoFirst();
-    testPointsWaitTheirTurn();
+    testPointsFallDueByProgress();
+    testHeadsAreDuePromptlyAndNotPruned();
+    testQuickTurnsLoseAtMostAStride();
     testWritesKeepToTheHourlyLimit();
+    testFailedStateWritePreservesRamAndRetries();
+    testFailedKvCopiesLeaveNoPartialIndex();
+    testFailedKvRestoreFallsBackToRecompute();
     std::cout << "Persistent cache tests passed\n";
   } catch (const std::exception &error) {
     std::cerr << error.what() << '\n';

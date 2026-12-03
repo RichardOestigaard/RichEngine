@@ -150,14 +150,177 @@ def _request_json(path, timeout=2, *, port=PORT):
         return None
 
 
-def _ensure_installed(selection):
+_THIN_CACHE_MISS = "thin source is absent and its packed cache missed"
+
+
+def _thin_record(link):
+    """The assembly record at link when it is a thin installation, else None."""
+    if model_artifacts.installation_kind(link) != model_artifacts.ASSEMBLY:
+        return None
+    try:
+        record = model_artifacts.read_json(link / layout.ASSEMBLY_RECORD)
+    except model_artifacts.ModelError:
+        return None
+    return record if record.get("thin") is True else None
+
+
+def _thin_payload_cache_dependent(link, record) -> bool:
+    """Whether record's serving path already depends on the packed cache:
+    a payload record is abandoned metadata or its assembly link is gone."""
+    files = record.get("files")
+    if not isinstance(files, dict):
+        return False
+    for name, entry in files.items():
+        if not assembly.thin_payload_name(name):
+            continue
+        if assembly.abandoned_file_record(entry):
+            return True
+        try:
+            (link / name).stat()
+        except OSError:
+            return True
+    return False
+
+
+def _thin_sources_abandoned(record) -> bool:
+    """Whether any thin payload repair source is recorded as abandoned."""
+    files = record.get("files")
+    return isinstance(files, dict) and any(
+        assembly.thin_payload_name(name) and assembly.abandoned_file_record(entry)
+        for name, entry in files.items()
+    )
+
+
+def _offline(args) -> bool:
+    """Whether this serve forbids Hub downloads."""
+    return bool(getattr(args, "offline", False)) or os.environ.get(
+        "HF_HUB_OFFLINE", ""
+    ).lower() in {"1", "true", "yes", "on"}
+
+
+def _thin_redownload_error():
+    return LauncherError(
+        "the thin packed cache is missing, corrupt, or incompatible with this "
+        "engine; its abandoned target payload must be downloaded again, but "
+        "offline mode forbids downloads",
+        hint="connect to the network and serve the model once without --offline",
+    )
+
+
+def _thin_probe_command(root, args):
+    """A native boot which loads its weights, then ends immediately on stdin EOF.
+
+    Weight-layout is the one serve option that changes the packed image plan the
+    boot validates. The width8 selection changes which binary's validation
+    nonce the cache needs. Context, memory and cache options change residency,
+    not the packed weight bytes, so the probe leaves them at the engine's
+    automatic choices instead of duplicating the serve's resource policy.
+    """
+    binary = paths.BINARY
+    if getattr(args, "engine", "width4") == "width8":
+        binary = serve_options.width8_binary(binary) or binary
+    command = [
+        str(binary),
+        "serve-native",
+        str(root),
+        "auto",
+        "auto",
+    ]
+    weight_layout = getattr(args, "weight_layout", "auto")
+    if weight_layout != "auto":
+        command.extend(("--weight-layout", weight_layout))
+    return command
+
+
+def _thin_offline_abandoned(link, args) -> bool:
+    """Whether link is an abandoned thin install and this serve is offline."""
+    record = _thin_record(link)
+    return (
+        record is not None
+        and _offline(args)
+        and _thin_sources_abandoned(record)
+    )
+
+
+def _revalidate_thin_cache(selection, args) -> bool:
+    """Boot a thin packed cache once when only its engine nonce is stale.
+
+    prepare's assembly verification is deliberately strict: it cannot know
+    whether a cache written under another engine build still matches the
+    current native image plan. The native loader is the oracle for that plan.
+    If it reads the entry, it refreshes validation and prepare proceeds
+    offline. If it misses the entry, the payload is genuinely absent and the
+    installer may repair or re-download it. Any other boot failure is not
+    evidence against the cache, so it must not trigger a destructive reinstall.
+
+    Returns whether the target payload must be repaired or re-downloaded.
+    """
+    link = selection.link
+    record = _thin_record(link)
+    if record is None or not _thin_payload_cache_dependent(link, record):
+        return False
+    if assembly.thin_cache_valid(link):
+        return False
+    if not assembly.thin_cache_revalidatable(link):
+        return True
+
+    print(
+        "thin: engine build changed; booting the packed cache once to revalidate it…",
+        flush=True,
+    )
+    command = _thin_probe_command(link.resolve(), args)
+    try:
+        completed = subprocess.run(
+            command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=600,
+        )
+    except subprocess.TimeoutExpired as error:
+        raise LauncherError(
+            "timed out while booting the thin packed cache for revalidation; "
+            "the installation was left unchanged"
+        ) from error
+    output = (completed.stdout or b"").decode(errors="replace") + (
+        completed.stderr or b""
+    ).decode(errors="replace")
+    if completed.returncode == 0:
+        if assembly.thin_cache_valid(link):
+            print("thin: packed cache revalidated by the current engine.", flush=True)
+            return False
+        raise LauncherError(
+            "the thin packed cache booted, but its validation marker was not "
+            "refreshed; check the packed cache directory permissions"
+        )
+    if _THIN_CACHE_MISS in output:
+        print(
+            "thin: packed cache is missing, corrupt, or incompatible; "
+            "reinstalling the target payload…",
+            flush=True,
+        )
+        return True
+    detail = next(
+        (line.strip() for line in reversed(output.splitlines()) if line.strip()),
+        f"native status {completed.returncode}",
+    )
+    raise LauncherError(
+        "the thin packed cache validation boot failed before the cache could "
+        f"be judged; the installation was left unchanged: {detail}"
+    )
+
+
+def _ensure_installed(selection, *, serve_args=None):
     if not paths.PACKAGED:
         # Serialize builds across ports; make keeps the lock if the launcher exits.
         with (RUNTIME_DIR / "build.lock").open("a+") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            build = ["make", "-j4", "all"]
+            if getattr(serve_args, "engine", "width4") == "width8":
+                build.append("width8")
             for command in (
                 ["make", "platform-check", "install-environment"],
-                ["make", "-j4", "all"],
+                build,
             ):
                 if subprocess.run(
                     command, cwd=ROOT, pass_fds=(lock.fileno(),)
@@ -177,6 +340,9 @@ def _ensure_installed(selection):
             if check.returncode > 0 and report
             else f"the engine's device check failed: {report or f'status {check.returncode}'}"
         )
+    thin_reinstall = False
+    if serve_args is not None:
+        thin_reinstall = _revalidate_thin_cache(selection, serve_args)
     command = [
         str(paths.PYTHON),
         str(ROOT / "install/models.py"),
@@ -199,6 +365,8 @@ def _ensure_installed(selection):
     if selection.no_thin:
         command.insert(-1, "--no-thin")
     if _run_held(command, cwd=ROOT):
+        if thin_reinstall and _thin_offline_abandoned(selection.link, serve_args):
+            raise _thin_redownload_error()
         raise LauncherError(
             "model download or verification failed",
             hint=_model_suggestion(selection.model),
@@ -612,7 +780,7 @@ def serve(args):
                 thin=args.thin,
                 no_thin=args.no_thin,
             )
-            _ensure_installed(selection)
+            _ensure_installed(selection, serve_args=args)
             # A concurrent install may advance the selection link. Keep this
             # process's tokenizer, draft and target on one immutable
             # assembly, held until the server exits.
@@ -1022,6 +1190,65 @@ def _pid_running(pid):
     return True
 
 
+def _serve_process_scan():
+    """(pid, ppid, cpu, command) for every process, or [] when ps fails."""
+    try:
+        out = subprocess.run(
+            ["ps", "-axo", "pid=,ppid=,%cpu=,command="],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    processes = []
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid, ppid, cpu = int(parts[0]), int(parts[1]), float(parts[2])
+        except ValueError:
+            continue
+        processes.append((pid, ppid, cpu, parts[3]))
+    return processes
+
+
+def _orphaned_engines(processes=None):
+    """serve-native processes whose serving parent is gone.
+
+    The native engine reads its commands on a pipe from the python server;
+    the server dying closes the pipe and the engine exits within seconds.
+    An engine reparented to launchd (ppid 1) outlived its server without
+    exiting — a leak holding the model's unified memory and GPU residency,
+    often spinning a decode loop. Each entry is (pid, cpu, command).
+    """
+    if processes is None:
+        processes = _serve_process_scan()
+    return [
+        (pid, cpu, command)
+        for pid, ppid, cpu, command in processes
+        if ppid == 1 and "serve-native" in command
+    ]
+
+
+def _orphan_warning():
+    """The one-line orphan report status/doctor print, or None."""
+    orphans = _orphaned_engines()
+    if not orphans:
+        return None
+    pids = ", ".join(
+        f"{pid} ({cpu:.0f}% cpu)" for pid, cpu, _ in orphans[:4]
+    )
+    plural = "es" if len(orphans) > 1 else ""
+    pronoun = "their" if len(orphans) > 1 else "its"
+    return (
+        f"{len(orphans)} orphaned native engine{plural} outliving "
+        f"{pronoun} server: pid {pids} — kill them with: "
+        f"kill {' '.join(str(pid) for pid, _, _ in orphans)}"
+    )
+
+
 def status(args):
     listing = _request_json("/v1/models", port=args.port)
     entries = listing.get("data", []) if isinstance(listing, dict) else []
@@ -1067,6 +1294,9 @@ def status(args):
             print(json.dumps(fields, indent=2))
             return 0
         print(f"RichEngine · {_styled('serving', '32;1')}")
+        warning = _orphan_warning()
+        if warning:
+            print(f"  {_styled('warning', '33')} {warning}")
         for key, label in (
             ("model", "model"),
             ("address", "address"),
@@ -1102,6 +1332,9 @@ def status(args):
         return 1
     if starting:
         print(f"RichEngine · {_styled('starting', '33;1')}")
+        warning = _orphan_warning()
+        if warning:
+            print(f"  {_styled('warning', '33')} {warning}")
         print(f"  {_styled('model      ', '2')}{owner['model']}")
         print(f"  {_styled('address    ', '2')}{_base_url(args.port)}")
         print(f"  {_styled('pid        ', '2')}{owner['pid']}")
@@ -1109,6 +1342,9 @@ def status(args):
         return 1
     print(f"RichEngine · {_styled('absent', '31;1')}")
     print(f"  No server at {_base_url(args.port)}.")
+    warning = _orphan_warning()
+    if warning:
+        print(f"  {_styled('warning', '33')} {warning}")
     print("  Start one with: richengine serve --model <MODEL>")
     return 1
 
@@ -1228,6 +1464,22 @@ def doctor(args):
         if stale
         else "cache is fresh",
     )
+
+    # Native engines outliving their server: a leak the EOF handoff did
+    # not reap, holding the model's memory and often spinning.
+    orphans = _orphaned_engines()
+    if orphans:
+        pids = ", ".join(
+            f"{pid} ({cpu:.0f}% cpu)" for pid, cpu, _ in orphans[:4]
+        )
+        report(
+            warn,
+            "engines",
+            f"{len(orphans)} orphaned: pid {pids}; kill them with: "
+            f"kill {' '.join(str(pid) for pid, _, _ in orphans)}",
+        )
+    else:
+        report(ok, "engines", "no orphans")
 
     # Whatever the selected port serves.
     served = _request_json("/v1/models", timeout=1)

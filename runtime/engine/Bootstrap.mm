@@ -1,5 +1,7 @@
 #include "engine/Bootstrap.hpp"
 #include "engine/StartupLog.hpp"
+#include "model/ExpertLookaheadControl.hpp"
+#include "StderrLine.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -36,6 +38,26 @@ reportForResourceFailure(const RuntimeResourcesError &error) {
 }
 
 } // namespace
+
+// The one process-level admission override. A positive integer wins over the
+// configured and automatic widths; malformed or zero values are ignored, as
+// an unset variable is.
+uint32_t resolveMaximumBatchWidth(uint32_t configured,
+                                  const EngineMemoryBreakdown &budget) noexcept {
+  if (const char *text = std::getenv("RICHENGINE_MAX_BATCH_WIDTH")) {
+    char *end = nullptr;
+    const unsigned long parsed = std::strtoul(text, &end, 10);
+    if (end != text && *end == '\0' && parsed != 0) {
+      constexpr uint32_t physical = model::ExecutionLimits::maximumBatchWidth;
+      const uint32_t width = parsed > physical ? physical
+                                               : static_cast<uint32_t>(parsed);
+      return normalizedMaximumBatchWidth(width);
+    }
+  }
+  if (configured)
+    return normalizedMaximumBatchWidth(configured);
+  return normalizedMaximumBatchWidth(affordableBatchWidth(budget));
+}
 
 std::string_view runtimeBootstrapStageName(RuntimeBootstrapStage stage) {
   switch (stage) {
@@ -128,7 +150,30 @@ RuntimeBootstrap::RuntimeBootstrap(std::unique_ptr<RuntimeResources> resources,
       nativeLoop_(std::move(nativeLoop)),
       memoryControl_(resources_->memoryGovernor(), resources_->backend(),
                      *nativeLoop_),
-      report_(std::move(report)) {}
+      report_(std::move(report)) {
+  // The expert lookahead's regime control is the model's policy; the
+  // engine's memory control only reports what it measured. Its dwell
+  // reshapes decode, so the transition trace keeps the pressure detail the
+  // engine saw.
+  memoryControl_.setPressureListener(
+      [](bool pressureActive, bool /*hostBelowReserve*/,
+         uint64_t hostHeadroomBytes, MemoryPressure pressure,
+         double nowMilliseconds) {
+        const model::ExpertLookaheadTransition transition =
+            model::updateExpertLookaheadPressure(pressureActive, nowMilliseconds);
+        if (transition != model::ExpertLookaheadTransition::None &&
+            model::expertLookaheadTraceEnabled()) {
+          std::ostringstream message;
+          message << "expert-lookahead transition "
+                  << (transition == model::ExpertLookaheadTransition::Enabled
+                          ? "enabled"
+                          : "disabled")
+                  << " pressure=" << memoryPressureName(pressure)
+                  << " host-headroom-mib=" << (hostHeadroomBytes >> 20);
+          writeStderrLine(message.str());
+        }
+      });
+}
 
 RuntimeBootstrap::~RuntimeBootstrap() {
   // Refuse new commands before the loop, the model and the resources they
@@ -211,15 +256,13 @@ RuntimeBootstrapReport RuntimeBootstrap::requireWarmupAndAnnounce(
                              maximumPrefill.wallSeconds * 1000.0);
     report.warmup.maximumPrefillDetail = maximumPrefill.detail;
     const auto &budget = memoryPlan.breakdown();
-    // Startup exercises only widths that fit this budget. This is not a
-    // serving concurrency limit: the engine still admits lanes dynamically.
-    const uint32_t affordableWidth = static_cast<uint32_t>(std::min<uint64_t>(
-        model::ExecutionLimits::maximumBatchWidth,
-        (budget.dynamicBudgetBytes -
-         kvRunwayPages(budget.kvExtentPages) * budget.kvPageBytes) /
-            budget.laneStateBytes));
-    for (uint32_t width = 1;
-         width <= model::ExecutionLimits::maximumBatchWidth; ++width) {
+    // Startup exercises only widths the resolved admission ceiling can serve,
+    // and only those whose lane state fits this budget. Widths outside the
+    // ceiling stay Pending rather than masquerading as memory-limited.
+    const uint32_t admissionWidth = nativeLoop.maximumBatchWidth();
+    const uint32_t affordableWidth =
+        std::min(admissionWidth, affordableBatchWidth(budget));
+    for (uint32_t width = 1; width <= admissionWidth; ++width) {
       if (width > affordableWidth ||
           (width > 1 && report.warmup.decodeBatches[width - 2] ==
                             WarmupStepStatus::MemoryLimited)) {
@@ -360,6 +403,11 @@ std::unique_ptr<RuntimeBootstrap> RuntimeBootstrap::start(
   // The speech decoder shares the mmproj: a record that declared it loads
   // its host-side weights and the engine streams decoded PCM.
   config.nativeLoop.engine.speech = config.resources.model.hasSpeech();
+  // Resolve admission width once here: the parser, warmup ladder, ReadyEvent,
+  // and engine all consume this same value for the process lifetime.
+  config.nativeLoop.engine.maxBatchWidth = resolveMaximumBatchWidth(
+      config.nativeLoop.engine.maxBatchWidth,
+      resources->memoryPlan().breakdown());
 
   std::unique_ptr<model::RuntimeModel> modelRuntime;
   try {

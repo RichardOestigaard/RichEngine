@@ -49,7 +49,7 @@ These bind exactly `state0..3`/`table0..3` per lane or hardcode the count:
   `std::array<uint32_t, kLaneCount> stateLaneOrder{2,0,3,1}` — a baked
   4-entry permutation; at kLaneCount>4 the tail zero-inits to a duplicate
   lane 0 and `tryActivateLane` throws.
-- `runtime/engine/wire/Status.cpp:291-296,325-331` — `b1..b4` /
+- `runtime/wire/Status.cpp:291-296,325-331` — `b1..b4` /
   `decode_b1..decode_b4` telemetry keys; wider engines truncate counters.
 - `server/server.py:1230-1231` — `preparation_capacity or 4` literal
   fallback in the shared-prefix fan-out.
@@ -107,7 +107,7 @@ earlier (LFM2.5 flat by width 2 — `docs/performance.md:131-134`).
 server. The batch-width analogue:
 
 1. **Declare** — `ModelTuning.maxBatchWidth` (`std::optional<uint32_t>`,
-   `runtime/model/ModelTuning.hpp`, beside `proposalCap` ~:80). Family
+   `runtime/ModelTuning.hpp`, beside `proposalCap` ~:80). Family
    makers set `descriptor.tuning.maxBatchWidth` — same pattern as
    `tuning.dfaMode` (Granite.mm) and `Qwen.mm:91`'s
    `adaptiveProposals = false`.
@@ -142,15 +142,17 @@ server. The batch-width analogue:
   package manifest, parsed in `inspectSourceModel`/`inspectModelPackage`.
   (`pack.execution_geometry` is precedent for a manifest numeric but is
   validation-only — `ModelDescriptor.mm:242-267`.)
-- **Warmup** — `Bootstrap.mm:208-224` warms widths 1..max; min the ladder
-  with the cap or a capped model still warms B4.
+- **Warmup** — `Bootstrap.mm` warms widths 1..the resolved admission width,
+  so a lower cap does not warm lanes it cannot serve.
 - **Autotune** — `install/autotune.py:59` `BATCH_WIDTH = 4` is hardcoded;
-  a `MAX_BATCH_WIDTH` knob in `_knobs.json` (`values: ["3","2","1"]`)
-  would let the sweep tune it per model.
+  `_knobs.json` registers `MAX_BATCH_WIDTH` (`values: ["3","2","1"]`) so
+  the sweep can tune admission below the engine width.
 - **Floor** — `validateReady` rejects `maxConcurrentRequests == 0`
-  (`Protocol.cpp:454`); clamp the resolved cap to `[1, 4]`.
-- **Status** — `b1..b4` keys truncate above 4 (`Status.cpp:291-296,
-  325-331`).
+  (`Protocol.cpp:454`); the resolved cap is clamped to at least one lane and
+  at most the compiled ABI width.
+- **Status** — width buckets and warmup keys follow the compiled width
+  (`b1..b4` unchanged for the production width4 engine, through `b8` for
+  the width8 sibling).
 
 ## Widening past 4 (recompile project, not a knob)
 

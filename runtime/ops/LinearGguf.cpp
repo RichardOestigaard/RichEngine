@@ -1,9 +1,10 @@
 // GGUF projections: plan policy and dispatch (kernels/shared/gguf_linear.metal,
 // kernels/decode/linear_gguf_sgmatrix.metal).
 #include "Linear.hpp"
+#include "DecodeI4b.hpp"
 #include "Tuning.hpp"
 #include "Env.hpp"
-#include "model/ModelPolicy.hpp"
+#include "ModelPolicy.hpp"
 #include "ops/DeviceTuning.hpp"
 #include "ops/KernelNames.hpp"
 
@@ -35,6 +36,18 @@ constexpr uint32_t stagedTileRows(uint32_t rows) noexcept {
   return rows <= 8 ? 8 : rows <= 16 ? 16 : rows <= 32 ? 32 : 64;
 }
 
+// Decode steps wider than the 64-row staged tile (a batch width past four
+// times the 16-row verify stride) run it in row chunks of 64 folded into the
+// dispatch's K partitions (kernels/shared/gguf_linear.metal): two weight
+// passes a step where the register tile's `_l9` through `_l16` forms measured
+// several times slower still. The storage rows pad to whole 64-row chunks.
+constexpr uint32_t stagedChunkedStorageRows(uint32_t rows) noexcept {
+  return rows <= 64 ? stagedTileRows(rows) : (rows + 63) / 64 * 64;
+}
+// The row chunks a decode plan of `rows` storage rows folds into its grids.
+constexpr uint32_t stagedRowChunks(uint32_t rows) noexcept {
+  return rows <= 64 ? 1 : rows / 64;
+}
 std::string decodeKernel(const char *format, uint32_t rows, char epilogue) {
   return std::string(kGgufDecode) + format + "_m" + std::to_string(rows) + "_" + epilogue;
 }
@@ -80,6 +93,16 @@ const char *packedFormat(uint32_t formatId) noexcept {
 bool packedDecodeEnabled() {
   static const bool on = tuning().ggufPackedOn;
   return on;
+}
+// A segment written in RICHENGINE_DECODE_I4B's K-major Q4_0 planes. Direct
+// weights cannot take the coefficient-stage or fused multi-format tiles.
+bool usesI4b(std::span<const Projection *const> projections) {
+  for (const Projection *p : projections) {
+    if (!p) continue;
+    for (const QuantizedSegment &s : p->blocks().segments)
+      if (s.i4b || s.oqi4b) return true;
+  }
+  return false;
 }
 const char *decodeFormat(const DevicePolicy &device, const QuantizedSegment &s, uint32_t rows) {
   if (!device.nativeFormats()) return kernelFormat(device, s);
@@ -198,7 +221,7 @@ const metal::MetalBuffer &epilogueInput(const LinearBuffers &b, LinearEpilogue e
 // `order`, the segments in dispatch order. Slots past the last segment take
 // no columns and bind its planes again.
 GgufDecodeFusedParams fusedSegments(const LinearPlan &plan, std::span<const QuantizedSegment *const> order,
-                                    std::vector<metal::MetalBuffer> &bindings) {
+                                    metal::BufferList &bindings) {
   const LinearWorkload w = plan.workload();
   if (order.size() > kFusedSegments || w.epilogue != LinearEpilogue::None)
     throw std::invalid_argument("a fused block projection takes at most three segments and no epilogue");
@@ -335,7 +358,10 @@ uint32_t LinearPlan::blockStorageRows() const noexcept {
   if (config_.sixteenRows) return 16;
   if (config_.tile == LinearTile::GgufPrefill)
     return (workload_.rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
-  return stagedTileRows(workload_.rows);
+  // Decode plans wider than the 64-row tile pad to whole row chunks; prefill
+  // chunks never exceed it (ggufBaseline), so their rows pad as before.
+  return workload_.phase == LinearPhase::Decode ? stagedChunkedStorageRows(workload_.rows)
+                                                : stagedTileRows(workload_.rows);
 }
 
 LinearScratchSize LinearPlan::blockScratchSize() const noexcept {
@@ -355,10 +381,15 @@ LinearScratchSize LinearPlan::blockScratchSize() const noexcept {
   // prefill tile never splits.
   const uint64_t columns = config_.oneGateUpPass ? 2 * uint64_t{n} : n;
   const uint32_t tile = config_.oneGateUpPass ? GGUF_STAGED_COLUMNS : GGUF_TILE_COLUMNS;
+  // A decode plan wider than the 64-row tile folds its row chunks into the
+  // grid (stagedRowChunks): each chunk reduces into its own counters.
+  const uint64_t chunks = config_.tile == LinearTile::GgufStaged && workload_.phase == LinearPhase::Decode
+                              ? stagedRowChunks(storageRows())
+                              : 1;
   LinearScratchSize size =
       config_.splits > 1
           ? LinearScratchSize{0, 0, uint64_t{config_.splits} * storageRows() * columns * sizeof(float),
-                              uint64_t{n / tile} * sizeof(uint32_t)}
+                              chunks * uint64_t{n / tile} * sizeof(uint32_t)}
           : LinearScratchSize{};
   // A prefill plan that may pack its activations (packsActivations): the
   // slot-permuted fp16 plane goes in scratch.input and its per-(row, group)
@@ -369,6 +400,11 @@ LinearScratchSize LinearPlan::blockScratchSize() const noexcept {
     size.input = rows * k * sizeof(uint16_t);
     size.sums = rows * (k / 32);
   }
+  // Exact affine oQ-i4b correction reads one fp32 sum per activation row and
+  // K64 group. It shares scratch.input: direct oQ and MXFP4 packing never run
+  // in one projection. Presence of the flag preserves flag-off memory exactly.
+  if (oqi4b_ && k % 64 == 0)
+    size.input = std::max(size.input, uint64_t{storageRows()} * (k / 64) * sizeof(float));
   return size;
 }
 
@@ -381,6 +417,22 @@ LinearConfig Linear::ggufBaseline(LinearWorkload w, std::span<const Projection *
   if (trellis)
     return {.tile = w.phase == LinearPhase::Prefill && w.rows > kMaximumStagedPrefillRows ? LinearTile::GgufPrefill : LinearTile::GgufStaged,
             .splits = 1};
+  // Direct i4b weights have no coefficient-stage representation: keep every
+  // decode width on the staged dispatch contract, whose 64-row chunking the
+  // direct kernels implement. This outranks measured/register plans.
+  if (w.phase == LinearPhase::Decode && usesI4b(projections)) {
+    LinearConfig config = fitBlockSplits(LinearConfig{.tile = LinearTile::GgufStaged,
+                                                      .splits = decodeSplits(policy_, n, k, stagedTiers(policy_)),
+                                                      .spread = spreadsStagedDecode(policy_)},
+                                         k);
+    // The oQ-i4b tile's split partitions cover whole K64 groups. Its M8
+    // instantiation is a poor hardware shape: MPP's direct int4 tile already
+    // pads narrow decodes toward a 16-row fragment, so computing two padded
+    // rowsets in one M16 tile is faster than the M8 kernel while leaving
+    // every live row bitwise independent (padding rows are discarded).
+    while (config.splits > 1 && (k / 64) % config.splits) config.splits >>= 1;
+    return config;
+  }
   // The install's own kernel-pass measurement outranks every rule below. An
   // explicit staged-64 opt-out still excludes the measured rows that name
   // the experimental tile: their shapes otherwise become register-tile
@@ -422,15 +474,19 @@ LinearConfig Linear::ggufBaseline(LinearWorkload w, std::span<const Projection *
   // staged 64-row height can serve 33-64-row steps instead, reading the
   // weights once where the register tile's `_l` variants measured 2.5-4x
   // slower on the affine formats (gguf-projection-benchmark, 20-core
-  // M5 Pro). The width-eight lane experiment keeps that height behind
-  // RICHENGINE_GGUF_DECODE64 (Tuning.hpp); production width four defaults
-  // it on. Its one-pass gate/up kernel is 5.5x slower than the two-pass
-  // staged pair at 64 rows, so decode beyond 32 rows keeps the pair.
+  // M5 Pro), and steps of up to two of its heights (the width-eight batch's
+  // 80-128 rows) in row chunks folded into the dispatch's K partitions —
+  // two weight passes a step, against the register `_l9`-`_l16` collapse
+  // measured end to end (scratch/width8-e2e-validation). The width-eight
+  // lane experiment keeps that height behind RICHENGINE_GGUF_DECODE64
+  // (Tuning.hpp); production width four defaults it on. Its one-pass
+  // gate/up kernel is 5.5x slower than the two-pass staged pair at 64
+  // rows, so decode beyond 32 rows keeps the pair.
   // The relu² epilogue instantiates on the staged tile alone, which holds
   // every decode step's rows, so its plans never take the register tile.
   if (w.epilogue != LinearEpilogue::ReluSquared &&
       w.rows > 32 &&
-      !(policy_.family == 10 && tuning().ggufDecode64 && w.rows <= kMaximumStagedPrefillRows))
+      !(policy_.family == 10 && tuning().ggufDecode64 && w.rows <= 2 * kMaximumStagedPrefillRows))
     return fitBlockSplits(registerDecode(policy_, n, k), k);
   // Apple9 runs matrix operations on the FP32 pipe, so the exact register
   // kernel beats staging but for the projections apple9Stages names. A
@@ -447,9 +503,12 @@ LinearConfig Linear::ggufBaseline(LinearWorkload w, std::span<const Projection *
   // Apple10 runs decode steps on the register tile on narrow grids
   // (apple10Registers), where the staged tile's columns-per-core run its
   // threads too few; every segment must take the tile's coefficient units.
+  // Steps wider than 64 rows stay on the staged tile's row chunks instead:
+  // the register tile's `_l9` and wider forms are the width-eight collapse
+  // the chunks replace.
   const ProjectionShape shape =
       projections.empty() || !projections.front() ? ProjectionShape{} : projections.front()->shape();
-  if (w.epilogue != LinearEpilogue::ReluSquared && shape.registerFormats &&
+  if (w.epilogue != LinearEpilogue::ReluSquared && w.rows <= 64 && shape.registerFormats &&
       everyQuantizedSegment(projections, registerTileTakes) &&
       apple10Registers(policy_, w.rows, onePass ? 2 * n : n,
                        shape.fourBits && everyQuantizedSegment(projections, fourBitsPerWeight)))
@@ -540,7 +599,7 @@ LinearScratchSize Linear::ggufDecodeScratchSize(LinearWorkload w) const {
 
 void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
                        const Projection &p, const LinearPlan &plan,
-                       const Projection *gate) const {
+                       const Projection *gate, bool *ggufInt8Input) const {
   const LinearWorkload w = plan.workload();
   const uint32_t k = w.matrix.inputSize;
   requireSegments(p, w.matrix);
@@ -554,7 +613,7 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     if (!weights.segments.empty()) {
       Projection quantized(p.outputSize, p.inputSize, std::move(weights));
       quantized.rotation = p.rotation;
-      addGguf(graph, b, quantized, plan, gate);
+      addGguf(graph, b, quantized, plan, gate, ggufInt8Input);
     }
     return;
   }
@@ -650,13 +709,13 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
     rotated.prepared = {};
     Projection plain = p;
     plain.rotation = {};
-    addGguf(graph, rotated, plain, plan, gate);
+    addGguf(graph, rotated, plain, plan, gate, ggufInt8Input);
     return;
   }
   switch (plan.configuration().tile) {
   case LinearTile::GgufRegister: addGgufRegister(graph, b, p, plan, gate); break;
   case LinearTile::GgufStaged: addGgufStaged(graph, b, p, plan, gate); break;
-  case LinearTile::GgufPrefill: addGgufPrefill(graph, b, p, plan); break;
+  case LinearTile::GgufPrefill: addGgufPrefill(graph, b, p, plan, ggufInt8Input); break;
   // A block plan runs only the GGUF tiles (LinearPlan's constructor).
   case LinearTile::N128:
   case LinearTile::N256:
@@ -682,6 +741,12 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
   const auto [n, k] = w.matrix;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   const uint32_t rows = plan.storageRows(), splits = config.splits;
+  // Decode steps wider than the 64-row tile run row chunks folded into the
+  // grid's K partitions.
+  const uint32_t chunks = w.phase == LinearPhase::Decode ? stagedRowChunks(rows) : 1;
+  const uint32_t tileRows = chunks > 1 ? 64 : rows;
+  const uint32_t gridY = splits * chunks;
+  const uint32_t threads = GGUF_STAGED_THREADS;
   // One partition never touches the partials and counters: the output stands in.
   const metal::MetalBuffer partials = splits > 1 ? b.scratch.partials : b.output;
   const metal::MetalBuffer counters = splits > 1 ? b.scratch.counters : b.output;
@@ -717,14 +782,36 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
       if (const char *packed = packedFormat(s.formatId)) return packed;
     return kernelFormat(policy_, s);
   };
+  const bool needsOqi4Sums = std::any_of(segments.begin(), segments.end(),
+                                         [](const QuantizedSegment &s) { return s.oqi4b; });
+  if (needsOqi4Sums) {
+    const uint64_t total = uint64_t{rows} * (k / 64);
+    requireBytes(b.scratch.input, total * sizeof(float), "oqi4 activation sums");
+    graph.add(std::string("gguf_oqi4_sums"), {b.input, b.scratch.input},
+              GgufOqi4SumParams{k, w.rows, rows},
+              {static_cast<uint32_t>((total + 127) / 128), 1, 1}, {128, 1, 1});
+  }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
+    if (s.i4b || s.oqi4b) {
+      const metal::BufferList bindings = s.oqi4b
+          ? metal::BufferList{b.input, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux, b.scratch.input}
+          : metal::BufferList{b.input, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux};
+      const uint32_t directColumns = s.oqi4b && !std::getenv("MTL_SHADER_VALIDATION") && s.outputSize % 128 == 0 ? 128 : GGUF_TILE_COLUMNS;
+      const char *directFormat = s.oqi4b ? (directColumns == 128 ? "oqi4n128" : "oqi4") : "q40i4";
+      graph.add(kernelInstance(decodeKernel(directFormat, tileRows, epilogue), plan.destination()),
+                bindings,
+                GgufI4bDecodeParams{k, splits, n, s.columnOffset, config.spread,
+                                  static_cast<uint32_t>(s.plane0.sizeBytes() * 2 / k), rows},
+                {s.outputSize / directColumns, gridY, 1}, {128, 1, 1});
+      return;
+    }
     const bool packed = std::strcmp(format(s), "mxfp4p") == 0;
-    graph.add(kernelInstance(decodeKernel(format(s), rows, epilogue), plan.destination()),
+    graph.add(kernelInstance(decodeKernel(format(s), tileRows, epilogue), plan.destination()),
               {packed ? b.scratch.input : b.input, s.plane0,
                packed ? b.scratch.sums : s.plane1Slot(), s.meta, output, partials, counters, aux},
-              GgufDecodeParams{k, splits, n, s.columnOffset, config.spread}, {s.outputSize / GGUF_TILE_COLUMNS, splits, 1},
-              {GGUF_STAGED_THREADS, 1, 1});
+              GgufDecodeParams{k, splits, n, s.columnOffset, config.spread}, {s.outputSize / GGUF_TILE_COLUMNS, gridY, 1},
+              {threads, 1, 1});
   };
   // A fused projection's segments in one dispatch (gguf_decode_fused_m*),
   // in tile order: segments with the most bytes per tile first, so their
@@ -739,11 +826,11 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
     std::stable_sort(order.begin(), order.end(), [&](const QuantizedSegment *a, const QuantizedSegment *c) {
       return bitsPerWeight(*a) > bitsPerWeight(*c);
     });
-    std::vector<metal::MetalBuffer> bindings{b.input};
+    metal::BufferList bindings{b.input};
     const GgufDecodeFusedParams params = fusedSegments(plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
-    graph.add(std::string(kGgufDecodeFusedM) + std::to_string(rows) + policy_.nativeFormatSuffix(), std::move(bindings),
-              params, {segmentColumns(p) / GGUF_TILE_COLUMNS, splits, 1}, {GGUF_STAGED_THREADS, 1, 1});
+    graph.add(std::string(kGgufDecodeFusedM) + std::to_string(tileRows) + policy_.nativeFormatSuffix(), std::move(bindings),
+              params, {segmentColumns(p) / GGUF_TILE_COLUMNS, gridY, 1}, {threads, 1, 1});
   };
   if (w.phase == LinearPhase::Prefill) {
     // A fused projection's chunk of 33 to 64 rows runs its segments in one
@@ -814,6 +901,14 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
     addDecodeTensor(b, w.epilogue, segments.front(), gate, tensor);
     return;
   }
+  // Direct int4 planes have no fused-dispatch representation. Run every
+  // segment of a mixed projection through its own tensor dispatch instead;
+  // the staged and direct kernels both write their column offsets, so this
+  // remains exact at the cost of the fused dispatch's launch savings.
+  if (std::any_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.i4b || s.oqi4b; })) {
+    for (const QuantizedSegment &s : segments) addDecodeTensor(b, w.epilogue, s, gate, tensor);
+    return;
+  }
   fused();
 }
 
@@ -828,7 +923,9 @@ bool Linear::addGgufHeadArgmax(metal::CommandGraph &graph, metal::MetalBuffer in
                                const HeadArgmaxParams &headParams, LinearScratch scratch,
                                uint32_t verifyRows) const {
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
-  if (segments.size() != 1 || segments.front().isFloat() || segments.front().isTrellis()) return false;
+  if (segments.size() != 1 || segments.front().isFloat() || segments.front().isTrellis() ||
+      segments.front().i4b)
+    return false;
   const QuantizedSegment &s = segments.front();
   if (p.outputSize % GGUF_TILE_COLUMNS || p.inputSize % GGUF_TABLE16_SPAN_INPUTS) return false;
   const LinearPlan plan = decodePlan(p, lanes, LinearEpilogue::None, nullptr, verifyRows);
@@ -849,6 +946,30 @@ bool Linear::addGgufHeadArgmax(metal::CommandGraph &graph, metal::MetalBuffer in
   }
   const metal::MetalBuffer partials = config.splits > 1 ? scratch.partials : argmaxValues;
   const metal::MetalBuffer counters = config.splits > 1 ? scratch.counters : argmaxValues;
+  if (s.oqi4b) {
+    const uint32_t k = p.inputSize;
+    // Narrow single-lane heads run the M16 tile: M8 is a poor direct-MPP
+    // shape, while the fused kernel discards the padding rows. Only the
+    // fused head may do this; ordinary logits projections keep their exact
+    // row storage because their output buffer has no padding contract.
+    const uint32_t tileRows =
+        rows == RICHENGINE_TARGET_VERIFY_ROWS && rows <= 8 ? 16 : rows;
+    const uint64_t total = uint64_t{tileRows} * (k / 64);
+    requireBytes(scratch.input, total * sizeof(float), "oqi4 head activation sums");
+    graph.add(std::string("gguf_oqi4_sums"), {input, scratch.input},
+              GgufOqi4SumParams{k, plan.workload().rows, tileRows},
+              {static_cast<uint32_t>((total + 127) / 128), 1, 1}, {128, 1, 1});
+    // Keep the fused head unsplit: its optional M16 padding is larger than
+    // the row storage covered by the ordinary plan's split-partial scratch,
+    // and the vocabulary grid already exposes abundant threadgroup parallelism.
+    graph.add("gguf_decode_oqi4_m" + std::to_string(tileRows) + "_amax",
+              {input, s.plane0, s.plane1Slot(), s.meta, argmaxValues, argmaxIndices, partials, counters,
+               scratch.input},
+              GgufOqi4HeadParams{{{k, 1, p.outputSize, s.columnOffset, 0}, headParams},
+                                 static_cast<uint32_t>(s.plane0.sizeBytes() * 2 / k), tileRows},
+              {s.outputSize / GGUF_TILE_COLUMNS, 1, 1}, {128, 1, 1});
+    return true;
+  }
   graph.add(std::string(kGgufDecode) + kernelFormat(policy_, s) + "_m" + std::to_string(rows) + "_amax",
             {input, s.plane0, s.plane1Slot(), s.meta, argmaxValues, argmaxIndices, partials, counters},
             GgufHeadArgmaxParams{{p.inputSize, config.splits, p.outputSize, s.columnOffset, 0}, headParams},
@@ -883,7 +1004,7 @@ bool Linear::addGgufHeadColumns(metal::CommandGraph &graph,
   // A partial tail tile's run would read rows the plane does not hold; the
   // MXFP4 and packed-operand tiles read their planes in another layout this
   // path does not shift.
-  if (s.isFloat() || s.isTrellis() || s.formatId == GGUF_FMT_MXFP4 ||
+  if (s.isFloat() || s.isTrellis() || s.i4b || s.oqi4b || s.formatId == GGUF_FMT_MXFP4 ||
       decodeFormat(policy_, s, rows) != kernelFormat(policy_, s) ||
       s.outputSize % QUANT_TILE_ROWS)
     return false;
@@ -922,11 +1043,15 @@ bool Linear::addGgufHeadColumns(metal::CommandGraph &graph,
   const metal::MetalBuffer counters =
       splits > 1 || tile == LinearTile::GgufRegister ? b.scratch.counters
                                                    : b.output;
+  // A decode plan wider than the 64-row tile runs row chunks folded into
+  // the grid's K partitions, as addGgufStaged does.
+  const uint32_t chunks = tile == LinearTile::GgufStaged ? stagedRowChunks(rows) : 1;
+  const uint32_t tileRows = chunks > 1 ? 64 : rows;
   const std::string kernel = kernelInstance(
       tile == LinearTile::GgufRegister
           ? std::string(kGgufDecodeSg) + kernelFormat(policy_, s) + "_l" +
                 std::to_string(w.rows / 8) + "_a"
-          : decodeKernel(decodeFormat(policy_, s, rows), rows, 'a'),
+          : decodeKernel(decodeFormat(policy_, s, rows), tileRows, 'a'),
       plan.destination());
   const metal::DispatchSize threads =
       tile == LinearTile::GgufRegister
@@ -943,13 +1068,13 @@ bool Linear::addGgufHeadColumns(metal::CommandGraph &graph,
     const metal::MetalBuffer meta =
         backend.view(s.meta, t0 * tileMeta, tiles * tileMeta);
     // A format without a second plane binds meta in its slot, which the
-    // kernel never reads as plane1.
+    // kernel never reads as plane1. NVFP4's uniform scale is not tiled.
     const metal::MetalBuffer w1 =
-        s.plane1 ? backend.view(s.plane1, t0 * tileP1, tiles * tileP1) : meta;
+        s.plane1 ? (f.plane1_bytes ? backend.view(s.plane1, t0 * tileP1, tiles * tileP1) : s.plane1) : meta;
     const GgufDecodeParams params{k, splits, w.matrix.outputSize,
                                   s.columnOffset + t0 * QUANT_TILE_ROWS, 0};
     const metal::DispatchSize grid{
-        tiles * (QUANT_TILE_ROWS / GGUF_TILE_COLUMNS), splits, 1};
+        tiles * (QUANT_TILE_ROWS / GGUF_TILE_COLUMNS), splits * chunks, 1};
     if (tile == LinearTile::GgufRegister) {
       graph.add(kernel,
                 {b.scratch.input, b.scratch.sums, w0, w1, meta, b.output,
@@ -985,7 +1110,7 @@ bool Linear::addGgufHeadGather(
   // restrictions of addGgufHeadColumns do not apply; a native-layout
   // segment (MXFP4, whose packed rows the meta unit does not span as one
   // coefficient) keeps its own kernels.
-  if (s.isFloat() || s.isTrellis() || s.formatId == GGUF_FMT_MXFP4 || !s.meta || k % 32)
+  if (s.isFloat() || s.isTrellis() || s.i4b || s.oqi4b || s.formatId == GGUF_FMT_MXFP4 || !s.meta || k % 32)
     return false;
   requireBytes(input, uint64_t{lanes} * laneRows * k * 2, "score input");
   requireBytes(output, uint64_t{lanes} * laneRows * p.outputSize * sizeof(float),
@@ -1019,7 +1144,8 @@ bool Linear::addGgufHeadGather(
 // prefill buffers, and the simdgroups of a tile that only hold them skip
 // their matmuls.
 void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
-                            const Projection &p, const LinearPlan &plan) const {
+                            const Projection &p, const LinearPlan &plan,
+                            bool *ggufInt8Input) const {
   const LinearWorkload w = plan.workload();
   const auto [n, k] = w.matrix;
   const char epilogue = epilogueSuffix(w.epilogue);
@@ -1045,41 +1171,71 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
   // RICHENGINE_PREFILL_FAST_INT8: the chunk's rows quantize once into the
   // int8 operand buffers, then each AF segment runs its int8 tile while the
   // rest keep the bf16 one (kernels/prefill/gguf_prefill_int8.metal). The
-  // buffers are the affine int8 path's, empty when the flag is off.
+  // buffers are the affine int8 path's, empty when the flag is off. A gate's
+  // quantization is exactly the up pass's too: the up pass reuses it through
+  // the prepared-input cookie instead of emitting a second identical pass.
   const bool int8 =
       ggufInt8Prefill(w.epilogue) && k % GGUF_PREFILL_INT8_GROUP == 0 &&
       std::any_of(segments.begin(), segments.end(),
                   [](const QuantizedSegment &s) { return gguf_prefill_int8_format(s.formatId); });
   const uint32_t i8Storage = plan.storageRows();
   if (int8) {
+    *ggufInt8Input = true;
     requireBytes(b.scratch.i8codes, uint64_t{w.rows} * k, "i8 codes");
     requireBytes(b.scratch.i8params, uint64_t{k / GGUF_PREFILL_INT8_GROUP} * i8Storage * 8,
                  "i8 scales");
-    const uint32_t groups = k / GGUF_PREFILL_INT8_GROUP;
-    graph.add(std::string("gguf_prefill_int8_quantize"),
-              {b.input, b.scratch.i8codes, b.scratch.i8params},
-              GgufPrefillInt8QuantizeParams{k, w.rows, i8Storage},
-              {(groups + GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS - 1) /
-                   GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS,
-               w.rows, 1},
-              {GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * 32, 1, 1});
+    const bool preQuantized = w.epilogue == LinearEpilogue::UpWithGate &&
+                              b.prepared.layout == LinearInput::GgufInt8 &&
+                              b.prepared.source.sameView(b.input);
+    if (!preQuantized) {
+      const uint32_t groups = k / GGUF_PREFILL_INT8_GROUP;
+      graph.add(std::string("gguf_prefill_int8_quantize"),
+                {b.input, b.scratch.i8codes, b.scratch.i8params},
+                GgufPrefillInt8QuantizeParams{k, w.rows, i8Storage},
+                {(groups + GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS - 1) /
+                     GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS,
+                 w.rows, 1},
+                {GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * 32, 1, 1});
+    }
+  }
+  const bool needsOqi4Sums = std::any_of(segments.begin(), segments.end(),
+                                         [](const QuantizedSegment &s) { return s.oqi4b; });
+  if (needsOqi4Sums) {
+    const uint64_t total = uint64_t{plan.storageRows()} * (k / 64);
+    requireBytes(b.scratch.input, total * sizeof(float), "oqi4 activation sums");
+    graph.add(std::string("gguf_oqi4_sums"), {b.input, b.scratch.input},
+              GgufOqi4SumParams{k, w.rows, plan.storageRows()},
+              {static_cast<uint32_t>((total + 127) / 128), 1, 1}, {128, 1, 1});
   }
   for (const QuantizedSegment &s : segments) {
+    if (s.i4b || s.oqi4b) {
+      const metal::MetalBuffer auxiliary = w.epilogue != LinearEpilogue::None ? epilogueInput(b, w.epilogue) : b.output;
+      const metal::BufferList bindings = s.oqi4b
+          ? metal::BufferList{b.input, s.plane0, s.plane1Slot(), s.meta, b.output, auxiliary, b.scratch.input}
+          : metal::BufferList{b.input, s.plane0, s.plane1Slot(), s.meta, b.output, auxiliary};
+      const GgufI4bPrefillParams params{k, w.rows, plan.storageRows(), n, s.columnOffset,
+                                                static_cast<uint32_t>(s.plane0.sizeBytes() * 2 / k), plan.storageRows()};
+      const uint32_t directColumns = s.oqi4b && !std::getenv("MTL_SHADER_VALIDATION") && s.outputSize % 128 == 0 ? 128 : GGUF_TILE_COLUMNS;
+      const char *directFormat = s.oqi4b ? (directColumns == 128 ? "oqi4n128_" : "oqi4_") : "q40i4_";
+      graph.add(std::string("gguf_prefill_") + directFormat + epilogue, std::move(bindings), params,
+                {(plan.storageRows() + 15) / 16, s.outputSize / directColumns, 1}, {128, 1, 1});
+      continue;
+    }
     if (int8 && gguf_prefill_int8_format(s.formatId)) {
       const uint32_t columnTiles = s.outputSize / GGUF_TILE_COLUMNS;
+      const GgufPrefillInt8Params params{k, w.rows, i8Storage, n, s.columnOffset,
+                                         p.planeInputs() ? p.planeInputs() : k, columnTiles};
+      const metal::BufferList bindings{b.scratch.i8codes, b.scratch.i8params, s.plane0, s.meta, b.output,
+                                       epilogueInput(b, w.epilogue)};
       const uint32_t rowTiles = (w.rows + GGUF_PREFILL_INT8_ROWS - 1) / GGUF_PREFILL_INT8_ROWS;
       const uint32_t tiles = columnTiles * rowTiles;
-      graph.add(std::string("gguf_prefill_int8_") + s.name() + "_" + epilogue,
-                {b.scratch.i8codes, b.scratch.i8params, s.plane0, s.meta, b.output,
-                 epilogueInput(b, w.epilogue)},
-                GgufPrefillInt8Params{k, w.rows, i8Storage, n, s.columnOffset,
-                                     p.planeInputs() ? p.planeInputs() : k, columnTiles},
+      graph.add(std::string("gguf_prefill_int8_") + s.name() + "_" + epilogue, bindings, params,
                 {GGUF_PREFILL_INT8_WALK,
                  (tiles + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK, 1},
                 {GGUF_PREFILL_INT8_THREADS, 1, 1});
       continue;
     }
-    std::vector<metal::MetalBuffer> bindings;
+    metal::BufferList bindings;
     if (packs && s.formatId == GGUF_FMT_MXFP4) {
       bindings = {b.scratch.input, s.plane0, b.scratch.sums, s.meta, b.output};
       // The mxfp4p prefill kernels always take the aux slot: the plain
@@ -1123,7 +1279,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   if (segments.size() > 1) {
     std::vector<const QuantizedSegment *> order;
     for (const QuantizedSegment &s : segments) order.push_back(&s);
-    std::vector<metal::MetalBuffer> bindings{b.scratch.input, b.scratch.sums};
+    metal::BufferList bindings{b.scratch.input, b.scratch.sums};
     const GgufDecodeFusedParams params = fusedSegments(plan, order, bindings);
     bindings.insert(bindings.end(), {b.output, b.scratch.partials, b.scratch.counters});
     graph.add(std::string(kGgufDecodeSgFused) + suffix + policy_.nativeFormatSuffix(), std::move(bindings), params, grid,
@@ -1147,10 +1303,14 @@ void Linear::addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffer
                                     const Projection &p, const LinearPlan &plan) const {
   const LinearWorkload w = plan.workload();
   if (w.epilogue != LinearEpilogue::None) throw std::invalid_argument("float segments take no epilogue");
-  for (const QuantizedSegment &s : p.blocks().segments)
-    if (s.isFloat())
-      addGgufFloat(graph, b.input, s, b.output, w.rows, w.matrix.outputSize, s.columnOffset, plan.destination(),
-                   ggufFloatTile(w.rows, s.outputSize));
+  for (const QuantizedSegment &s : p.blocks().segments) {
+    if (!s.isFloat()) continue;
+    const FloatTile floatTile = s.formatId == QuantizedSegment::kBfloat16Tiled8x8
+                                    ? FloatTile::Simdgroup
+                                    : ggufFloatTile(w.rows, s.outputSize);
+    addGgufFloat(graph, b.input, s, b.output, w.rows, w.matrix.outputSize, s.columnOffset, plan.destination(),
+                 floatTile);
+  }
 }
 
 // The neural accelerator tile needs one (Apple9's matrix operations share the
@@ -1170,9 +1330,59 @@ FloatTile Linear::ggufFloatTile(uint32_t rows, uint32_t outputSize) const noexce
                                                                                      : FloatTile::Simdgroup;
 }
 
+bool addGgufFloatPairM8(metal::CommandGraph &graph, metal::MetalBuffer input,
+                        const QuantizedSegment &firstWeights, metal::MetalBuffer firstOutput,
+                        uint32_t firstStride, uint32_t firstOffset,
+                        const QuantizedSegment &secondWeights, metal::MetalBuffer secondOutput,
+                        uint32_t secondStride, uint32_t secondOffset,
+                        uint32_t rows, FloatOutput type) {
+  const uint32_t k = firstWeights.inputSize;
+  if (!rows || rows > 8 || !k || k % 8 || firstWeights.inputSize != secondWeights.inputSize ||
+      firstWeights.formatId != QuantizedSegment::kBfloat16 ||
+      secondWeights.formatId != QuantizedSegment::kBfloat16 ||
+      !firstWeights.outputSize || !secondWeights.outputSize ||
+      firstWeights.outputSize % 8 || secondWeights.outputSize % 8 ||
+      uint64_t{firstOffset} + firstWeights.outputSize > firstStride ||
+      uint64_t{secondOffset} + secondWeights.outputSize > secondStride)
+    return false;
+  const uint64_t element = elementBytes(type);
+  requireBytes(input, uint64_t{rows} * k * 2, "paired float projection input");
+  requireBytes(firstWeights.plane0, uint64_t{firstWeights.outputSize} * k * 2, "first paired float weight");
+  requireBytes(secondWeights.plane0, uint64_t{secondWeights.outputSize} * k * 2, "second paired float weight");
+  requireBytes(firstOutput, rowBytes(rows, firstStride, uint64_t{firstOffset} + firstWeights.outputSize, element),
+               "first paired float output");
+  requireBytes(secondOutput, rowBytes(rows, secondStride, uint64_t{secondOffset} + secondWeights.outputSize, element),
+               "second paired float output");
+  // Match the ordinary decode geometry below: enough columns use two 8-column
+  // tiles per threadgroup, while narrow projections keep one tile. Pairing
+  // therefore changes dispatch count only, not per-projection memory parallelism.
+  const auto naturalColumns = [](uint32_t n) { return !(n % 16) && n >= 320 ? 16u : 8u; };
+  const uint32_t firstColumns = naturalColumns(firstWeights.outputSize);
+  const uint32_t secondColumns = naturalColumns(secondWeights.outputSize);
+  const GgufFloatPairParams params{rows, k,
+                                   {firstWeights.outputSize, secondWeights.outputSize},
+                                   {firstStride, secondStride},
+                                   {firstOffset, secondOffset},
+                                   {firstColumns, secondColumns}};
+  const uint32_t groups = firstWeights.outputSize / firstColumns + secondWeights.outputSize / secondColumns;
+  graph.add(type == FloatOutput::Float32 ? "gguf_float_pair_wbf16_f32_m8" : "gguf_float_pair_wbf16_bf16_m8",
+            {std::move(input), firstWeights.plane0, std::move(firstOutput), secondWeights.plane0,
+             std::move(secondOutput)},
+            params, {groups, 1, 1}, {512, 1, 1});
+  return true;
+}
+
 // Simdgroup: 8 columns of 32 rows per threadgroup of 16 simdgroups. Neural
 // accelerator: 32 columns of 64 rows per threadgroup of 4 simdgroups, at least
 // 16 rows and K a multiple of 32 (kernels/shared/gguf_float.metal).
+// Measurement-only escape hatch: force the one-tile wide rows<=8 kernel.
+// Width changes dispatch geometry only; every output column keeps the same
+// ordered K partition and reduction chain.
+[[nodiscard]] bool ggufFloatForceWidth8() {
+  static const bool enabled = envFlagOn("RICHENGINE_GGUF_FLOAT_W8");
+  return enabled;
+}
+
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weights,
                   metal::MetalBuffer output, uint32_t rows, uint32_t outStride, uint32_t outOffset,
                   FloatOutput type, FloatTile tile) {
@@ -1185,13 +1395,64 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const Qu
   requireBytes(weights.plane0, uint64_t{n} * k * weights.floatElementBytes(), "float projection weight");
   requireBytes(input, uint64_t{rows} * k * 2, "float projection input");
   requireBytes(output, rowBytes(rows, outStride, uint64_t{outOffset} + n, element), "float projection output");
-  const bool bf16Weight = weights.formatId == QuantizedSegment::kBfloat16;
+  const bool tiledWeight = weights.formatId == QuantizedSegment::kBfloat16Tiled8x8;
+  const bool bf16Weight = weights.formatId == QuantizedSegment::kBfloat16 || tiledWeight;
+  const bool forceWidth8 = ggufFloatForceWidth8();
+  if (tiledWeight && accelerator)
+    throw std::invalid_argument("tiled float weights have no neural-accelerator projection");
   std::string kernel =
       std::string(accelerator ? kGgufFloatNa : kGgufFloat) +
-      (bf16Weight ? "wbf16_" : "") +
+      (tiledWeight ? "wbf16t_" : bf16Weight ? "wbf16_" : "") +
       (type == FloatOutput::Float32 ? "f32" : "bf16");
   uint32_t threadWidth = accelerator ? 128u : 512u;
-  if (bf16Weight && type == FloatOutput::BFloat16) {
+  uint32_t columnsPerGroup = 8;
+  bool specialized = accelerator;
+  if (tiledWeight) {
+    if (rows <= 8) {
+      // Experimental tall-reduction width: narrow projections such as hyper
+      // down otherwise emit too few threadgroups to fill the GPU. Width-eight
+      // keeps every output column's K partition and reduction order unchanged;
+      // only threadgroup ownership changes.
+      const bool tallWidth8 = envFlagOn("RICHENGINE_GGUF_FLOAT_TALLW8") &&
+                              n <= 512 && uint64_t{k} >= 8 * uint64_t{n};
+      if (!forceWidth8 && !tallWidth8 && !(n % 16) && n >= 320) {
+        kernel += "_w16m8";
+        columnsPerGroup = 16;
+      } else {
+        kernel += "_m8";
+      }
+    } else {
+      static const bool rowFragments = [] {
+        const char *value = std::getenv("RICHENGINE_GGUF_FLOAT_TILED_ROWS");
+        return !value || value[0] != '0';
+      }();
+      if (rowFragments && rows <= 16) {
+        static const bool wide32 = envFlagOn("RICHENGINE_GGUF_FLOAT_TILED_W32");
+        static const bool tallW4 = envFlagOn("RICHENGINE_GGUF_FLOAT_TILED_TALLW4");
+        if (wide32 && !(n % 32) && n >= 2048) {
+          kernel += "_w32m16";
+          columnsPerGroup = 32;
+        } else if (tallW4 && n <= 512 && uint64_t{k} >= 8 * uint64_t{n} &&
+                   !(n % 8)) {
+          kernel += "_w4m16";
+          columnsPerGroup = 4;
+        } else if (!(n % 16) && n >= 640) {
+          kernel += "_w16m16";
+          columnsPerGroup = 16;
+        } else {
+          kernel += "_m16";
+        }
+      } else if (rowFragments && rows <= 24) {
+        if (!(n % 16) && n >= 640) {
+          kernel += "_w16m24";
+          columnsPerGroup = 16;
+        } else {
+          kernel += "_m24";
+        }
+      }
+    }
+    specialized = true;
+  } else if (bf16Weight && type == FloatOutput::BFloat16) {
     if (accelerator) {
       const uint32_t step = tuning().ggufFloatNaStep;
       if ((step == 64 || step == 128) && k % step == 0)
@@ -1201,18 +1462,74 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const Qu
       if (splits == 4 || splits == 8) {
         kernel += "_s" + std::to_string(splits);
         threadWidth = splits * 32;
-      } else if (rows == 8 && envFlag("RICHENGINE_GGUF_FLOAT_M8")) {
-        kernel += "_m8";
+        specialized = true;
+      } else if (rows <= 8 && envFlagOn("RICHENGINE_GGUF_FLOAT_SGL")) {
+        // Opt-in probe for Metal's transposed simdgroup weight load. Keep the
+        // natural width-8/width-16 geometry so only the weight-load mechanism
+        // moves; arithmetic and reduction order are meant to be unchanged.
+        if (!(n % 16) && n >= 320) {
+          kernel += "_sgl_w16m8";
+          columnsPerGroup = 16;
+        } else {
+          kernel += "_sgl_m8";
+        }
+        specialized = true;
+      } else if (rows <= 8 && envFlagOn("RICHENGINE_GGUF_FLOAT_W32") &&
+                 n >= 2048 && uint64_t{n} >= 8 * uint64_t{k} && !(n % 32)) {
+        // Wide small-row expansions put four column tiles in one threadgroup.
+        // Canonical measurement rejected this as a default (w32off/on quality
+        // means 33.46/26.43 tok/s over two interleaved 10G repetitions), so it
+        // remains an opt-in experiment. Arithmetic is unchanged; the loss is
+        // scheduling/memory parallelism, not numerics.
+        kernel += "_w32m8";
+        columnsPerGroup = 32;
+        specialized = true;
+      } else if (rows <= 8 && envFlagOn("RICHENGINE_GGUF_FLOAT_V2") &&
+                 n <= 512 && uint64_t{k} >= 8 * uint64_t{n} && !(n % 4)) {
+        // The tall-reduction half-width experiment remains opt-in: it buys
+        // memory parallelism by wasting half of every 8-column MMA, a much
+        // less certain trade than the wide-expansion tile above.
+        kernel += "_w4m8";
+        columnsPerGroup = 4;
+        specialized = true;
       }
     }
   }
+  // Decode batches need only their live row fragments, not the baseline
+  // tile's zero upper fragments. Wide small-row projections group two column
+  // tiles per threadgroup once enough threadgroups remain to fill the smaller
+  // Apple GPUs; every form keeps the K partition and reduction order unchanged.
+  if (!specialized && rows <= 24) {
+    if (rows <= 8) {
+      if (!forceWidth8 && !(n % 16) && n >= 320) {
+        kernel += "_w16m8";
+        columnsPerGroup = 16;
+      } else {
+        kernel += "_m8";
+      }
+    } else if (rows <= 16) {
+      kernel += "_m16";
+    } else {
+      kernel += "_m24";
+    }
+  }
   const metal::DispatchSize grid = accelerator ? metal::DispatchSize{(n + 31) / 32, (rows + 63) / 64, 1}
-                                               : metal::DispatchSize{n / 8, (rows + 31) / 32, 1};
+                                               : metal::DispatchSize{n / columnsPerGroup, (rows + 31) / 32, 1};
   graph.add(kernel, {std::move(input), weights.plane0, std::move(output)},
             GgufFloatParams{rows, k, n, outStride, outOffset}, grid, {threadWidth, 1, 1});
 }
 
 void requireSegmentPlanes(const QuantizedSegment &segment, std::string_view what, uint32_t planeInputs) {
+  if (segment.oqi4b) {
+    const std::string name(what);
+    if (!segment.inputSize || segment.inputSize % 64 || !segment.plane0)
+      throw std::invalid_argument("malformed RICHENGINE_OQ_I4B segment");
+    const uint64_t rows = segment.plane0.sizeBytes() * 2 / segment.inputSize;
+    if (segment.plane0.sizeBytes() != rows * segment.inputSize / 2 || rows < segment.outputSize)
+      throw std::invalid_argument("RICHENGINE_OQ_I4B plane0 does not hold its rows");
+    requireBytes(segment.meta, rows * (segment.inputSize / 64) * 4, name + " oqi4b meta");
+    return;
+  }
   // Each plane ends at its unit of the last row's last group the segment
   // reads, or meta unit: tile row (rows - 1) % T of that group of its tile,
   // whose rows hold the groups of planeInputs inputs.
@@ -1250,7 +1567,7 @@ QuantizedSegment QuantizedSegment::planes(uint32_t formatId, uint32_t outputSize
 }
 const QuantFormat &QuantizedSegment::format() const noexcept { return kQuantFormats[formatId]; }
 const char *QuantizedSegment::name() const noexcept {
-  return isTrellis() ? "trellis" : isFloat() ? (formatId == kBfloat16 ? "wbf16" : "f32") : format().name;
+  return isTrellis() ? "trellis" : isFloat() ? (formatId == kFloat32 ? "f32" : formatId == kBfloat16 ? "wbf16" : "wbf16t") : format().name;
 }
 
 } // namespace richengine::ops

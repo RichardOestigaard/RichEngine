@@ -8,21 +8,21 @@
 #include "model/DiffusionGemma.hpp"
 #include "model/DiffusionSampler.hpp"
 #include "model/RuntimeRequest.hpp"
+#include "ane/Handoff.hpp"
 #include "AwakeClock.hpp"
 #include "Env.hpp"
 #include "Tuning.hpp"
 #include "model/AnePredictor.hpp"
-#include "model/ModelPolicy.hpp"
-#include "model/NullDraft.hpp"
-#include "model/DFlashTwo8width.hpp"
-#include "model/DFlashTwo16width.hpp"
-#include "model/DSplineDraft.hpp"
-#include "model/MaxwellMtpDraft.hpp"
-#include "model/NemotronMtpDraft.hpp"
+#include "model/ane/DSparkBackbone.hpp"
+#include "model/ane/DSparkPolicy.hpp"
+#include "ModelPolicy.hpp"
+#include "model/DraftRuntime.hpp"
+#include "model/DSparkDraft.hpp"
 #include "model/CompositeStateStorage.hpp"
 #include "model/Qwen4Exp.hpp"
 #include "model/TargetModel.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "model/impl/RuntimeDetail.hpp"
 #include "model/VerifyBudget.hpp"
 
 #include "metal/CommandGraph.hpp"
@@ -54,6 +54,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <list>
 #include <mutex>
@@ -81,138 +82,11 @@ using metal::MetalBackend;
 using metal::MetalBuffer;
 using kv::ChunkedPrefillParams;
 
-namespace detail {
 
-// A batch ticket whose completion runs on wait(): the deferred tickets
-// Runtime::Impl returns across Runtime.mm, RuntimeEncode.mm and
-// RuntimeNgram.mm.
-class DeferredMetalTicket final : public ModelBatchTicket {
-public:
-  // Runs once the command has completed, and may add work of its own to its
-  // timing, as a rerun of the command does.
-  using Completion = std::function<std::vector<ModelStepResult>(metal::CommandTiming &)>;
 
-  DeferredMetalTicket(metal::CommandTicket ticket, Completion completion,
-                      bool representativePrefillTiming = true)
-      : ticket_(std::move(ticket)), completion_(std::move(completion)),
-        representativePrefillTiming_(representativePrefillTiming) {}
-
-  bool ready() const noexcept override { return ticket_.ready(); }
-
-  std::vector<ModelStepResult> wait() override {
-    if (!completion_) {
-      throw std::logic_error("Metal ticket was already consumed");
-    }
-    metal::CommandTiming timing = ticket_.wait();
-    const double commandSeconds = timing.wallSeconds;
-    Completion completion = std::move(completion_);
-    std::vector<ModelStepResult> results = completion(timing);
-    wallMilliseconds_ = timing.wallSeconds * 1000.0;
-    // Work the completion added takes wall time, but is no sample of the
-    // command's rows.
-    if (timing.wallSeconds != commandSeconds)
-      representativePrefillTiming_ = false;
-    return results;
-  }
-
-  double wallMilliseconds() const noexcept override {
-    return wallMilliseconds_;
-  }
-  bool prefillTimingIsRepresentative() const noexcept override {
-    return representativePrefillTiming_;
-  }
-
-private:
-  metal::CommandTicket ticket_;
-  Completion completion_;
-  double wallMilliseconds_ = 0.0;
-  bool representativePrefillTiming_;
-};
-
-// Step `step`'s views of an arena's tensors as that step's prefill reads
-// them: each step's own of the step tensors (prefillStepTensor), the
-// shared ones' whole buffers.
-inline TargetModelPrefillBuffers prefillBuffers(const PrefillArena &arena,
-                                                uint32_t step) {
-  auto p = [&](PrefillTensor tensor) { return arena.get(tensor, step); };
-  TargetModelPrefillBuffers buffers;
-  // Prefill plans read plain bf16 rows; the input and sums slots hold a
-  // GGUF chunk's packed plane and exponent bytes (ops::LinearGguf.cpp).
-  buffers.linearScratch = {.input = p(PrefillTensor::LinearPacked),
-                           .sums = p(PrefillTensor::LinearExponents),
-                           .partials = p(PrefillTensor::LinearPartials),
-                           .counters = p(PrefillTensor::LinearCounters),
-                           .rotated = p(PrefillTensor::LinearRotated),
-                           .i8codes = p(PrefillTensor::I8Codes),
-                           .i8codesLo = p(PrefillTensor::I8CodesLo),
-                           .i8params = p(PrefillTensor::I8Params),
-                           .i8paramsLo = p(PrefillTensor::I8ParamsLo)};
-  buffers.hidden = {p(PrefillTensor::Hidden0), p(PrefillTensor::Hidden1)};
-  buffers.normalized = p(PrefillTensor::Normalized);
-  buffers.captured = p(PrefillTensor::Captured);
-  buffers.gdnPacked = p(PrefillTensor::GdnPacked);
-  buffers.gdnQueries = p(PrefillTensor::GdnQueries);
-  buffers.gdnKeys = p(PrefillTensor::GdnKeys);
-  buffers.gdnValues = p(PrefillTensor::GdnValues);
-  buffers.gdnDecay = p(PrefillTensor::GdnDecay);
-  buffers.gdnBeta = p(PrefillTensor::GdnBeta);
-  buffers.gdnPostConv = p(PrefillTensor::GdnPostConv);
-  buffers.recurrent = p(PrefillTensor::Recurrent);
-  buffers.gdnHidden = p(PrefillTensor::GdnHidden);
-  buffers.gdnOutput = p(PrefillTensor::GdnOutput);
-  buffers.denseGateScratch = p(PrefillTensor::GateIntermediate);
-  buffers.denseIntermediate = p(PrefillTensor::Intermediate);
-  buffers.fullPacked = p(PrefillTensor::FullPacked);
-  buffers.fullQueries = p(PrefillTensor::FullQueries);
-  buffers.fullAttention = p(PrefillTensor::FullAttention);
-  buffers.attentionPartials = p(PrefillTensor::AttentionPartials);
-  buffers.attentionStatistics = p(PrefillTensor::AttentionStatistics);
-  buffers.attentionHidden = p(PrefillTensor::AttentionHidden);
-  buffers.attentionOutput = p(PrefillTensor::AttentionOutput);
-  buffers.projectionSums = p(PrefillTensor::ProjectionSums);
-  buffers.downProjectionSums = p(PrefillTensor::DownProjectionSums);
-  buffers.ropeCos = p(PrefillTensor::RopeCos);
-  buffers.ropeSin = p(PrefillTensor::RopeSin);
-  buffers.ropeCosAlt = p(PrefillTensor::RopeCosAlt);
-  buffers.ropeSinAlt = p(PrefillTensor::RopeSinAlt);
-  buffers.zeroResidual = p(PrefillTensor::ZeroResidual);
-  buffers.moeLatentRows = p(PrefillTensor::MoeLatentRows);
-  buffers.moeLatentOutput = p(PrefillTensor::MoeLatentOutput);
-  buffers.moeZeroLatent = p(PrefillTensor::MoeZeroLatent);
-  buffers.chunkKeys = p(PrefillTensor::ChunkKeys);
-  buffers.chunkValues = p(PrefillTensor::ChunkValues);
-  buffers.gdnChunkScratch = p(PrefillTensor::GdnChunkScratch);
-  buffers.moe = arena.moeScratch();
-  return buffers;
-}
-
-// The draft variant Impl holds.
-using DraftModel =
-    std::variant<NullDraft, DFlashDraft, DFlashTwo8width, DFlashTwo16width,
-                 DFlashV1Draft,
-                 DSparkDraft, DSplineDraft, MaxwellMtpDraft,
-                 NemotronMtpDraft>;
-
-// The DraftModel alternative each draft weights type constructs. The
-// mapping is total: a weights type with no specialization fails to compile
-// here rather than building the neighboring draft by default.
-template <class Weights> struct DraftModelFor;
-template <> struct DraftModelFor<NullDraftWeights> { using Type = NullDraft; };
-template <> struct DraftModelFor<DFlashDraftWeights> { using Type = DFlashDraft; };
-template <> struct DraftModelFor<DFlashV1DraftWeights> {
-  using Type = DFlashV1Draft;
-};
-template <> struct DraftModelFor<DSparkDraftWeights> { using Type = DSparkDraft; };
-template <> struct DraftModelFor<DSplineDraftWeights> { using Type = DSplineDraft; };
-template <> struct DraftModelFor<MaxwellMtpDraftWeights> {
-  using Type = MaxwellMtpDraft;
-};
-template <> struct DraftModelFor<NemotronMtpDraftWeights> {
-  using Type = NemotronMtpDraft;
-};
-
-} // namespace detail
-
+struct DiffusionState;
+struct DiffusionCanvasArena;
+struct DiffusionLaneArena;
 
 struct Runtime::Impl {  // An image by content: the fields a placement's span identifies it by.
   using ImageKey = richengine::model::RuntimeImageKey;
@@ -249,6 +123,20 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
     uint64_t requestId = 0;
     uint64_t revision = 0;
   };
+  struct SynchronizedPageTables final {
+    MetalBuffer base;
+    MetalBuffer window;
+  };
+  // Each place that builds a step's command graph; graphs from one site
+  // share a shape.
+  enum class GraphSite : uint8_t {
+    Prefill,
+    Decode,
+    DecodeDraft,
+    VerifyForward,
+    VerifyCommit,
+    Count,
+  };
   MetalBackend &backend;
   const ModelPackage &package;
   const RuntimeGeometry geometry;
@@ -273,6 +161,21 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   void releasePrefillInputBank(uint32_t bank) noexcept {
     prefillInputBanksInFlight_ &= ~(1u << bank);
   }
+
+  // The dispatch count of the last graph each site built. The next graph at
+  // that site reserves it, so a steady shape never regrows its dispatch list
+  // and moves every dispatch's inline bindings.
+  std::array<std::atomic<uint32_t>, static_cast<size_t>(GraphSite::Count)>
+      graphSizes{};
+  [[nodiscard]] CommandGraph newGraph(GraphSite site) const {
+    return CommandGraph{
+        graphSizes[static_cast<size_t>(site)].load(std::memory_order_relaxed)};
+  }
+  void recordGraph(GraphSite site, const CommandGraph &graph) noexcept {
+    graphSizes[static_cast<size_t>(site)].store(
+        static_cast<uint32_t>(graph.dispatches().size()),
+        std::memory_order_relaxed);
+  }
   // A bank is free while fewer than two prefills are unconsumed. A
   // streamed-expert qwen4exp prefill submits and waits mid-encode — the
   // routed union is GPU data — so it keeps at most one command in flight:
@@ -282,6 +185,20 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
         qwen4 && qwen4->expertStreaming.requested)
       return false;
     return prefillInputBanksInFlight_ != 3;
+  }
+  // Whether verify encoding may split its command for host expert staging.
+  // Qwen4Exp keeps its streaming state outside the common base field.
+  bool targetStreamsExperts() const noexcept {
+    return std::visit(
+        [](const auto &weights) {
+          using Weights = std::decay_t<decltype(weights)>;
+          if constexpr (std::is_same_v<Weights, Qwen4ExpWeights>) {
+            return weights.expertStreaming.requested;
+          } else {
+            return weights.expertStreaming != nullptr;
+          }
+        },
+        package.target);
   }
   std::unique_ptr<DecodeArena> decodeArena;
   // Every state lane's penalty words, bound whole: a batch lane reads the row
@@ -367,65 +284,16 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   // every live row, as a dense target's cycles do, so a test's two runs of
   // one schedule emit the same tokens.
   VerifyBudget verifyBudget_;
-  bool everyVerifyRow_ = false;
+  bool everyVerifyRow_ = envFlagOn("RICHENGINE_VERIFY_EVERY_ROW");
   // DiffusionGemma: its package's target is a DiffusionGemmaWeights, its
   // decodes run the canvas denoising loop (RuntimeDiffusion.mm) instead of
   // draft/verify, single-lane and synchronous.
   const bool diffusion;
-  struct DiffusionCanvasArena;
-  // The canvas decode's state (RuntimeDiffusion.mm), read only when
-  // `diffusion` is set: the step-chunking and exit-policy knobs, captured
-  // once from tuning, and the shared canvas arena built lazily on the first
-  // canvas decode.
-  struct DiffusionState final {
-    // Canvas step chunking and exit policy:
-    // RICHENGINE_CANVAS_STEPS_PER_CMD (default 2, clamped to 1..4): denoise
-    // steps encoded per command buffer; the stats and argmax rings carry one
-    // slot per step so a mid-chunk early exit still drains in order — the
-    // extra steps past it were dead compute only. 1 restores the old
-    // encode/wait-per-step loop.
-    const uint32_t canvasStepsPerCmd_ = modelPolicy().canvasStepsPerCmd;
-    // RICHENGINE_CANVAS_PREFIX_EXIT (default 1; "0" disables): early exit
-    // judges argmax stability over the prefix bounded by the first stop
-    // token, so churn past it does not hold the canvas alive.
-    const bool canvasPrefixExit_ = modelPolicy().canvasPrefixExit;
-    // RICHENGINE_CANVAS_COMMIT_TAIL (default 1; "0" disables): the last
-    // scheduled step encodes without canvas_entropy_accept — the commit
-    // reads the row-stats argmax directly.
-    const bool canvasCommitTail_ = modelPolicy().canvasCommitTail;
-    // RICHENGINE_CANVAS_SPECULATIVE_PREFILL (default on; "0" disables): once
-    // a drained step leaves the whole-canvas argmax unchanged, the encoder
-    // commit prefill is encoded ahead of the formal exit on dedicated
-    // buffers and skipped later if the commit mismatches.
-    const bool canvasSpecPrefill_ = modelPolicy().canvasSpecPrefill;
-    // RICHENGINE_CANVAS_PROFILE ("paper"|"balanced"|"fast"): bundles the
-    // speed/quality knobs below for serve's --canvas-profile. Each knob's own
-    // RICHENGINE_* variable wins over the profile when set.
-    const std::string_view canvasProfile_ = modelPolicy().canvasProfile;
-    // RICHENGINE_CANVAS_EXIT_STABLE (default 0.9; "0" disables): the
-    // fraction-settled exit — at least this share of argmax-stable rows whose
-    // mean entropy is under the confidence threshold commits early. Renoised
-    // rows never settle on open-ended prompts, so the paper's strict
-    // whole-canvas mean is otherwise unreachable.
-    const float canvasExitStable_ = modelPolicy().canvasExitStable;
-    // RICHENGINE_CANVAS_EXIT_DRIFT (default 0; "1" enables): fraction-settled
-    // exit without the confidence check — commits a mostly-stable canvas's
-    // argmax, freezing its churning minority early.
-    const bool canvasDriftExit_ = modelPolicy().canvasDriftExit;
-    // RICHENGINE_CANVAS_MAX_STEPS (default 0 = the manifest's 48): caps the
-    // denoising schedule. Prose canvases never settle inside 48 steps, so
-    // the cap is the speed/quality dial — 24 roughly doubles throughput.
-    const uint32_t canvasMaxSteps_ = modelPolicy().canvasMaxSteps;
-    // RICHENGINE_CANVAS_PROBE ("notrunk"|"notail"|"nosc"): a timing probe
-    // that skips the named stage of every canvas step — the trunk pass, the
-    // head+row-stats+accept tail, or the self-conditioning chain. Output is
-    // garbage; use with CANVAS_TIMING to attribute the per-step cost.
-    const std::string_view canvasProbe_ = tuning().canvasProbe;
-    // shared_ptr, not unique_ptr: the pointer's deleter binds when the arena
-    // is made, so the constructor's unwind path needs no complete type.
-    std::shared_ptr<DiffusionCanvasArena> canvasArena_;
-  };
-  DiffusionState diffusion_;
+  // The canvas decode's state (impl/DiffusionState.hpp, RuntimeDiffusion.mm),
+  // read only when `diffusion` is set: the step-chunking and exit-policy
+  // knobs, captured once from tuning, and the shared canvas arena built
+  // lazily on the first canvas decode.
+  std::unique_ptr<DiffusionState> diffusion_;
   [[nodiscard]] DiffusionCanvasArena &canvasArena();
   [[nodiscard]] const DiffusionGemmaWeights &diffusionWeights() const;
   // The encoder pass's per-layer scalars: nonempty only for a diffusion
@@ -439,7 +307,6 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   // Canvas batching (RuntimeDiffusion.mm): every decode item is a lane
   // with its own tokens/argmax/entropy scratch; each denoising step runs
   // one trunk pass over the concatenated lane rows.
-  struct DiffusionLaneArena;
   // One lane of a canvas commit (or speculative commit) prefill.
   struct CommitLane final {
     Request &entry;
@@ -476,7 +343,9 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   void encodeCanvasCommitPrefill(CommandGraph &graph,
                                  std::span<const CommitLane> lanes);
   TargetModel targetModel;
-  detail::DraftModel draftModel;
+  // The runtime draft, polymorphic behind DraftRuntime: construction
+  // (DraftFactory.cpp) is the one place the concrete kinds are named.
+  std::unique_ptr<DraftRuntime> draftModel;
   ops::FfnSplit *aneFfn;
   // Tree verify (docs/TREE_VERIFY_DESIGN.md): the selector emits each greedy,
   // unconstrained lane's comb tree when the draft is tree-capable. DFlash2's
@@ -529,6 +398,11 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   // output — it only wastes ANE time.
   std::unique_ptr<AnePredictor> aneMedusa_;
   std::unique_ptr<AnePredictor> anePredraft_;
+  std::shared_ptr<StateAllocationTracker> aneDsparkTracker_;
+  std::unique_ptr<richengine::ane::Handoff> aneDsparkHandoff_;
+  std::unique_ptr<ane::DSparkBackbone> aneDspark_;
+  uint32_t aneDsparkShadowOwner_ = UINT32_MAX;
+  bool aneDsparkFailureCounted_ = false;
   MetalBuffer aneLeafTokens_;  // [kLaneCount][RICHENGINE_DRAFT_PROPOSAL_TOKENS]
   MetalBuffer ngramMixTokens_; // staged chains for the per-lane mix
   MetalBuffer ngramMixConfidence_; // staged confidence rows for mixed chains
@@ -766,7 +640,8 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   // draft positions, which adoption requires match anyway — or
   // proposal-hint-only (uniforms, bypass fills), and the ticket drains
   // in the step's finish before the next launch.
-  const bool predraftOverlap_ = !envFlag("RICHENGINE_PREDRAFT_OVERLAP_OFF");
+  const bool predraftOverlap_ = !envFlag("RICHENGINE_PREDRAFT_OVERLAP_OFF") &&
+      (!envFlag("RICHENGINE_ANE_DSPARK") || envFlag("RICHENGINE_ANE_DSPARK_OVERLAP"));
   // GPU/wall seconds of the last settleGpuPredraft drain, folded into the
   // next finalizeDecode's lastDecodeGpuSeconds/lastDecodeWallSeconds: a
   // second-command predraft serializes on the same queue between the
@@ -791,10 +666,25 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   // Waits out a pending speculative draft — the backend admits one
   // in-flight command — and charges its timing into the decode counters.
   // The lane bookkeeping stays for adoptGpuPredraft.
+  void finishAneDspark() {
+    if (!aneDsparkHandoff_)
+      return;
+    static_cast<void>(aneDsparkHandoff_->finish());
+    if (aneDsparkHandoff_->retired() && !aneDsparkFailureCounted_) {
+      ++counters.aneDsparkFailures;
+      aneDsparkFailureCounted_ = true;
+    }
+  }
   void settleGpuPredraft() {
     if (!gpuPredraft_.submitted)
       return;
+    static const bool predraftTiming = envFlag("RICHENGINE_DECODE_TIMING");
     const CommandTiming timing = gpuPredraft_.ticket.wait();
+    finishAneDspark();
+    if (predraftTiming)
+      fprintf(stderr, "predraft-timing gpu=%.3fms wall=%.3fms chained=%u\n",
+              timing.gpuSeconds * 1e3, timing.wallSeconds * 1e3,
+              gpuPredraft_.chained ? 1 : 0);
     counters.totalDecodeGpuSeconds += timing.gpuSeconds;
     counters.totalDecodeWallSeconds += timing.wallSeconds;
     settledPredraftGpu_ = timing.gpuSeconds;
@@ -870,113 +760,8 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   // sits under ~0.16. 0.15 keeps a hair of margin below it.
   const double draftBypassExpect_ = modelPolicy().draftBypassExpect;
   static constexpr uint32_t kDraftProbeTokens = 256;
-  explicit Impl(RuntimeContext value)
-      : backend(value.backend),
-        package(value.package),
-        geometry(RuntimeGeometry::from(value.package, value.kvPages.layout().format)),
-        operators(value.operators),
-        kvPages(value.kvPages),
-        states(value.stateStorage),
-        sampling(geometry.target.vocabularySize,
-                 geometry.target.paddedVocabularySize),
-        // RICHENGINE_DIFFUSION_AR=1 drops a diffusion package onto the
-        // ordinary autoregressive decode path: the trunk is the same
-        // Gemma4Moe weights, and the model keeps its AR capability. The
-        // canvas machinery (arena, warmup, admission) stays parked.
-        diffusion(std::holds_alternative<DiffusionGemmaWeights>(
-                      value.package.target) &&
-                  !tuning().diffusionAr),
-        targetModel(std::visit(
-                        [&](const TargetModelWeights &weights) {
-                          return TargetModel(weights, geometry.target,
-                                            value.backend, operators);
-                        },
-                        value.package.target)),
-        draftModel(std::visit(
-                       [&](const auto &weights) -> detail::DraftModel {
-                         using Draft = typename detail::DraftModelFor<
-                             std::decay_t<decltype(weights)>>::Type;
-                         // RICHENGINE_NO_DRAFT: force non-speculative
-                         // decode — the oracle for verify-stride hunts.
-                         if constexpr (std::is_same_v<Draft, NullDraft>)
-                           return detail::DraftModel(
-                               std::in_place_type<NullDraft>);
-                         else {
-                           if (envFlag("RICHENGINE_NO_DRAFT"))
-                             return detail::DraftModel(
-                                 std::in_place_type<NullDraft>);
-                           // DFlash2 decoders take a dedicated width
-                           // pathway by trained block: block-8 runs the
-                           // upstream-native 8-row tile, wider blocks keep
-                           // the compiled sixteen.
-                           if constexpr (std::is_same_v<Draft, DFlashDraft>)
-                             return detail::DraftModel(
-                                 geometry.draft.blockSize <=
-                                         DFlashTwo8width::kTrainedVerifyWidth
-                                     ? detail::DraftModel(
-                                           std::in_place_type<
-                                               DFlashTwo8width>,
-                                           weights, value.backend, operators)
-                                     : detail::DraftModel(
-                                           std::in_place_type<
-                                               DFlashTwo16width>,
-                                           weights, value.backend, operators));
-                           return detail::DraftModel(std::in_place_type<Draft>,
-                                                     weights, value.backend,
-                                                     operators);
-                         }
-                       },
-                       value.package.draft)),
-        aneFfn(value.aneFfn) {
-    speechWeights =
-        package.speech ? &package.speech->tensors : nullptr;
-    if (states.layout() != package.stateLayout() ||
-        kvPages.layout() != package.targetKvLayout(kvPages.layout().format)) {
-      throw std::invalid_argument(
-          "model runtime resources do not match the loaded package");
-    }
-    // A family that fitted its draft's acceptance curve seeds the verify
-    // budget's start and shrink target with it (ModelTuning::verifyPrior);
-    // unset families keep the upstream models' kPrior.
-    if (geometry.tuning.verifyPrior) {
-      VerifyBudget::Acceptance seeded{};
-      seeded.slope = geometry.tuning.verifyPrior->slope;
-      seeded.intercepts = geometry.tuning.verifyPrior->intercepts;
-      verifyBudget_.seedAcceptance(seeded);
-    }
-    prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
-    decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
-    penaltyTable = decodeArena->packed(DecodeTensor::PenaltyState, kLaneCount);
-    // The folded-commit tape is GDN- and Mamba-2-only: LFM2's conv layers
-    // share the state layout but keep the standalone commit.
-    if ((geometry.target.gdnLayers || geometry.target.mambaLayers) &&
-        !std::getenv("RICHENGINE_NO_GDN_FOLD")) {
-      const uint64_t layerBytes = gdnTapeLayerBytes();
-      gdnTape_ = backend.allocateBuffer(
-          uint64_t{kLaneCount} * 2 * geometry.target.stateLayout.layers *
-              layerBytes,
-          BufferStorage::Shared, "gdn-decode-tape");
-    }
-    preparePolicyPipelines();
-    if (const char *path = tuning().aneMedusa) {
-      std::string error;
-      aneMedusa_ = AnePredictor::load(path, error);
-      if (!aneMedusa_)
-        throw std::invalid_argument("RICHENGINE_ANE_MEDUSA: " + error);
-      aneLeafTokens_ = backend.allocateBuffer(
-          kLaneCount * RICHENGINE_DRAFT_PROPOSAL_TOKENS * sizeof(uint32_t),
-          BufferStorage::Shared, "ane-leaf-tokens");
-      aneFlag_ = backend.allocateBuffer(sizeof(uint32_t),
-                                        BufferStorage::Shared, "ane-flag");
-      *static_cast<uint32_t *>(aneFlag_.contents()) = 0xffffffffu;
-    }
-    if (const char *path = tuning().anePredraft) {
-      std::string error;
-      anePredraft_ = AnePredictor::load(path, error);
-      if (!anePredraft_)
-        throw std::invalid_argument("RICHENGINE_ANE_PREDRAFT: " + error);
-    }
-  }
+  explicit Impl(RuntimeContext value);
+  ~Impl();
   // Warmup selects greedily, so the first sampled, penalized or constrained
   // request would compile the policy's kernels inside its TTFT and stall the
   // engine meanwhile; compile them now. A sampled, penalized and constrained
@@ -992,7 +777,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
     const std::array<ops::SamplingPolicy, 2> policies{sampled, {}};
     const std::array<uint32_t, 2> stateLanes{0, 1};
     const ops::PenaltyTable penalties{penaltyTable, stateLanes};
-    CommandGraph graph;
+    CommandGraph graph(64);
     sampling.addInitial(graph, policies, samplingBuffers(2), 0,
                         geometry.target.stopTokens[0],
                         geometry.target.stopTokens[1], penalties);
@@ -1017,6 +802,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   // on the plain sequential counter.
   std::array<uint32_t, 3> ropePosition(const Request &entry,
                                        uint64_t logical) const {
+    logical = ropePositionForSparsePositions(entry.sparsePositions, logical);
     if (geometry.target.ropeAxes == 1) {
       const uint32_t position = static_cast<uint32_t>(logical);
       return {position, position, position};
@@ -1105,19 +891,19 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
     std::shared_ptr<ops::LfmAudioEnc> audioEncoder;
   };
   // A request's lane with everything else its start allocates, in one
-  // admission: the pixel and embedding buffers of the images nothing holds
-  // yet and, when an image still needs an encode that the live encoder does
-  // not cover, a vision scratch sized for the largest such image. That
-  // encoder replaces the live one, which covers fewer patches, so every
-  // image waiting on the old one fits the new; a command in flight keeps the
-  // old arena until it completes. Rows something holds are shared, encoded
-  // or not. Images the restored prefix covers are left out: only their
-  // spans are kept. At the budget the engine retries a denied start after
-  // each reclaim step, and a denial builds nothing, so no encoder arena,
-  // image buffer or lane state is built and dropped every time. The refusal
-  // keeps its cause and holds what it matched, so the reclaim before the
-  // retry spares it; a grant hands the request's images to `images` and
-  // counts the rows it shares as reuses, each once.
+  // admission: the mel, pixel and embedding buffers of the audio clips and
+  // images nothing holds yet and, when either modality still needs an encode
+  // that its live encoder does not cover, that encoder's scratch sized for
+  // the largest such clip or image. Each replacement encoder covers what the
+  // one it replaces covered; a command in flight keeps the old arena until it
+  // completes. Rows something holds are shared, encoded or not. Media the
+  // restored prefix covers are left out: only their spans are kept. At the
+  // budget the engine retries a denied start after each reclaim step, and a
+  // denial builds nothing, so no encoder arena, media buffer or lane state is
+  // built and dropped every time. The refusal keeps its cause and holds what
+  // it matched, so the reclaim before the retry spares it; a grant hands the
+  // request's media to `images` and `audios` and counts the image rows it
+  // shares as reuses, each once.
   StateAdmission activate(const ModelRequest &request, uint32_t stateLane,
                           std::vector<ImageState> &images,
                           std::vector<AudioState> &audios);
@@ -1265,8 +1051,8 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
       entry.cycleUniforms[index] = nextUniform(entry);
     }
   }
-  [[nodiscard]] MetalBuffer synchronizedPageTable(Request &entry,
-                                                  const ModelBatchItem &item);
+  [[nodiscard]] SynchronizedPageTables synchronizedPageTable(
+      Request &entry, const ModelBatchItem &item);
 
   // The alt tables, when bound, hold the target's alternate rotary (Gemma's
   // global layers): same positions, altRotaryPairs dims.
@@ -1431,7 +1217,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
     return result;
   }
   // Which per-lane DFA buffer a kernel binds.
-  enum class DfaBufferKind : uint8_t { Table, Accept, Marker, Cost };
+  enum class DfaBufferKind : uint8_t { Table, Sidecar };
   // The lane's remaining decode budget for the dfa kernels' parameters:
   // tokens it may still emit, 0xffffffff where the budget rule is off
   // (RICHENGINE_DFA_BUDGET_OFF, its A/B opt-out) and zero past the cap.
@@ -1442,8 +1228,8 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
                ? entry.maxNewTokens - entry.generatedTokens
                : 0;
   }
-  // Each dispatch lane's DFA table, accepting bitset or marker mask
-  // buffer; lanes without one rebind the first DFA lane's and are masked
+  // Each dispatch lane's DFA table or packed accepting/marker/cost
+  // sidecar; lanes without one rebind the first DFA lane's and are masked
   // out. Call only while dfaLaneMask is nonzero.
   [[nodiscard]] std::array<MetalBuffer, kLaneCount>
   dfaBuffers(std::span<Request *const> entries, DfaBufferKind kind);
@@ -1593,7 +1379,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
     if (constrained || !treeDraftCapable() || !width ||
         width > kLaneCount / 2 ||
         (!treeOn && geometry.target.ffnKind == FfnKind::SparseMoe &&
-         !std::holds_alternative<NullDraft>(draftModel)) ||
+         draftModel->draftKind() != DraftKind::Null) ||
         geometry.target.kvLayout.format == kv::Format::Float8E4M3)
       return false;
     for (uint32_t lane = 0; lane < width; ++lane) {
@@ -1607,7 +1393,11 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
     // its rows from the chain verify's host ids — a tree batch never runs
     // the encoder's input hook, so it cannot stage either. qwen4exp
     // verifies the chain, streamed table or not.
-    if (std::holds_alternative<Qwen4ExpWeights>(package.target))
+    // qwen4exp's tree path is experimental: sparse-tree QSA, tree PLE and
+    // auxiliary commits are implemented, but the synchronous streamed-PLE
+    // staging costs a drain each step. Keep it behind the explicit tree
+    // opt-in rather than the adaptive default.
+    if (std::holds_alternative<Qwen4ExpWeights>(package.target) && !treeOn)
       return false;
     // Adaptive admission: the batch trees only while every lane's
     // accepted-proposal EWMA sits inside the band — saturated lanes keep
@@ -1788,7 +1578,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
       selections[lane] = {&entry, lane, true};
       entries[lane] = &entry;
     }
-    CommandGraph graph;
+    CommandGraph graph(128);
     // GPU-DFA lanes' row-0 masks come from the walk kernels, concurrent
     // with the head's forward in the same command.
     encodeDfaInitialMasks(graph, {entries.data(), width}, width);
@@ -1842,6 +1632,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
     uint32_t captureBegin = 0;
     ChunkedPrefillParams chunk;
     MetalBuffer pageTable;
+    MetalBuffer windowPageTable;
     DispatchDraftCapturePlan captures;
     // qwen4exp's host-computed layer inputs: each row's PLE table ids
     // (pleHeads() per row, full-prefix history) and the QSA block records
@@ -1869,194 +1660,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   PackedPrefillBatch
   preparePackedPrefill(std::span<const ModelBatchItem> items,
                        std::array<Request *, kLaneCount> &entries,
-                       uint32_t inputBank) {
-    PackedPrefillBatch batch;
-    uint32_t totalRows = 0;
-    for (uint32_t lane = 0; lane < items.size(); ++lane) {
-      const ModelBatchItem &item = items[lane];
-      Request &entry = request(item.requestId);
-      if (item.tokenCount > kPrefillRows ||
-          item.logicalPosition > entry.promptTokens ||
-          item.tokenCount > entry.promptTokens - item.logicalPosition ||
-          !entry.resident) {
-        throw std::invalid_argument("invalid packed prefill item");
-      }
-      const LaneMetadata &metadata = states.metadata(entry.stateLane);
-      // A chunk submitted ahead of its predecessor's consumption still has
-      // the predecessor's rows unapplied: lengths advance only at consume.
-      if (metadata.requestId != entry.id ||
-          metadata.lengths.targetTokens + entry.prefillUnappliedRows !=
-              item.logicalPosition) {
-        throw std::logic_error("packed prefill state length is not exact");
-      }
-      if (item.logicalPosition == 0) {
-        states.clearForColdStart(entry.stateLane);
-        // Pending tape rows reset with the cold start: a braced block, or
-        // the reset rides along every eye-checked non-cold item too.
-        gdnPendingRows_[entry.stateLane] = 0;
-      }
-      if (item.tokenCount > kPrefillRows - totalRows) {
-        throw std::invalid_argument("packed prefill exceeds actual-row budget");
-      }
-      entries[lane] = &entry;
-      totalRows += item.tokenCount;
-    }
-    // Where the split's two-step commands break: the first step's rows of
-    // this command (FfnSplit::firstStepRows), or the whole of one that runs
-    // one step.
-    const uint32_t firstRows =
-        aneFfn ? aneFfn->firstStepRows(totalRows) : kPrefillRows;
-    // The steps' sequences: an item straddling the first step's rows fills
-    // it with a part and lands its rest — the second part — in the next
-    // (PrefillArena::groupCell carries its lane's state between the parts).
-    uint64_t queryOffsets[2] = {0, 0};
-    uint64_t kvOffsets[2] = {0, 0};
-    batch.steps.emplace_back();
-    for (uint32_t lane = 0; lane < items.size(); ++lane) {
-      const ModelBatchItem &item = items[lane];
-      Request &entry = *entries[lane];
-      uint32_t offset = 0;
-      while (offset < item.tokenCount) {
-        PackedPrefillStep &step = batch.steps.back();
-        const uint32_t capacity =
-            batch.steps.size() == 1 ? firstRows : kPrefillRows;
-        if (step.rows == capacity) {
-          batch.steps.emplace_back();
-          continue;
-        }
-        const uint32_t take =
-            std::min(capacity - step.rows, item.tokenCount - offset);
-        ModelBatchItem part = item;
-        part.logicalPosition += offset;
-        part.tokenCount = take;
-        part.inputTokens =
-            item.inputTokens.subspan(offset, take);
-        auto captures = activeDraftCaptures(entry, part);
-        const uint32_t capturedRows = captureRows(captures);
-        const uint32_t attentionStride =
-            ((take + kTileRows - 1) / kTileRows) * kTileRows;
-        const ChunkedPrefillParams chunk =
-            chunkParams(part.logicalPosition, take, attentionStride,
-                        part.pageTable);
-        MetalBuffer pageTable = synchronizedPageTable(entry, part);
-        const uint32_t at = static_cast<uint32_t>(batch.steps.size() - 1);
-        PackedPrefillSequence &sequence = step.sequences.emplace_back(
-            PackedPrefillSequence{&entry, &item, std::move(part), lane,
-                                  step.rows, attentionStride,
-                                  queryOffsets[at], kvOffsets[at],
-                                  step.capturedRows, chunk,
-                                  std::move(pageTable),
-                                  std::move(captures), {}, {}});
-        static const bool verifyDump2 = envFlag("RICHENGINE_VERIFY_DUMP2");
-        if (verifyDump2)
-          fprintf(stderr,
-                  "dump2 prefill seq=%u id=%llu sl=%u tokens=%u pos=%llu "
-                  "astride=%u qoff=%llu kvoff=%llu "
-                  "chunk[c=%u t=%u s=%u pte=%u] pt=[",
-                  lane, (unsigned long long)item.requestId, entry.stateLane,
-                  take,
-                  (unsigned long long)part.logicalPosition, attentionStride,
-                  (unsigned long long)queryOffsets[at],
-                  (unsigned long long)kvOffsets[at], chunk.committed_tokens,
-                  chunk.chunk_tokens, chunk.chunk_stride,
-                  chunk.page_table_entries);
-        if (verifyDump2) {
-          for (const auto pt : part.pageTable)
-            fprintf(stderr, "%llx ", (unsigned long long)pt);
-          fprintf(stderr, "]\n");
-        }
-        // qwen4exp's n-gram tails and QSA block records span the whole
-        // prompt: the chunk's inputTokens alone lacks both.
-        if (const auto *qwen4 =
-                std::get_if<Qwen4ExpWeights>(&package.target)) {
-          sequence.pleRowIds.resize(
-              uint64_t{take} * qwen4->layout.pleHeads());
-          if (part.requestTokens.size() < part.logicalPosition)
-            throw std::invalid_argument(
-                "prefill item lacks its request's tokens");
-          qwen4ExpPleRows(*qwen4, part.logicalPosition, part.inputTokens,
-                          part.requestTokens, sequence.pleRowIds.data());
-          for (uint64_t last = part.logicalPosition;
-               last < part.logicalPosition + take; ++last) {
-            if (last % BLOCK_INDEXER_BLOCK != BLOCK_INDEXER_BLOCK - 1)
-              continue;
-            const uint64_t first = last - (BLOCK_INDEXER_BLOCK - 1);
-            const std::array<uint32_t, 3> rotary =
-                ropePosition(entry, first);
-            sequence.qsaBlocks.push_back(
-                {static_cast<uint32_t>(first),
-                 {rotary[0], rotary[1], rotary[2]}});
-          }
-        }
-        step.rows += take;
-        step.capturedRows += capturedRows;
-        batch.rows += take;
-        batch.capturedRows += capturedRows;
-        queryOffsets[at] += bytesFor<uint16_t>(
-            uint64_t{geometry.target.attentionQueryHeads} * attentionStride *
-            geometry.target.attentionHeadDimension);
-        kvOffsets[at] += bytesFor<uint16_t>(
-            uint64_t{geometry.target.attentionKvHeads} * attentionStride *
-            geometry.target.attentionHeadDimension);
-        offset += take;
-      }
-    }
-    if (batch.steps.size() > geometry.prefillChunks)
-      throw std::logic_error("packed prefill exceeds the command's steps");
-    if (batch.steps.back().sequences.empty())
-      throw std::invalid_argument("empty packed prefill step");
-    for (uint32_t at = 0; at < batch.steps.size(); ++at)
-      if (queryOffsets[at] >
-              prefillArena->get(PrefillTensor::FullQueries).sizeBytes() ||
-          kvOffsets[at] >
-              prefillArena->get(PrefillTensor::ChunkKeys).sizeBytes()) {
-        throw std::logic_error("packed prefill scratch geometry overflowed");
-      }
-    if (!batch.rows)
-      throw std::logic_error("packed prefill scratch geometry overflowed");
-
-    // The host's inputs of each step, into the step's own views of the
-    // host-written tensors.
-    for (uint32_t at = 0; at < batch.steps.size(); ++at) {
-      const PackedPrefillStep &step = batch.steps[at];
-      auto *input =
-          contents<uint32_t>(prefillArena->get(PrefillTensor::InputTokens,
-                                               at, inputBank),
-                             "packed prefill input tokens");
-      auto *targetPositions =
-          contents<uint32_t>(prefillArena->get(PrefillTensor::TargetPositions,
-                                               at, inputBank),
-                             "target RoPE positions");
-      auto *draftPositions =
-          contents<uint32_t>(prefillArena->get(PrefillTensor::DraftPositions,
-                                               at, inputBank),
-                             "draft RoPE positions");
-      for (const PackedPrefillSequence &sequence : step.sequences) {
-        const ModelBatchItem &part = sequence.part;
-        std::copy(part.inputTokens.begin(), part.inputTokens.end(),
-                  input + sequence.rowBegin);
-        for (uint32_t localRow = 0; localRow < part.tokenCount; ++localRow) {
-          const uint32_t row = sequence.rowBegin + localRow;
-          if (input[row] >= geometry.target.vocabularySize) {
-            throw std::invalid_argument("prompt token is out of vocabulary");
-          }
-          const std::array<uint32_t, 3> rotary =
-              ropePosition(*sequence.entry, part.logicalPosition + localRow);
-          std::copy(rotary.begin(), rotary.end(), targetPositions + row * 3);
-        }
-        for (const DispatchDraftCaptureSpan &capture : sequence.captures) {
-          for (uint32_t row = capture.absoluteBegin; row < capture.absoluteEnd;
-               ++row) {
-            const uint32_t compactRow = sequence.captureBegin +
-                                        capture.compactDestinationRow + row -
-                                        capture.absoluteBegin;
-            draftPositions[compactRow] = row;
-          }
-        }
-      }
-    }
-    return batch;
-  }
+                       uint32_t inputBank);
   void addPackedDraftContext(CommandGraph &graph,
                              const PackedPrefillStep &step,
                              uint32_t stepIndex,
@@ -2070,6 +1674,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
       return prefillArena->get(tensor, stepIndex, inputBank);
     };
     std::array<DFlashPrefillSpan, kLaneCount * 2> spans{};
+    std::array<uint32_t, kLaneCount * 2> spanStateLanes{};
     uint32_t spanCount = 0;
     for (const PackedPrefillSequence &sequence : step.sequences) {
       for (const DispatchDraftCaptureSpan &capture : sequence.captures) {
@@ -2078,6 +1683,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
         span.rows = capture.absoluteEnd - capture.absoluteBegin;
         span.startPosition = capture.absoluteBegin;
         span.ring = states.draft(sequence.entry->stateLane);
+        spanStateLanes[spanCount - 1] = sequence.entry->stateLane;
         // The MTP draft's rolled-token reads and stream anchor: the
         // span's packed input rows and — on the prompt's tail capture —
         // the last row's state-lane anchor slot.
@@ -2097,8 +1703,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
         }
       }
     }
-    std::visit([&](const auto &model) {
-      model.addContextPrefill(
+    draftModel->addContextPrefill(
         graph,
         {p(PrefillTensor::Captured), p(PrefillTensor::ProjectionSums),
          p(PrefillTensor::ContextProjected), p(PrefillTensor::ContextHidden),
@@ -2121,7 +1726,21 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
           p(PrefillTensor::MtpEmbed), p(PrefillTensor::MtpEmbedNormed),
           p(PrefillTensor::MtpKeys), p(PrefillTensor::MtpValues)}},
         step.capturedRows, std::span(spans).first(spanCount));
-    }, draftModel);
+      if (draftModel->asDSpark() && aneDspark_) {
+          const auto shape = geometry.draft.attentionShape();
+          const std::span<const DFlashPrefillSpan> written(spans.data(), spanCount);
+          for (uint32_t spanIndex = 0; spanIndex < written.size(); ++spanIndex) {
+            const DFlashPrefillSpan &span = written[spanIndex];
+            for (uint32_t layer = 0;
+                 layer < std::min<uint32_t>(geometry.draft.layers, span.ring.size());
+                 ++layer) {
+              aneDspark_->shadows().addPrefillUpdate(
+                  graph, layer, 0, span.ring[layer].keys, span.ring[layer].values,
+                  span.rows, span.startPosition, shape);
+            }
+            aneDsparkShadowOwner_ = spanStateLanes[spanIndex];
+          }
+        }
   }
   // Returns each lane's draft captures, indexed like `entries`.
   std::array<DispatchDraftCapturePlan, kLaneCount>
@@ -2187,11 +1806,18 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
         TargetModelPrefillSequence &destination = modelSequences[at][lane];
         destination.rowBegin = sequence.rowBegin;
         destination.rows = sequence.part.tokenCount;
+        destination.stateLane = sequence.entry->stateLane;
+        destination.promptTokens = sequence.entry->promptTokens;
+        destination.postPromptRopePosition =
+            ropePosition(*sequence.entry, sequence.entry->promptTokens)[0];
+        destination.inputTokens = pi(PrefillTensor::InputTokens, at);
+        destination.targetPositions = pi(PrefillTensor::TargetPositions, at);
         destination.attentionStride = sequence.attentionStride;
         destination.queryOffset = sequence.queryOffset;
         destination.kvOffset = sequence.kvOffset;
         destination.chunk = sequence.chunk;
         destination.pageTable = sequence.pageTable;
+        destination.windowPageTable = sequence.windowPageTable;
         const uint64_t stateBegin = uint64_t{lane} * gdnLayers;
         destination.convolutionIn =
             std::span(convolutionIn[at]).subspan(stateBegin, gdnLayers);
@@ -2347,6 +1973,9 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   // Lane bindings for the padded physical width: the real entries in order,
   // then the last lane replayed (laneEntry's rule).
   void bindPageTables(
+      std::span<Request *const> entries,
+      std::array<MetalBuffer, kLaneCount> &pageTables) const;
+  void bindWindowPageTables(
       std::span<Request *const> entries,
       std::array<MetalBuffer, kLaneCount> &pageTables) const;
   // The lanes' block index tables — the same pages' index-plane entries —
@@ -2515,6 +2144,9 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
                             DecodeTensor output, uint32_t lanes,
                             uint32_t rowFactor = 1,
                             uint32_t rowStride = kDecodeRows);
+  bool dmtpDraftBatch(std::span<Request *const> entries, uint32_t lanes) const;
+  void encodeDmtpDraftInput(CommandGraph &graph,
+                            std::span<Request *const> entries, uint32_t lanes);
   void encodeBatchVerifyInput(CommandGraph &graph,
                               std::span<Request *const> entries,
                               std::span<const ModelBatchItem> items,
@@ -2548,6 +2180,102 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   void encodeBatchGdnCommit(CommandGraph &graph,
                             std::span<Request *const> lanes,
                             bool tree = false);
+  // RICHENGINE_STATE_HASH=1: compact post-commit hashes of the lane's state
+  // regions and the KV pages its committed length can read. The finish paths
+  // invoke this after parity/length commit, when the GPU ticket has already
+  // retired, so the shared buffers reflect exactly the state the next step
+  // consumes. RICHENGINE_STATE_HASH_DETAIL=1 adds per-GDN/QSA-layer lines.
+  void logStateHash(const Request &entry, const ModelBatchItem &item,
+                    uint32_t batchLane, uint32_t rows,
+                    const char *kind) const {
+    static const bool enabled = envFlagOn("RICHENGINE_STATE_HASH");
+    if (!enabled)
+      return;
+    static const bool detailed = envFlagOn("RICHENGINE_STATE_HASH_DETAIL");
+    const uint32_t stateLane = entry.stateLane;
+    const auto &layout = geometry.target.stateLayout;
+    const uint64_t convolutionBytes = layout.convolutionBytes();
+    const uint64_t recurrentBytes = layout.recurrentBytes();
+    const uint64_t auxiliaryBytes = layout.auxiliaryBytes;
+    uint64_t convolution = 0, recurrent = 0, auxiliary = 0, ple = 0, qsa = 0;
+    const GdnParityBuffers *cell = nullptr;
+    try {
+      cell = &states.current(stateLane);
+    } catch (...) {
+      return;
+    }
+    const uint8_t *base =
+        static_cast<const uint8_t *>(cell->stateBase.contents());
+    if (base) {
+      convolution = detail::stateHash64(base, convolutionBytes);
+      recurrent = detail::stateHash64(base + convolutionBytes, recurrentBytes);
+      auxiliary = detail::stateHash64(base + convolutionBytes + recurrentBytes,
+                                      auxiliaryBytes);
+    }
+    const kv::Layout kvLayout = kvPages.layout();
+    uint64_t qsaBytes =
+        kvLayout.indexDimension && !kvLayout.indexPerToken
+            ? uint64_t{kvLayout.attentionLayers} *
+                  (RICHENGINE_ATTENTION_BLOCK_TOKENS - 1) *
+                  kvLayout.indexDimension * sizeof(uint16_t)
+            : 0;
+    if (qsaBytes > auxiliaryBytes)
+      qsaBytes = auxiliaryBytes;
+    const uint64_t pleBytes = auxiliaryBytes - qsaBytes;
+    if (base && auxiliaryBytes) {
+      const uint8_t *aux = base + convolutionBytes + recurrentBytes;
+      ple = detail::stateHash64(aux, pleBytes);
+      qsa = detail::stateHash64(aux + pleBytes, qsaBytes);
+    }
+    const uint64_t committedTokens =
+        states.metadata(stateLane).lengths.targetTokens;
+    const detail::KvStateHashes kv =
+        detail::hashKvState(kvPages, item.pageTable, committedTokens);
+    fprintf(stderr,
+            "shash kind=%s req=%llu lane=%u sl=%u pos=%llu len=%llu rows=%u "
+            "conv=%016llx rec=%016llx ple=%016llx qsa=%016llx aux=%016llx "
+            "kvv=%016llx kvf=%016llx idxv=%016llx idxf=%016llx pt=%016llx "
+            "npg=%u asz=%llu qsz=%llu\n",
+            kind, static_cast<unsigned long long>(entry.id), batchLane,
+            stateLane, static_cast<unsigned long long>(item.logicalPosition),
+            static_cast<unsigned long long>(committedTokens), rows,
+            static_cast<unsigned long long>(convolution),
+            static_cast<unsigned long long>(recurrent),
+            static_cast<unsigned long long>(ple),
+            static_cast<unsigned long long>(qsa),
+            static_cast<unsigned long long>(auxiliary),
+            static_cast<unsigned long long>(kv.valid),
+            static_cast<unsigned long long>(kv.full),
+            static_cast<unsigned long long>(kv.indexValid),
+            static_cast<unsigned long long>(kv.indexFull),
+            static_cast<unsigned long long>(kv.table), kv.pages,
+            static_cast<unsigned long long>(auxiliaryBytes),
+            static_cast<unsigned long long>(qsaBytes));
+    if (!detailed || !base)
+      return;
+    for (uint32_t layer = 0; layer < layout.layers; ++layer) {
+      const MetalBuffer &conv = cell->convolutionLayers[layer];
+      const MetalBuffer &rec = cell->recurrentLayers[layer];
+      fprintf(stderr,
+              "shash-gdn req=%llu sl=%u layer=%u conv=%016llx rec=%016llx\n",
+              static_cast<unsigned long long>(entry.id), stateLane, layer,
+              static_cast<unsigned long long>(
+                  detail::stateHash64(conv.contents(), conv.sizeBytes())),
+              static_cast<unsigned long long>(
+                  detail::stateHash64(rec.contents(), rec.sizeBytes())));
+    }
+    if (qsaBytes && kvLayout.attentionLayers) {
+      const uint8_t *aux = base + convolutionBytes + recurrentBytes + pleBytes;
+      const uint64_t perLayer =
+          qsaBytes / kvLayout.attentionLayers;
+      for (uint32_t layer = 0; layer < kvLayout.attentionLayers; ++layer)
+        fprintf(stderr, "shash-qsa req=%llu sl=%u layer=%u hash=%016llx\n",
+                static_cast<unsigned long long>(entry.id), stateLane, layer,
+                static_cast<unsigned long long>(detail::stateHash64(
+                    aux + uint64_t{layer} * perLayer, perLayer)));
+    }
+  }
+
   // A stop token or the last budgeted token needs no target work of its own:
   // the next cycle would only echo it as output. Emitting it as soon as it is
   // selected saves that cycle; the engine is told it has no KV row.
@@ -2564,6 +2292,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   std::vector<ModelStepResult> finalizeDecode(
       std::span<DecodeLaneResult> lanes, std::span<const ModelBatchItem> items,
       CommandTiming timing, bool tree = false) {
+    finishAneDspark();
     // RICHENGINE_MOE_STATS: the step's MoE layers left a record each in the
     // shared tile-count scratch; this readback is why the flag is debug-only.
     ops::MoE::logStats(decodeArena->moeScratch(1).tileCount);
@@ -3221,6 +2950,16 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
         dumpTensor(DecodeTensor::DraftResidual, "dresid");
         dumpTensor(DecodeTensor::DraftIntermediate, "dinter");
         dumpTensor(DecodeTensor::DraftFinalHidden, "dfh");
+        if (aneDspark_) {
+          dump(aneDspark_->memory().embedded(), "ane_embedded");
+          dump(aneDspark_->memory().ropeCos(), "ane_ropecos");
+          dump(aneDspark_->memory().ropeSin(), "ane_ropesin");
+          dump(aneDspark_->memory().contextMask(), "ane_contextmask");
+          dump(aneDspark_->memory().blockMask(), "ane_blockmask");
+          dump(aneDspark_->memory().finalHidden(), "ane_finalhidden");
+          dump(aneDspark_->shadows().keys(), "ane_shadowkeys");
+          dump(aneDspark_->shadows().values(), "ane_shadowvalues");
+        }
         try {
           const uint32_t stateLane =
               request(items[lane].requestId).stateLane;
@@ -3520,7 +3259,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
       // the normed head input, the lane's draft rings and the step's
       // captured target hidden / context K/V. Bounded dump count.
       if (dSpineDump && !tree &&
-          std::holds_alternative<DSplineDraft>(draftModel)) {
+          draftModel->draftKind() == DraftKind::DSpline) {
         static uint32_t dumpBudget = 6;
         if (dumpBudget && lane == 0) {
           --dumpBudget;
@@ -3697,7 +3436,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
       // the position's final hidden, to learn which tail makes the head
       // predict the chain's accept prefix (accepted is that prefix's length).
       if (draftConfDebug_ && !tree) {
-        if (const auto *dspark = std::get_if<DSparkDraft>(&draftModel)) {
+        if (const auto *dspark = draftModel->asDSpark()) {
           const DSparkDraftWeights &w = dspark->weights();
           if (w.confidenceWeight.storage() != BufferStorage::Shared ||
               w.confidenceBias.storage() != BufferStorage::Shared ||
@@ -4134,9 +3873,12 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
             // Shrink toward the EWMA target one row per step: a
             // single-visit clamp to avg+2 oscillates the live verify width
             // whenever the rolling rate hovers across an integer boundary.
+            static const uint32_t adaptiveFloor =
+                std::clamp(envUint("RICHENGINE_ADAPTIVE_PROPOSAL_MIN", 1), 1u,
+                           static_cast<uint32_t>(kDraftProposalTokens));
             const uint32_t target = std::clamp<uint32_t>(
-                static_cast<uint32_t>(entry.proposalAcceptedAvg) + 2, 1,
-                kDraftProposalTokens);
+                static_cast<uint32_t>(entry.proposalAcceptedAvg) + 2,
+                adaptiveFloor, kDraftProposalTokens);
             if (target < entry.proposalBudget) --entry.proposalBudget;
           }
         }
@@ -4165,6 +3907,11 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
                 {entry.lookupChain.data(), entry.lookupChainLength},
                 {targetTokens, laneResult.retained}, agreementCandidates,
                 agreementStride);
+            if (!agreementCandidates.empty()) {
+              ++counters.ngramAgreementQueries;
+              for (const LookupAgreement agreement : outcome.verified)
+                ++counters.ngramAgreementLabels[static_cast<uint32_t>(agreement)];
+            }
             ngram_.lookupAcceptance_.observe(
                 samplingEnabled(entry), entry.lookupMatchLength,
                 outcome.verified, outcome.accepted);
@@ -4192,6 +3939,11 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
                 {entry.corpusChain.data(), entry.corpusChainLength},
                 {targetTokens, laneResult.retained}, agreementCandidates,
                 agreementStride);
+            if (!agreementCandidates.empty()) {
+              ++counters.ngramAgreementQueries;
+              for (const LookupAgreement agreement : outcome.verified)
+                ++counters.ngramAgreementLabels[static_cast<uint32_t>(agreement)];
+            }
             ngram_.lookupAcceptance_.observe(
                 samplingEnabled(entry), entry.corpusMatchLength,
                 outcome.verified, outcome.accepted);
@@ -4446,7 +4198,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
           }
         }
 
-        CommandGraph target;
+        CommandGraph target = impl_.newGraph(GraphSite::VerifyForward);
         const uint32_t width = static_cast<uint32_t>(lanes_.size());
         try {
           impl_.encodeBatchVerifyInput(target, {entries.data(), width},
@@ -4460,6 +4212,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
                                      impl_.geometry.draft.verifyRows());
           impl_.encodeTargetVerifyBatchForward(
               target, {entries.data(), lanes_.size()}, items_);
+          impl_.recordGraph(GraphSite::VerifyForward, target);
           submit(target);
         } catch (...) {
           // A span the grid kernel would have consumed stays pending when
@@ -4529,7 +4282,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
               dfaSkip |= uint32_t{1} << lane;
           }
 
-          CommandGraph commit;
+          CommandGraph commit = impl_.newGraph(GraphSite::VerifyCommit);
           impl_.encodeTargetVerifyBatchPolicy(
               commit, {entries.data(), lanes_.size()}, false,
               {liveRows_.data(), lanes_.size()}, dfaSkip);
@@ -4574,6 +4327,7 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
               commit, {entries.data(), lanes_.size()}, items_,
               {budgets.data(), lanes_.size()},
               impl_.geometry.draft.verifyRows());
+          impl_.recordGraph(GraphSite::VerifyCommit, commit);
           submit(commit);
           stage_ = Stage::Commit;
         }

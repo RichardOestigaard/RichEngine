@@ -17,6 +17,8 @@
 // position; row 15 is spare). Verify-row tensors stay strided by
 // RICHENGINE_TARGET_VERIFY_ROWS in chain mode; the tree layout occupies rows
 // 0..tree_counts[lane] of a lane's RICHENGINE_TREE_VERIFY_NODES-stride region.
+// The block engine's eight chain verify rows still use the full sixteen-node
+// comb: eight chain rows plus seven leaves, with one spare row.
 #define RICHENGINE_TREE_VERIFY_NODES 16u
 #define RICHENGINE_MAXIMUM_CONTEXT_TOKENS 262144u
 // Verify rows are stored to page slots ahead of acceptance; a tree lane
@@ -58,6 +60,11 @@
 // never disagree. The override clamps to DRAFT_SPLITS_MAXIMUM.
 #define RICHENGINE_DRAFT_ATTENTION_SPLITS 4u
 #define RICHENGINE_DRAFT_SPLITS_FUNCTION_CONSTANT 0u
+// GGUF expert passes carry their per-dispatch weight-format specialization
+// at indices 1..4 (the draft split count owns index 0). The values ride the
+// extended pipeline name's `fc` option (MetalEncode.mm); unspecialized
+// pipeline creation keeps the kernels' run-time-format fallback.
+#define RICHENGINE_GGUF_FORMAT_FUNCTION_CONSTANT_BASE 1u
 #define RICHENGINE_DRAFT_SPLITS_MAXIMUM 16u
 #define RICHENGINE_VERIFY_ATTENTION_MAXIMUM_SPLITS 128u
 #define RICHENGINE_TARGET_SAMPLING_SHARDS 16u

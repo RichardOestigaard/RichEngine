@@ -123,9 +123,8 @@ class RequestLifetimeTests(unittest.TestCase):
                             count,
                             100,
                             0,
-                            100,
-                            (),
-                        )
+                            100, 0, 0,
+                            ())
                     )
                 kind, result = self.terminal(job)
                 self.assertEqual(
@@ -233,7 +232,7 @@ class RequestLifetimeTests(unittest.TestCase):
         backend.cancel(job)
         process.send(
             wire.DoneEvent(
-                call.request_id, wire.FinishReason.CANCELLED, 2, 0, 100, 0, 100, ()
+                call.request_id, wire.FinishReason.CANCELLED, 2, 0, 100, 0, 100, 0, 0, ()
             )
         )
         self.assertEqual(self.terminal(job)[0], "done")

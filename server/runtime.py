@@ -10,6 +10,7 @@ callers should use ``RuntimeCall.result`` on their own thread.
 from __future__ import annotations
 
 import contextlib
+import io
 import itertools
 import math
 import os
@@ -452,6 +453,9 @@ class MultiplexedRuntime:
     _shutdown_grace_seconds = 15.0
     # How long a started frame write may make no progress.
     _io_timeout_seconds = 5.0
+    # A pipe cannot accept more than its capacity in one write. Trimming the
+    # vector list there avoids scanning hundreds of media segments per call.
+    _writev_target_bytes = 65536
     # CPU token-mask workers; None lets the executor choose.
     _mask_workers = None
     # Allow the native 120-second command watchdog to finish before fencing it.
@@ -660,7 +664,12 @@ class MultiplexedRuntime:
                 remaining_deadline_micros=remaining,
             )
             try:
-                encoded = wire.serialize_message(frame)
+                if isinstance(frame.image_pixels, wire.ByteSegments) or isinstance(
+                    frame.audio_mel, wire.ByteSegments
+                ):
+                    encoded = wire.serialize_message_segments(frame)
+                else:
+                    encoded = wire.serialize_message(frame)
             except wire.ProtocolError as error:
                 raise self._request_protocol_error(request_id, error.issue) from error
             with self._state_lock:
@@ -1085,7 +1094,7 @@ class MultiplexedRuntime:
 
     def _write_bytes(
         self,
-        encoded: bytes | bytearray,
+        encoded: bytes | bytearray | tuple[memoryview, ...],
         generation: int,
         *,
         call: RuntimeCall | None = None,
@@ -1101,7 +1110,14 @@ class MultiplexedRuntime:
             raise TimeoutError("native write lock timed out")
         failure: BaseException | None = None
         finish_failure = None
-        offset = 0
+        if isinstance(encoded, (bytes, bytearray)):
+            segments = (memoryview(encoded),)
+        else:
+            segments = tuple(memoryview(part) for part in encoded if len(part))
+        total_bytes = sum(len(part) for part in segments)
+        written_total = 0
+        segment_index = 0
+        segment_offset = 0
         try:
             try:
                 with self._state_lock:
@@ -1118,11 +1134,48 @@ class MultiplexedRuntime:
                 # Concurrent callers can arrive in any Python scheduling
                 # order, but a replay must reproduce the order actually
                 # written to the engine.
-                view = memoryview(encoded)
-                while offset < len(view):
+                descriptor = None
+                with contextlib.suppress(AttributeError, OSError):
+                    candidate = stream.fileno()
+                    if type(candidate) is int:
+                        descriptor = candidate
+                use_writev = (
+                    descriptor is not None
+                    and len(segments) > 1
+                    and isinstance(stream, io.FileIO)
+                    and hasattr(os, "writev")
+                )
+                iov_max = 1024
+                with contextlib.suppress(AttributeError, OSError, ValueError):
+                    configured = os.sysconf("SC_IOV_MAX")
+                    if type(configured) is int and configured > 0:
+                        iov_max = min(configured, 1024)
+                while written_total < total_bytes:
                     _remaining(limit)
                     try:
-                        written = stream.write(view[offset:])
+                        if use_writev:
+                            vectors = []
+                            vector_bytes = 0
+                            for index in range(
+                                segment_index,
+                                min(len(segments), segment_index + iov_max),
+                            ):
+                                piece = segments[index]
+                                if index == segment_index:
+                                    piece = piece[segment_offset:]
+                                remaining = self._writev_target_bytes - vector_bytes
+                                if len(piece) > remaining:
+                                    piece = piece[:remaining]
+                                if piece:
+                                    vectors.append(piece)
+                                    vector_bytes += len(piece)
+                                if vector_bytes >= self._writev_target_bytes:
+                                    break
+                            written = os.writev(descriptor, vectors)
+                        else:
+                            written = stream.write(
+                                segments[segment_index][segment_offset:]
+                            )
                     except BlockingIOError:
                         written = None
                     if written is None:
@@ -1134,15 +1187,31 @@ class MultiplexedRuntime:
                         continue
                     if written <= 0:
                         raise BrokenPipeError("native stdin accepted zero bytes")
-                    offset += written
+                    written_total += written
+                    remaining_write = written
+                    while remaining_write:
+                        available = len(segments[segment_index]) - segment_offset
+                        advanced = min(available, remaining_write)
+                        segment_offset += advanced
+                        remaining_write -= advanced
+                        if segment_offset == len(segments[segment_index]):
+                            segment_index += 1
+                            segment_offset = 0
                     limit = time.monotonic() + self._io_timeout_seconds
-                self._crash_trace.record_bytes(generation, "client_to_engine", encoded)
+                if self._crash_trace.active:
+                    if len(segments) == 1:
+                        trace = segments[0].tobytes()
+                    else:
+                        trace = b"".join(part.tobytes() for part in segments)
+                    self._crash_trace.record_bytes(
+                        generation, "client_to_engine", trace
+                    )
             except TimeoutError:
-                if offset == 0:
+                if written_total == 0:
                     raise
                 # Abandoning part of a frame would corrupt every later write.
                 failure = EngineUnhealthy(
-                    f"native frame write timed out after {offset} bytes"
+                    f"native frame write timed out after {written_total} bytes"
                 )
             except BaseException as error:
                 with self._state_lock:

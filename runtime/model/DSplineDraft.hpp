@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DFlashDraft.hpp"
+#include "DraftRuntime.hpp"
 #include "DFlashV1Draft.hpp"
 #include "Model.hpp"
 #include "WeightImages.hpp"
@@ -148,11 +149,11 @@ struct PackedDSplineDraftFiles final {
   [[nodiscard]] WeightFile model() const;
 };
 
-class DSplineCheckpointLoader;
+class DraftCheckpointLoader;
 
 using DSplineDraftFiles =
     std::variant<PackedDSplineDraftFiles,
-                 std::reference_wrapper<DSplineCheckpointLoader>>;
+                 std::reference_wrapper<DraftCheckpointLoader>>;
 
 // vocabularyHead, when non-null and in the affine layout, lets the loader
 // build the serial refinement's TSV/TG tables (the target's packed
@@ -167,7 +168,7 @@ loadDSplineDraftWeights(metal::MetalBackend &backend,
 // The DSpline draft as the runtime dispatches it: the four entry points
 // mirror DFlashDraft's through the plain draft it composes. The forward's
 // bridge seam is DSplineDraft::addDecode.
-class DSplineDraft final {
+class DSplineDraft final : public DraftRuntime {
 public:
   DSplineDraft(const DSplineDraftWeights &weights,
                metal::MetalBackend &backend,
@@ -175,7 +176,7 @@ public:
 
   void addContextPrefill(metal::CommandGraph &graph,
                          DFlashPrefillBuffers buffers, uint32_t rows,
-                         std::span<const DFlashPrefillSpan> spans) const;
+                         std::span<const DFlashPrefillSpan> spans) const override;
   // `devicePack` binds the committed step's DecodeStepPackLane block: the
   // attention splits take each lane's cache length from it, so the
   // GPU-chained predraft encodes before the host knows them. cacheLengths
@@ -183,7 +184,8 @@ public:
   void addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
                  const ops::Projection &vocabularyProjection,
                  std::span<const uint32_t> cacheLengths,
-                 const metal::MetalBuffer &devicePack = {}) const;
+                 const metal::MetalBuffer &devicePack,
+                 std::span<const uint32_t> passLimits) const override;
   // The serial last-write refinement (code_bridge_second_pass) when its
   // tables built: the plain top-16 over the head logits, the gather or
   // second head pass over the stashed raw*final_norm rows for the
@@ -201,10 +203,14 @@ public:
                     const ops::DraftSelectorBuffers &buffers,
                     std::span<const uint32_t> anchors,
                     std::span<const ops::SamplingPolicy> policies,
-                    uint32_t treeMask) const;
+                    uint32_t treeMask) const override;
   void addContextCommit(metal::CommandGraph &graph,
                         DFlashContextBuffers buffers,
-                        std::span<const uint32_t> startPositions) const;
+                        std::span<const uint32_t> startPositions) const override;
+  [[nodiscard]] DraftKind draftKind() const noexcept override {
+    return DraftKind::DSpline;
+  }
+  [[nodiscard]] bool chainable() const noexcept override { return true; }
   const DSplineDraftWeights &weights() const { return weights_; }
 
 private:

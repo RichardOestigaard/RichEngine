@@ -198,7 +198,7 @@ void runCase(MetalBackend &backend, const Case &c) {
   CommandGraph graph;
   const uint32_t treeMask = c.sampling ? 0 : ((1U << c.lanes) - 1);
   selector.addTree(graph, buffers, codebooks, anchors, policies, treeMask);
-  require(graph.dispatches().size() == 3,
+  require(graph.dispatches().size() == 2,
           "draft selector dispatch count changed");
   static_cast<void>(backend.submitCommand(graph.dispatches()));
 
@@ -713,7 +713,7 @@ void runDFlashPoolCase(MetalBackend &backend, const Case &c, bool tree) {
                          treeMask);
   else
     selector.addPool(graph, buffers, codebooks, anchors, policies);
-  require(graph.dispatches().size() == 3,
+  require(graph.dispatches().size() == 2,
           "dflash pool selector dispatch count changed");
   static_cast<void>(backend.submitCommand(graph.dispatches()));
 
@@ -912,6 +912,320 @@ void runDFlashPoolCase(MetalBackend &backend, const Case &c, bool tree) {
   }
 }
 
+// ---- Fused predecessor-only edge parity ----
+// The fused kernels (draft_select_dflash_fused/_tree_fused,
+// dflash_select_pool_fused/_tree_fused) must reproduce the unfused paths
+// byte for byte: same candidates and unary merges, same proposal tokens,
+// probabilities, confidences and tree tables, because every edge rounds in
+// the table pass's multiply and simd reduction order and the walks' pick
+// logic is copied unchanged.
+
+void requireBytesEqual(const void *baseline, const void *fused, uint64_t bytes,
+                       const char *label) {
+  if (std::memcmp(baseline, fused, bytes) == 0)
+    return;
+  const auto *a = static_cast<const uint8_t *>(baseline);
+  const auto *b = static_cast<const uint8_t *>(fused);
+  for (uint64_t index = 0; index < bytes; ++index) {
+    if (a[index] != b[index]) {
+      std::cerr << "first mismatch at byte " << index << " of " << bytes
+                << ": baseline " << unsigned(a[index]) << " fused "
+                << unsigned(b[index]) << '\n';
+      break;
+    }
+  }
+  throw std::runtime_error(std::string("fused selector parity mismatch: ") +
+                           label);
+}
+
+struct ParityCase final {
+  uint32_t vocabulary;
+  uint32_t lanes;
+  bool sampling;
+  bool tree;
+  uint32_t threads;
+};
+
+// One full set of selector scratch and output buffers; inputs (logits,
+// hidden, codebooks, uniforms, draft input) are shared between the baseline
+// and fused runs.
+struct SelectorOutputSet final {
+  MetalBuffer partialIds;
+  MetalBuffer partialValues;
+  MetalBuffer candidates;
+  MetalBuffer unary;
+  MetalBuffer tokens;
+  MetalBuffer probabilities;
+  MetalBuffer confidence;
+  MetalBuffer treeTokens;
+  MetalBuffer treeNodes;
+  MetalBuffer treeCounts;
+};
+
+SelectorOutputSet allocateOutputs(MetalBackend &backend,
+                                  const DraftSelectorWorkspace &workspace,
+                                  uint32_t lanes, uint32_t positions) {
+  return {allocate(backend, workspace.partialIdsBytes),
+          allocate(backend, workspace.partialValuesBytes),
+          allocate(backend, workspace.candidatesBytes),
+          allocate(backend, workspace.unaryBytes),
+          allocate(backend, uint64_t{positions} * sizeof(uint32_t)),
+          allocate(backend, workspace.proposalProbabilitiesBytes),
+          allocate(backend, uint64_t{lanes} * kPositions * sizeof(float)),
+          allocate(backend,
+                   uint64_t{lanes} * RICHENGINE_TREE_VERIFY_NODES * sizeof(uint32_t)),
+          allocate(backend,
+                   uint64_t{lanes} * RICHENGINE_TREE_VERIFY_NODES * sizeof(uint32_t)),
+          allocate(backend, uint64_t{lanes} * sizeof(uint32_t))};
+}
+
+void compareOutputs(const SelectorOutputSet &baseline,
+                    const SelectorOutputSet &fused,
+                    const DraftSelectorWorkspace &workspace, uint32_t lanes,
+                    uint32_t positions, bool chainConfidence) {
+  requireBytesEqual(baseline.candidates.contents(), fused.candidates.contents(),
+                    workspace.candidatesBytes, "candidates");
+  requireBytesEqual(baseline.unary.contents(), fused.unary.contents(),
+                    workspace.unaryBytes, "unary");
+  requireBytesEqual(baseline.tokens.contents(), fused.tokens.contents(),
+                    uint64_t{positions} * sizeof(uint32_t), "proposal tokens");
+  requireBytesEqual(baseline.probabilities.contents(),
+                    fused.probabilities.contents(),
+                    workspace.proposalProbabilitiesBytes, "probabilities");
+  if (chainConfidence)
+    requireBytesEqual(baseline.confidence.contents(), fused.confidence.contents(),
+                      uint64_t{lanes} * kPositions * sizeof(float), "confidence");
+  requireBytesEqual(baseline.treeTokens.contents(), fused.treeTokens.contents(),
+                    uint64_t{lanes} * RICHENGINE_TREE_VERIFY_NODES * sizeof(uint32_t),
+                    "tree tokens");
+  requireBytesEqual(baseline.treeNodes.contents(), fused.treeNodes.contents(),
+                    uint64_t{lanes} * RICHENGINE_TREE_VERIFY_NODES * sizeof(uint32_t),
+                    "tree nodes");
+  requireBytesEqual(baseline.treeCounts.contents(), fused.treeCounts.contents(),
+                    uint64_t{lanes} * sizeof(uint32_t), "tree counts");
+}
+
+SelectorBatchParams parityParams(const std::vector<uint32_t> &anchors,
+                                 const std::vector<SamplingPolicy> &policies,
+                                 uint32_t vocabulary, uint32_t treeMask) {
+  SelectorBatchParams params{};
+  params.lanes = static_cast<uint32_t>(anchors.size());
+  params.query_rows = kRows;
+  params.vocabulary = vocabulary;
+  params.tree_mask = treeMask;
+  for (uint32_t lane = 0; lane < params.lanes; ++lane) {
+    params.anchor[lane] = anchors[lane];
+    params.temperature[lane] = policies[lane].temperature;
+    if (policies[lane].samples())
+      params.sampling_mask |= uint32_t{1} << lane;
+  }
+  return params;
+}
+
+// The merged top-16 path: baseline draft_select_edges + draft_select_dflash
+// (or _tree) against the fused single-dispatch walk, at both the prefetched
+// 256-thread width and the bare 32-thread one.
+void runMergedFusedParity(MetalBackend &backend, const ParityCase &c) {
+  Random random(0x9a17e5 + uint64_t{c.vocabulary} * 8 + c.lanes * 2 +
+                c.sampling + c.tree * 3 + c.threads);
+  const uint32_t rows = c.lanes * kRows;
+  const uint32_t positions = c.lanes * kPositions;
+  const auto workspace = DraftSelector::workspace(positions);
+
+  MetalBuffer logits =
+      allocate(backend, uint64_t{rows} * c.vocabulary * sizeof(float));
+  auto *logitRows = static_cast<float *>(logits.contents());
+  const std::array patterns{Pattern::Peaked, Pattern::Uniform, Pattern::Ties,
+                            Pattern::Sparse};
+  for (uint32_t row = 0; row < rows; ++row)
+    fillRow(logitRows + uint64_t{row} * c.vocabulary, c.vocabulary,
+            patterns[(row / kRows + row % kRows) % patterns.size()], random);
+  const MetalBuffer selectorHidden =
+      randomBfloat(backend, uint64_t{rows} * kRank, random, 0.1F);
+  const DraftCodebooks codebooks{
+      randomBfloat(backend, uint64_t{c.vocabulary} * kRank, random, 0.1F),
+      randomBfloat(backend, uint64_t{c.vocabulary} * kRank, random, 0.1F)};
+  const MetalBuffer draftInput =
+      allocate(backend, uint64_t{c.lanes} * kRows * sizeof(uint32_t));
+  const MetalBuffer uniformsBuffer =
+      allocate(backend, uint64_t{c.lanes} * RICHENGINE_SAMPLING_UNIFORMS * sizeof(float));
+  auto *uniforms = static_cast<float *>(uniformsBuffer.contents());
+  for (uint32_t index = 0; index < c.lanes * RICHENGINE_SAMPLING_UNIFORMS; ++index)
+    uniforms[index] = (random.unit() + 1.0F) * 0.5F;
+  std::vector<uint32_t> anchors(c.lanes);
+  std::vector<SamplingPolicy> policies(c.lanes);
+  for (uint32_t lane = 0; lane < c.lanes; ++lane) {
+    anchors[lane] = random.next() % c.vocabulary;
+    const bool laneSamples = c.sampling && (lane & 1);
+    policies[lane] = SamplingPolicy{16, laneSamples ? 0.8F : 0.0F, 1.0F, false};
+    static_cast<uint32_t *>(draftInput.contents())[lane * kRows] = anchors[lane];
+  }
+
+  SelectorOutputSet base =
+      allocateOutputs(backend, workspace, c.lanes, positions);
+  SelectorOutputSet fused =
+      allocateOutputs(backend, workspace, c.lanes, positions);
+  const uint32_t treeMask = c.tree ? ((1U << c.lanes) - 1) : 0;
+  const SelectorBatchParams baseParams =
+      parityParams(anchors, policies, c.vocabulary, treeMask);
+  // The unfused baseline is encoded by hand: the host methods default to the
+  // fused selectors, and this harness exists to compare the two paths.
+  CommandGraph baselineGraph;
+  baselineGraph.addTail("draft_select_top16_sharded",
+                        {logits, base.partialIds, base.partialValues},
+                        DraftTop16Params{c.vocabulary, c.vocabulary, 1}, kRows,
+                        {uint64_t{c.lanes} * kPositions * kShards, 1, 1});
+  baselineGraph.add("draft_select_edges",
+                    {base.partialIds, base.partialValues, base.candidates,
+                     base.unary, selectorHidden, codebooks.predecessor,
+                     codebooks.successor, draftInput},
+                    baseParams, {uint64_t{c.lanes} * kPositions, 1, 1},
+                    {256, 1, 1});
+  if (c.tree) {
+    baselineGraph.add("draft_select_tree",
+                      {base.candidates, base.unary, base.partialValues,
+                       uniformsBuffer, base.tokens, base.probabilities,
+                       base.treeTokens, base.treeNodes, base.treeCounts,
+                       draftInput},
+                      baseParams, {c.lanes, 1, 1}, {1, 1, 1});
+  } else {
+    baselineGraph.add("draft_select_dflash",
+                      {base.candidates, base.unary, base.partialValues,
+                       uniformsBuffer, base.tokens, base.probabilities,
+                       base.confidence},
+                      baseParams, {c.lanes, 1, 1}, {1, 1, 1});
+  }
+  static_cast<void>(backend.submitCommand(baselineGraph.dispatches()));
+
+  // The fused path: the same sharded top-16 tail, then the single walking
+  // dispatch at the case's thread width.
+  CommandGraph fusedGraph;
+  fusedGraph.addTail("draft_select_top16_sharded",
+                     {logits, fused.partialIds, fused.partialValues},
+                     DraftTop16Params{c.vocabulary, c.vocabulary, 1}, kRows,
+                     {uint64_t{c.lanes} * kPositions * kShards, 1, 1});
+  const SelectorBatchParams params =
+      parityParams(anchors, policies, c.vocabulary, treeMask);
+  if (c.tree) {
+    fusedGraph.add("draft_select_tree_fused",
+                   {fused.partialIds, fused.partialValues, fused.candidates,
+                    fused.unary, selectorHidden, codebooks.predecessor,
+                    codebooks.successor, draftInput, uniformsBuffer,
+                    fused.tokens, fused.probabilities, fused.treeTokens,
+                    fused.treeNodes, fused.treeCounts},
+                   params, {c.lanes, 1, 1}, {c.threads, 1, 1});
+  } else {
+    fusedGraph.add("draft_select_dflash_fused",
+                   {fused.partialIds, fused.partialValues, fused.candidates,
+                    fused.unary, selectorHidden, codebooks.predecessor,
+                    codebooks.successor, draftInput, uniformsBuffer,
+                    fused.tokens, fused.probabilities, fused.confidence},
+                   params, {c.lanes, 1, 1}, {c.threads, 1, 1});
+  }
+  static_cast<void>(backend.submitCommand(fusedGraph.dispatches()));
+
+  compareOutputs(base, fused, workspace, c.lanes, positions, !c.tree);
+}
+
+// The pool path: baseline dflash_select_pool_edges + draft_select_dspark
+// (or _tree) against the fused single-dispatch pool walk.
+void runPoolFusedParity(MetalBackend &backend, const ParityCase &c) {
+  Random random(0x7c3d19 + uint64_t{c.vocabulary} * 8 + c.lanes * 2 +
+                c.sampling + c.tree * 3 + c.threads);
+  const uint32_t rows = c.lanes * kRows;
+  const uint32_t positions = c.lanes * kPositions;
+  const auto workspace = DraftSelector::workspace(positions);
+
+  MetalBuffer logits =
+      allocate(backend, uint64_t{rows} * c.vocabulary * sizeof(float));
+  auto *logitRows = static_cast<float *>(logits.contents());
+  const std::array patterns{Pattern::Peaked, Pattern::Uniform, Pattern::Ties,
+                            Pattern::Sparse};
+  for (uint32_t row = 0; row < rows; ++row)
+    fillRow(logitRows + uint64_t{row} * c.vocabulary, c.vocabulary,
+            patterns[(row / kRows + row % kRows) % patterns.size()], random);
+  const MetalBuffer selectorHidden =
+      randomBfloat(backend, uint64_t{rows} * kRank, random, 0.1F);
+  const DraftCodebooks codebooks{
+      randomBfloat(backend, uint64_t{c.vocabulary} * kRank, random, 0.1F),
+      randomBfloat(backend, uint64_t{c.vocabulary} * kRank, random, 0.1F)};
+  const MetalBuffer draftInput =
+      allocate(backend, uint64_t{c.lanes} * kRows * sizeof(uint32_t));
+  const MetalBuffer uniformsBuffer =
+      allocate(backend, uint64_t{c.lanes} * RICHENGINE_SAMPLING_UNIFORMS * sizeof(float));
+  auto *uniforms = static_cast<float *>(uniformsBuffer.contents());
+  for (uint32_t index = 0; index < c.lanes * RICHENGINE_SAMPLING_UNIFORMS; ++index)
+    uniforms[index] = (random.unit() + 1.0F) * 0.5F;
+  std::vector<uint32_t> anchors(c.lanes);
+  std::vector<SamplingPolicy> policies(c.lanes);
+  for (uint32_t lane = 0; lane < c.lanes; ++lane) {
+    anchors[lane] = random.next() % c.vocabulary;
+    const bool laneSamples = c.sampling && (lane & 1);
+    policies[lane] = SamplingPolicy{16, laneSamples ? 0.8F : 0.0F, 1.0F, false};
+    static_cast<uint32_t *>(draftInput.contents())[lane * kRows] = anchors[lane];
+  }
+
+  SelectorOutputSet base =
+      allocateOutputs(backend, workspace, c.lanes, positions);
+  SelectorOutputSet fused =
+      allocateOutputs(backend, workspace, c.lanes, positions);
+  const uint32_t treeMask = c.tree ? ((1U << c.lanes) - 1) : 0;
+  // The unfused baseline is encoded by hand: the host methods default to
+  // the fused selectors, and this harness exists to compare the two paths.
+  const SelectorBatchParams baseParams =
+      parityParams(anchors, policies, c.vocabulary, treeMask);
+  CommandGraph baselineGraph;
+  baselineGraph.addTail("draft_select_top16_sharded",
+                        {logits, base.partialIds, base.partialValues},
+                        DraftTop16Params{c.vocabulary, c.vocabulary, 1}, kRows,
+                        {uint64_t{c.lanes} * kPositions * kShards, 1, 1});
+  baselineGraph.add("dflash_select_pool_edges",
+                    {base.partialIds, base.partialValues, selectorHidden,
+                     codebooks.predecessor, codebooks.successor, draftInput},
+                    baseParams, {uint64_t{c.lanes} * kPositions, 1, 1},
+                    {256, 1, 1});
+  if (c.tree) {
+    baselineGraph.add("draft_select_dspark_tree",
+                      {base.partialIds, base.partialValues, uniformsBuffer,
+                       base.probabilities, base.tokens, base.treeTokens,
+                       base.treeNodes, base.treeCounts, draftInput},
+                      baseParams, {c.lanes, 1, 1}, {32, 1, 1});
+  } else {
+    baselineGraph.add("draft_select_dspark",
+                      {base.partialIds, base.partialValues, uniformsBuffer,
+                       base.probabilities, base.tokens, base.confidence},
+                      baseParams, {c.lanes, 1, 1}, {32, 1, 1});
+  }
+  static_cast<void>(backend.submitCommand(baselineGraph.dispatches()));
+
+  CommandGraph fusedGraph;
+  fusedGraph.addTail("draft_select_top16_sharded",
+                     {logits, fused.partialIds, fused.partialValues},
+                     DraftTop16Params{c.vocabulary, c.vocabulary, 1}, kRows,
+                     {uint64_t{c.lanes} * kPositions * kShards, 1, 1});
+  const SelectorBatchParams params =
+      parityParams(anchors, policies, c.vocabulary, treeMask);
+  if (c.tree) {
+    fusedGraph.add("dflash_select_pool_tree_fused",
+                   {fused.partialIds, fused.partialValues, selectorHidden,
+                    codebooks.predecessor, codebooks.successor, draftInput,
+                    uniformsBuffer, fused.probabilities, fused.tokens,
+                    fused.treeTokens, fused.treeNodes, fused.treeCounts},
+                   params, {c.lanes, 1, 1}, {c.threads, 1, 1});
+  } else {
+    fusedGraph.add("dflash_select_pool_fused",
+                   {fused.partialIds, fused.partialValues, selectorHidden,
+                    codebooks.predecessor, codebooks.successor, draftInput,
+                    uniformsBuffer, fused.probabilities, fused.tokens,
+                    fused.confidence},
+                   params, {c.lanes, 1, 1}, {c.threads, 1, 1});
+  }
+  static_cast<void>(backend.submitCommand(fusedGraph.dispatches()));
+
+  // The pool kernels never write candidates/unary; both sets stay zeroed.
+  compareOutputs(base, fused, workspace, c.lanes, positions, !c.tree);
+}
+
 void invalidRequests(MetalBackend &backend) {
   rejects([] { DraftSelector(0); });
   const DraftSelector selector(1024);
@@ -972,6 +1286,23 @@ int main(int argc, char **argv) {
         runDSparkCase(backend, padded, true);
         runDFlashPoolCase(backend, padded, false);
         runDFlashPoolCase(backend, padded, true);
+      }
+    }
+    // The fused predecessor-only selectors against their unfused paths, byte
+    // for byte, at the prefetched 256-thread width and the bare 32-thread
+    // one — greedy, sampled and mixed-lane batches, ties included.
+    for (const uint32_t vocabulary : {248320U, 1003U, 270005U}) {
+      for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
+        for (const bool sampling : {false, true}) {
+          for (const bool tree : {false, true}) {
+            for (const uint32_t threads : {32U, 256U}) {
+              runMergedFusedParity(backend,
+                                   {vocabulary, lanes, sampling, tree, threads});
+              runPoolFusedParity(backend,
+                                 {vocabulary, lanes, sampling, tree, threads});
+            }
+          }
+        }
       }
     }
     std::cout << "draft_selector_metal_test: PASS\n";

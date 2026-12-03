@@ -49,6 +49,8 @@
 #include <unordered_map>
 #include <utility>
 
+#include <unistd.h>
+
 namespace richengine::metal {
 namespace {
 
@@ -172,22 +174,32 @@ constexpr double kDroppedRetryBackoffSeconds = 0.25;
 // submission cannot encode.
 [[maybe_unused]] void checkEvents(std::span<const EventStep> events, size_t dispatches) {
     size_t before = 0;
-    NSUInteger signals = 0;
+    NSUInteger splits = 0;
     for (const EventStep &step : events) {
-        if (!step.event || !step.value)
+        if (step.kind == EventStep::Kind::Host) {
+            if (!step.work)
+                throw MetalBackendError("host step needs work");
+        } else if (!step.event || !step.value) {
             throw MetalBackendError(
                 "event step needs an event and a nonzero value");
+        }
         if (step.before < before)
             throw MetalBackendError("event steps are out of dispatch order");
         if (step.before > dispatches)
             throw MetalBackendError(
                 "event step follows more dispatches than its command has");
         before = step.before;
-        if (step.kind == EventStep::Kind::Signal) ++signals;
+        if (step.kind != EventStep::Kind::Wait) ++splits;
     }
-    if (signals >= kMaximumCommandBuffers)
-        throw MetalBackendError("Metal command signals more events than its "
+    if (splits >= kMaximumCommandBuffers)
+        throw MetalBackendError("Metal command splits at more events than its "
                                 "queue holds command buffers");
+}
+
+[[maybe_unused]] bool hasHostSteps(std::span<const EventStep> events) noexcept {
+    return std::ranges::any_of(events, [](const EventStep &step) {
+        return step.kind == EventStep::Kind::Host;
+    });
 }
 [[maybe_unused]] double awakeSeconds() noexcept {
     return std::chrono::duration<double>(AwakeClock::now().time_since_epoch()).count();
@@ -276,6 +288,78 @@ struct AllocationAccounting {
     std::atomic<uint64_t> peakAllocatedBytes{0};
 };
 
+// Size-class free lists for the small Shared buffers baked/GPU spans use as
+// argument, descriptor and parameter arenas. A span cache eviction usually
+// leaves the span pinned by a prepared command or ticket, so the allocation
+// cannot be reused early; once the last reference does go away, its MTLBuffer
+// comes here instead of returning a one-page region to the accelerator
+// driver. A later span of the same class takes the whole buffer object.
+// Pooled memory stays logically freed: it leaves accounting and residency
+// with its allocation, and the cap bounds the driver memory the cache holds.
+struct SpanBufferPool {
+    // Apple silicon backs even a byte-sized buffer with whole pages. Round
+    // classes by the host page so reuse is broad without allocating pages an
+    // exact-size buffer would not already occupy. Beyond 256 KiB the buffers
+    // are outside the small-region churn this pool exists for.
+    static constexpr uint64_t kMaxBufferBytes = 256 * 1024;
+    static constexpr uint64_t kMaxPoolBytes = 32 * 1024 * 1024;
+
+    static uint64_t quantum() noexcept {
+        static const uint64_t value = [] {
+            const long page = getpagesize();
+            return page > 4096 ? static_cast<uint64_t>(page)
+                               : uint64_t{4096};
+        }();
+        return value;
+    }
+
+    // Zero means the size is outside the pool; callers allocate it exactly.
+    static uint64_t sizeClass(uint64_t bytes) noexcept {
+        if (!bytes || bytes > kMaxBufferBytes) return 0;
+        const uint64_t page = quantum();
+        return ((bytes - 1) / page + 1) * page;
+    }
+
+    // Takes a free buffer of the size class covering `bytes`. `backingBytes`
+    // is the class size whether or not one is free, so a miss allocates the
+    // reusable size rather than the exact request.
+    id<MTLBuffer> take(uint64_t bytes, uint64_t &backingBytes) noexcept {
+        backingBytes = sizeClass(bytes);
+        if (!backingBytes) return nil;
+        std::lock_guard lock(mutex);
+        auto bucket = buckets.find(backingBytes);
+        if (bucket == buckets.end() || bucket->second.empty()) return nil;
+        id<MTLBuffer> result = bucket->second.back();
+        bucket->second.pop_back();
+        pooledBytes -= backingBytes;
+        if (bucket->second.empty()) buckets.erase(bucket);
+        return result;
+    }
+
+    // Offers a detached buffer back to its class. Buffers are always class-
+    // sized because every pooled allocation came through take()'s contract;
+    // anything else is outside the pool. When the cache is full the strong
+    // parameter leaves scope and the buffer releases normally.
+    void put(id<MTLBuffer> buffer) noexcept {
+        if (!buffer) return;
+        const uint64_t classBytes = sizeClass(buffer.length);
+        if (!classBytes || classBytes != buffer.length) return;
+        try {
+            std::lock_guard lock(mutex);
+            if (pooledBytes + classBytes > kMaxPoolBytes) return;
+            buckets[classBytes].push_back(buffer);
+            pooledBytes += classBytes;
+        } catch (...) {
+            // Detach is noexcept: a free-list allocation failure simply lets
+            // the buffer release, which is the pre-pool behavior.
+        }
+    }
+
+    std::mutex mutex;
+    std::unordered_map<uint64_t, std::vector<id<MTLBuffer>>> buckets;
+    uint64_t pooledBytes = 0;
+};
+
 struct MetalAllocation {
     // Nil while the memory is released (MetalBackend::releaseMemory).
     __strong id<MTLBuffer> buffer = nil;
@@ -294,6 +378,10 @@ struct MetalAllocation {
     // may outlive the backend. The set retains the buffer, and with it its
     // memory, so the last view takes it out.
     std::weak_ptr<Residency> residency;
+    // Small-span buffer pool, present only on the internal span arenas
+    // MetalEncode allocates. The buffer joins it after the last owner drops;
+    // ordinary backend buffers have no pool and release exactly as before.
+    std::shared_ptr<SpanBufferPool> spanPool;
     // Heap-arena placement (RICHENGINE_HEAP_ARENA, HeapArena.hpp): the
     // range this buffer occupies inside `heap`, returned to the arena's
     // free list when the allocation detaches so a later transient
@@ -341,11 +429,15 @@ struct MetalAllocation {
     }
     // Lets the buffer go: it leaves the residency set and the accounting,
     // and its heap range — when it has one — goes back to the arena's
-    // free list for aliasing reuse.
+    // free list for aliasing reuse. A direct small-span buffer instead keeps
+    // its MTLBuffer in the span pool, where a later span can reuse the whole
+    // object; all other memory releases exactly as before.
     void detach() noexcept {
         if (!buffer) return;
         if (auto kept = residency.lock()) kept->remove(buffer);
         accounting->allocatedBytes.fetch_sub(bytes, std::memory_order_relaxed);
+        const bool pooled = spanPool && !owner && !heapArena;
+        id<MTLBuffer> released = buffer;
         buffer = nil;
         bytes = 0;
         if (heapArena) {
@@ -354,6 +446,7 @@ struct MetalAllocation {
             heap = nil;
             heapOffset = heapSize = 0;
         }
+        if (pooled) spanPool->put(released);
     }
 
     ~MetalAllocation() { detach(); }
@@ -490,6 +583,22 @@ struct BackendAsyncState {
         entry.completion = std::move(completion);
         for (id<MTLCommandBuffer> earlier : leading) [earlier commit];
         [command commit];
+        committedSequence = std::max(committedSequence, sequence);
+    }
+
+    // Commits the already-encoded prefix pieces of a host-step command while
+    // its submission is still encoding the suffix. The host callback cannot
+    // run before those pieces reach the queue, and the suffix must encode
+    // asynchronously behind its release event rather than after the host
+    // work. Taking the same replay gate keeps the pieces behind a pending
+    // dropped-command replay, exactly as commitSubmission keeps whole
+    // commands behind it.
+    void commitHostPieces(uint64_t sequence,
+                          const std::vector<id<MTLCommandBuffer>> &pieces) {
+        std::unique_lock lock(gateMutex);
+        replayIdle.wait(lock, [this] { return pendingReplays == 0; });
+        (void)inFlightEntry(sequence);
+        for (id<MTLCommandBuffer> piece : pieces) [piece commit];
         committedSequence = std::max(committedSequence, sequence);
     }
 
@@ -747,8 +856,20 @@ struct CommandTicket::State {
     std::shared_ptr<SplitFeedback4> split4;
 #endif
     std::string error;
+    // Host-step accounting, under mutex. The final GPU completion necessarily
+    // happens after the host release event, so these writes are already done
+    // when finish() merges them into the ticket result.
+    std::string hostError;
+    double hostWorkSeconds = 0.0;
     bool completed = false;
     bool released = false;
+
+    void recordHostStep(double workSeconds, std::string failure) {
+        std::lock_guard lock(mutex);
+        hostWorkSeconds += workSeconds;
+        if (!failure.empty() && hostError.empty())
+            hostError = std::move(failure);
+    }
 
     // Both defined in MetalEncode.mm, where the encode they reschedule
     // lives: scheduleReplay queues the rerun after the attempt's backoff,
@@ -909,6 +1030,11 @@ struct CommandTicket::State {
             // Host recovery, late callbacks, and discarded commands all share
             // this completion path; only the first result may publish or notify.
             if (completed) return;
+            result.hostSeconds = hostWorkSeconds;
+            if (!hostError.empty()) {
+                if (failure.empty()) failure = hostError;
+                else failure += "; host step failed: " + hostError;
+            }
             backend->completeSubmission(sequence);
             if (!failure.empty()) backend->markUnhealthy(failure);
             timing = result;
@@ -1303,6 +1429,11 @@ struct MetalBackend::Impl {
     id<MTLBuffer> newBuffer(uint64_t bytes, BufferStorage storage,
                             NSString *label);
 
+    // One small Shared span arena, taken from the backend's size-class pool
+    // when a detached span left one there. MetalEncode.mm defines it.
+    std::shared_ptr<MetalAllocation>
+    allocateSpanBuffer(uint64_t bytes, NSString *label);
+
     // allocateBuffer/restoreMemory's allocation path: identical to
     // newBuffer() while RICHENGINE_HEAP_ARENA is off; with it on, buffers
     // in the eligible size range are suballocated from a placement heap
@@ -1327,6 +1458,11 @@ struct MetalBackend::Impl {
     // cannot fail — heaps are created lazily inside allocate() — so a
     // non-null entry always serves or falls back per allocation.
     std::shared_ptr<HeapArena> heapArenas[3];
+
+    // Backend-local free lists for detached span arenas. Allocations hold it
+    // too, so one that outlives the backend can still release normally.
+    std::shared_ptr<SpanBufferPool> spanBufferPool =
+        std::make_shared<SpanBufferPool>();
 
 
     // The base allocation of a buffer, which must be a whole buffer of this

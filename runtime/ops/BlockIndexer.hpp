@@ -98,6 +98,24 @@ struct BlockIndexer final {
   // before them.
   static void addPending(metal::CommandGraph &graph, metal::MetalBuffer keys, metal::MetalBuffer pendingIn,
                          metal::MetalBuffer pendingOut, uint32_t firstPosition, uint32_t retained);
+  // Tree verify: pool each block a row's path completes into that row's
+  // temporary block key rather than into the index. `treeNodes` is the
+  // selector's lane-major comb table and `treeMasks` the input pass's
+  // ancestor bitmasks (both RICHENGINE_TREE_VERIFY_NODES a lane); `rows.rows`
+  // is that same lane stride and `firstPositions` the lanes' anchors.
+  static void addTreePool(metal::CommandGraph &graph, const IndexerBlocks &blocks,
+                          metal::MetalBuffer treeNodes, metal::MetalBuffer treeMasks,
+                          metal::MetalBuffer blockKeys, const NormWeights &keyNorm,
+                          metal::MetalBuffer inverseFrequencies, float ropeScale,
+                          const IndexerRows &rows);
+  // Tree verify: score history blocks from the index and step-local blocks
+  // from addTreePool's keys, emit each row's sparse block bitmap, and emit
+  // the per-row scratch-slot masks the sparse tree attention reads.
+  static void addTreeSelect(metal::CommandGraph &graph, metal::MetalBuffer queries,
+                            metal::MetalBuffer blockKeys, metal::MetalBuffer treeNodes,
+                            metal::MetalBuffer treeMasks, metal::MetalBuffer scores,
+                            metal::MetalBuffer mask, metal::MetalBuffer rowMasks,
+                            const IndexerRows &rows);
   // Each verify lane's pending keys of each of `layers` layers after the rows
   // it retained (`retained`, a count per lane the GPU wrote), from the step's
   // keys of every layer (`layerRows` rows apart, each lane's `laneRows` rows
@@ -108,6 +126,19 @@ struct BlockIndexer final {
                         uint32_t laneRows, std::span<const uint32_t> firstPositions, metal::MetalBuffer retained,
                         std::span<const metal::MetalBuffer> pendingIn,
                         std::span<const metal::MetalBuffer> pendingOut);
+  // The tree commit: write the retained path's completed block keys into the
+  // lane's index, then roll its pending keys forward along that path.
+  // `retainedPath` is decode_accept_tree's lane-major row table.
+  static void addTreeCommit(metal::CommandGraph &graph, metal::MetalBuffer keys,
+                            metal::MetalBuffer blockKeys, uint32_t layers,
+                            uint32_t layerRows, uint32_t laneRows,
+                            std::span<const uint32_t> firstPositions,
+                            metal::MetalBuffer retainedPath,
+                            metal::MetalBuffer retained,
+                            std::span<const metal::MetalBuffer> pendingIn,
+                            std::span<const metal::MetalBuffer> pendingOut,
+                            std::span<const metal::MetalBuffer> indexTables,
+                            uint32_t indexLayerBytes);
 };
 
 } // namespace richengine::ops

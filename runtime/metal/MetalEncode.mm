@@ -5,7 +5,7 @@
 #include "AwakeClock.hpp"
 #include "CommandWatchdog.hpp"
 #include "Tuning.hpp"
-#include "model/ModelPolicy.hpp"
+#include "ModelPolicy.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/GpuDispatch.h"
 #include "Residency.hpp"
@@ -31,7 +31,7 @@ bool gpuTimeStatsEnabled() {
 }
 uint64_t gpuStatsNowUs() {
   return uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-      std::chrono::steady_clock::now().time_since_epoch()).count());
+      richengine::AwakeClock::now().time_since_epoch()).count());
 }
 void gpuStatsRecord(id<MTLCommandBuffer> completed) {
   if (!gpuTimeStatsEnabled()) return;
@@ -119,6 +119,11 @@ void recordOpTiming(const std::string &name, double gpuSeconds) {
   opTimingTable().seconds[name].second += 1;
 }
 
+void resetOpTimings() {
+  std::lock_guard lock(opTimingTable().mutex);
+  opTimingTable().seconds.clear();
+}
+
 void dumpOpTimings() {
   auto &table = opTimingTable();
   std::vector<std::pair<std::string, double>> rows;
@@ -201,6 +206,8 @@ uint32_t cooperativeTensorThreads(std::string_view entry) noexcept {
         return 256;
     }
     if (entry.starts_with("moe_route_scores_q8_")) return 256;
+    if (entry.starts_with("gguf_decode_q40i4_") || entry.starts_with("gguf_decode_oqi4_") ||
+        entry.starts_with("gguf_decode_oqi4n128_")) return 128;
     if (entry.starts_with("gguf_decode_") &&
         !entry.starts_with("gguf_decode_r_") &&
         !entry.starts_with("gguf_decode_sg_")) {
@@ -1045,6 +1052,35 @@ MetalBackend::Impl::spanBarrierPlan(std::span<const ComputeDispatch> run) {
         return span;
     }
 
+// Allocates one of the small span arenas through the backend's size-class
+// pool. The logical allocation length remains the span's exact byte count;
+// only the backing MTLBuffer is class-sized, matching the whole pages Metal
+// already allocates. Reuse is safe at this point because a buffer enters the
+// pool only from MetalAllocation::detach — after cache eviction, prepared
+// commands, replay plans and tickets have all released it.
+std::shared_ptr<MetalAllocation>
+MetalBackend::Impl::allocateSpanBuffer(uint64_t bytes, NSString *label) {
+    auto allocation = std::make_shared<MetalAllocation>();
+    allocation->accounting = accounting;
+    allocation->length = bytes;
+    allocation->storage = BufferStorage::Shared;
+    allocation->label = label;
+    allocation->residency = residency;
+    static const bool poolEnabled = envFlag("RICHENGINE_METAL_SPAN_POOL");
+    if (poolEnabled) allocation->spanPool = spanBufferPool;
+    uint64_t backingBytes = 0;
+    id<MTLBuffer> backing =
+        poolEnabled ? spanBufferPool->take(bytes, backingBytes) : nil;
+    if (!backing) {
+        backing = newBuffer(backingBytes ? backingBytes : bytes,
+                            BufferStorage::Shared, label);
+    } else {
+        backing.label = label;
+    }
+    allocation->attach(backing);
+    return allocation;
+}
+
 // Builds one bank: its parameter arena, staged from the run's payloads, and
 // the indirect command buffer whose commands bind that arena's address. The
 // run's payloads are the ones the snapshot was validated against (identical
@@ -1054,16 +1090,8 @@ void MetalBackend::Impl::encodeBank(const BakedSpan &span, uint32_t bank,
                                     std::span<const ComputeDispatch> run) {
     if (span.icb[bank]) return;
     if (span.paramsBytes && !span.paramsAllocation[bank]) {
-        auto allocation = std::make_shared<MetalAllocation>();
-        allocation->accounting = accounting;
-        allocation->length = span.paramsBytes;
-        allocation->storage = BufferStorage::Shared;
-        allocation->label = @"baked-span-params";
-        allocation->residency = residency;
-        allocation->attach(
-            newBuffer(span.paramsBytes, BufferStorage::Shared,
-                      allocation->label));
-        span.paramsAllocation[bank] = std::move(allocation);
+        span.paramsAllocation[bank] =
+            allocateSpanBuffer(span.paramsBytes, @"baked-span-params");
     }
     id<MTLBuffer> params = span.paramsAllocation[bank]
                                ? span.paramsAllocation[bank]->buffer
@@ -1324,14 +1352,7 @@ void MetalBackend::Impl::encodeBank(const BakedSpan &span, uint32_t bank,
     void MetalBackend::Impl::encodeGpuBank(const GpuSpan &span, uint32_t bank) {
         if (span.icb[bank]) return;
         const auto allocate = [&](uint64_t bytes, NSString *label) {
-            auto allocation = std::make_shared<MetalAllocation>();
-            allocation->accounting = accounting;
-            allocation->length = bytes;
-            allocation->storage = BufferStorage::Shared;
-            allocation->label = label;
-            allocation->residency = residency;
-            allocation->attach(newBuffer(bytes, BufferStorage::Shared, label));
-            return allocation;
+            return allocateSpanBuffer(bytes, label);
         };
         MTLIndirectCommandBufferDescriptor *descriptor =
             [MTLIndirectCommandBufferDescriptor new];
@@ -1360,6 +1381,11 @@ void MetalBackend::Impl::encodeBank(const BakedSpan &span, uint32_t bank,
             [encodeFunction newArgumentEncoderWithBufferIndex:0];
         span.argsAllocation[bank] =
             allocate(argEncoder.encodedLength, @"gpu-span-args");
+        // Reused pool memory can otherwise carry parameter bytes into unset
+        // pipeline-table slots. Null the whole argument encoding before the
+        // entries this span uses are written.
+        std::memset(span.argsAllocation[bank]->buffer.contents, 0,
+                    argEncoder.encodedLength);
         [argEncoder setArgumentBuffer:span.argsAllocation[bank]->buffer
                                offset:0];
         [argEncoder setIndirectCommandBuffer:span.icb[bank] atIndex:0];
@@ -2053,6 +2079,21 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
         return queue;
     }
 
+    // The serial runner of every host step. Host work is often on the GPU's
+    // critical path, so it takes the same elevated QoS as the shared-event
+    // listener rather than waiting behind ordinary server work.
+    dispatch_queue_t hostStepQueue() {
+        dispatch_queue_attr_t attributes =
+            dispatch_queue_attr_make_with_autorelease_frequency(
+                DISPATCH_QUEUE_SERIAL,
+                DISPATCH_AUTORELEASE_FREQUENCY_WORK_ITEM);
+        attributes = dispatch_queue_attr_make_with_qos_class(
+            attributes, QOS_CLASS_USER_INITIATED, 0);
+        static dispatch_queue_t queue = dispatch_queue_create(
+            "richengine.metal.host-steps", attributes);
+        return queue;
+    }
+
     std::shared_ptr<CommandReplay>
     MetalBackend::Impl::makeReplayPlan(id<MTLCommandQueue> queue,
                    const std::shared_ptr<Residency> &residency,
@@ -2136,12 +2177,13 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             // GPU family.) Buffers commit eagerly: the queue caps
             // outstanding uncommitted buffers well below a command's
             // dispatch count.
-            const bool opTimings = request.opTimings;
-            // Measurement experiment: encodeSignalEvent already executes after
-            // the preceding work at its own point in the command buffer, so a
-            // signal need not fracture a long decode graph into dozens of tiny
-            // serial queue submissions. Keep the legacy split as the default
-            // until the streamed-expert measurements prove the inline form.
+            const bool opTimings =
+                request.opTimings && !hasHostSteps(request.events);
+            // RICHENGINE_METAL_INLINE_EVENT_SIGNALS keeps signal encoding
+            // inline instead of splitting the command at every signal. The
+            // inline mode is a diagnostic: measured qwen4exp decode regressed
+            // with it, because the larger command pieces delay later event
+            // dependencies more than the split submissions cost.
             const bool inlineEventSignals =
                 envFlag("RICHENGINE_METAL_INLINE_EVENT_SIGNALS") && !opTimings;
             // The request's pieces under their first-encode names: the same
@@ -2169,6 +2211,14 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             size_t segmentFirst = 0;
             uint32_t segmentWaits = 0;
             std::string segmentAfter = "start";
+            // finishSegment's pieces not yet committed through the ordered
+            // submission gate. A host boundary commits them early so its CPU
+            // callback can run while the suffix is still encoding.
+            std::vector<id<MTLCommandBuffer>> pendingLeading;
+            // Shared events are one-shot implementation details of the host
+            // boundaries. The final completion handler retains this array
+            // until every piece of the command is done.
+            NSMutableArray *hostEvents = [NSMutableArray array];
             const auto finishSegment = [&](size_t encoded,
                                            std::string_view endReason) {
                 if (gpuTimeline) {
@@ -2197,6 +2247,7 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                     [command commit];
                 } else {
                     leading.push_back(command);
+                    pendingLeading.push_back(command);
                 }
                 command = [request.queue commandBuffer];
                 if (!command) {
@@ -2209,6 +2260,114 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                         [encoder endEncoding];
                         encoder = nil;
                     }
+                    if (step->kind == EventStep::Kind::Host) {
+                        // The host may read every byte the earlier GPU work
+                        // wrote, so the boundary is a hard command split.
+                        // Commit the prefix now, then let the submission
+                        // thread encode the suffix while the CPU staging runs
+                        // asynchronously behind the release event.
+                        finishSegment(encoded, "host");
+                        id<MTLSharedEvent> release =
+                            [request.queue.device newSharedEvent];
+                        if (!release)
+                            failBeforeCommit(
+                                "unable to create Metal host-step event");
+                        [hostEvents addObject:release];
+                        std::function<void()> work = step->work;
+                        std::function<void()> then = step->then;
+                        std::function<void(const HostStepTiming &)> timed =
+                            step->timed;
+                        struct Latch {
+                            std::atomic<size_t> remaining;
+                            std::atomic<bool> failed{false};
+                        };
+                        auto latch = std::make_shared<Latch>();
+                        latch->remaining.store(pendingLeading.size(),
+                                               std::memory_order_relaxed);
+                        // Blocks nested in this reference-capturing lambda
+                        // inherit the reference: capturing encodeSubmission's
+                        // strongTicket directly would leave their asynchronous
+                        // continuations reading a dead stack slot. The
+                        // lambda-local copy is captured by value.
+                        const std::shared_ptr<CommandTicket::State> ticket =
+                            strongTicket;
+                        // Pieces of one logical command may complete through
+                        // independent driver callbacks. The host boundary
+                        // logically depends on all of them, not only on the
+                        // last-encoded piece.
+                        for (id<MTLCommandBuffer> piece : pendingLeading) {
+                            [piece addCompletedHandler:^(
+                                id<MTLCommandBuffer> finished) {
+                                if (finished.status !=
+                                    MTLCommandBufferStatusCompleted)
+                                    latch->failed.store(
+                                        true, std::memory_order_release);
+                                if (latch->remaining.fetch_sub(
+                                        1, std::memory_order_acq_rel) != 1)
+                                    return;
+                                dispatch_async(hostStepQueue(), ^{
+                                    const auto started = AwakeClock::now();
+                                    HostStepTiming timing;
+                                    std::string failure;
+                                    if (!latch->failed.load(
+                                            std::memory_order_acquire)) {
+                                        try {
+                                            work();
+                                        } catch (const std::exception &error) {
+                                            failure = std::string(
+                                                "Metal host step failed: ") +
+                                                      error.what();
+                                        } catch (...) {
+                                            failure =
+                                                "Metal host step failed";
+                                        }
+                                    }
+                                    timing.workSeconds =
+                                        std::chrono::duration<double>(
+                                            AwakeClock::now() - started)
+                                            .count();
+                                    ticket->recordHostStep(
+                                        timing.workSeconds,
+                                        std::move(failure));
+                                    // The shared-event write is the release
+                                    // that publishes the host writes to the
+                                    // waiting GPU command.
+                                    std::atomic_thread_fence(
+                                        std::memory_order_release);
+                                    release.signaledValue = 1;
+                                    if (timed) {
+                                        try {
+                                            timed(timing);
+                                        } catch (...) {
+                                            ticket->backend->markUnhealthy(
+                                                "Metal host-step timing callback "
+                                                "threw an exception");
+                                        }
+                                    }
+                                    if (then) {
+                                        try {
+                                            then();
+                                        } catch (...) {
+                                            ticket->backend->markUnhealthy(
+                                                "Metal host-step continuation "
+                                                "threw an exception");
+                                        }
+                                    }
+                                });
+                            }];
+                        }
+                        // A host boundary is the first commit of this
+                        // logical command. Mark the residency set now; the
+                        // final commit's use() would otherwise come after
+                        // the prefix had already reached the queue.
+                        request.residency->use();
+                        request.asyncState->commitHostPieces(
+                            ticketState->sequence, pendingLeading);
+                        pendingLeading.clear();
+                        [command encodeWaitForEvent:release value:1];
+                        ++segmentWaits;
+                        continue;
+                    }
                     id<MTLSharedEvent> event =
                         (__bridge id<MTLSharedEvent>)step->event.nativeHandle();
                     if (step->kind == EventStep::Kind::Wait) {
@@ -2218,7 +2377,18 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                         // of hiding it inside one buffer span. Production
                         // encoding is unchanged unless both timeline flags are
                         // explicitly set.
-                        if (splitWaitsForTimeline && segmentFirst != encoded)
+                        // Event waits otherwise sit inside the same command as
+                        // the work that leads into them. That defeats the
+                        // qwen4exp staging spin: the command cannot reach the
+                        // spin until the wait is already satisfied. Splitting
+                        // before waits lets the trailing spin keep the GPU
+                        // clocked through the host callback/publication gap.
+                        // Fragmentation costs real time, so production use
+                        // remains an explicit A/B gate here.
+                        static const bool splitWaitsForSpin =
+                            envFlag("RICHENGINE_METAL_SPLIT_WAITS");
+                        if ((splitWaitsForTimeline || splitWaitsForSpin) &&
+                            segmentFirst != encoded)
                             finishSegment(encoded, "before-wait");
                         [command encodeWaitForEvent:event value:step->value];
                         ++segmentWaits;
@@ -2472,6 +2642,7 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             static const bool completionTrace = envFlag("RICHENGINE_METAL_COMPLETION_TRACE");
             const uint64_t traceSequence = ticketState->sequence;
             [command addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                (void)hostEvents;
                 if (completionTrace)
                     fprintf(stderr, "metal-complete seq=%llu status=%s\n",
                             static_cast<unsigned long long>(traceSequence),
@@ -2494,10 +2665,11 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             // held back; a first commit takes its place in order.
             if (request.replay) {
                 request.asyncState->commitReplay(ticketState->sequence,
-                                               leading, command, recovered);
+                                               pendingLeading, command,
+                                               recovered);
             } else {
                 request.asyncState->commitSubmission(ticketState->sequence,
-                                                     leading, command,
+                                                     pendingLeading, command,
                                                      recovered);
             }
         }
@@ -3056,9 +3228,16 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                     }
                     [command endCommandBuffer];
                     MTL4CommitOptions *options = [MTL4CommitOptions new];
+                    // A block nested in this reference-capturing lambda
+                    // inherits the reference: capturing commit4's split4
+                    // directly would leave the feedback handler reading a
+                    // dead stack slot after commit4 returns (the
+                    // com.Metal4.CompletionQueue SIGSEGV). The lambda-local
+                    // copy is captured by value and retains the record.
+                    const std::shared_ptr<SplitFeedback4> recorded = split4;
                     [options addFeedbackHandler:
                         ^(id<MTL4CommitFeedback> feedback) {
-                            split4->record(feedback);
+                            recorded->record(feedback);
                             if (feedback.error)
                                 for (const auto &[event, value] : covered)
                                     event.signal(value);
@@ -3296,6 +3475,32 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                 {item.source->pipelineName, timing.gpuSeconds});
             total.gpuSeconds += timing.gpuSeconds;
             total.wallSeconds += timing.wallSeconds;
+
+            static const uint32_t warmReplays = [] {
+                const char *value = std::getenv("RICHENGINE_PROFILE_WARM_REPLAYS");
+                const int parsed = value && *value ? std::atoi(value) : 1;
+                return parsed > 1 ? static_cast<uint32_t>(parsed) : 1u;
+            }();
+            static const std::string warmPattern = [] {
+                const char *value = std::getenv("RICHENGINE_PROFILE_WARM_PATTERN");
+                return value && *value
+                           ? std::string(value)
+                           : std::string("moe_expert_gguf_streamed_indexed");
+            }();
+            if (warmReplays > 1 && !warmPattern.empty() &&
+                item.source->pipelineName.find(warmPattern) != std::string::npos) {
+                const uint32_t samples = warmReplays - 1;
+                double warmSeconds = 0.0;
+                for (uint32_t replay = 0; replay < samples; ++replay) {
+                    warmSeconds += commit({&item, 1}, {},
+                                          prepared.retainedAllocations, {})
+                                       .wait()
+                                       .gpuSeconds;
+                }
+                dispatchProfile.push_back(
+                    {item.source->pipelineName + "#warmmean",
+                     warmSeconds / samples});
+            }
         }
         auto ticketState = std::make_shared<CommandTicket::State>();
         ticketState->backend = asyncState;
@@ -3336,6 +3541,9 @@ CommandTicket MetalBackend::submitCommandAsync(const Command &command,
     // Always present, whatever this translation unit's instrumentation flag:
     // submitProfiled is only reachable in objects that carry it.
     if (impl_->dispatchProfiling) {
+        if (hasHostSteps(command.events))
+            throw MetalBackendError(
+                "dispatch profiling does not support host steps");
         return impl_->submitProfiled(command, std::move(completion));
     }
     checkEvents(command.events, command.dispatches.size());
@@ -3348,7 +3556,8 @@ CommandTicket MetalBackend::submitCommandAsync(const Command &command,
     // commit4 event split misattributed GPU timing and regressed prefix-hit
     // prefill output and wall time once. RICHENGINE_MTL4_EVENTS is the A/B
     // switch that re-enables it.
-    if (impl_->useMtl4() && (command.events.empty() || tuning().mtl4Events)) {
+    if (impl_->useMtl4() && !hasHostSteps(command.events) &&
+        (command.events.empty() || tuning().mtl4Events)) {
         auto ticket = impl_->commit4(prepared.dispatches, prepared.barrierPlan,
                                      command.events,
                                      std::move(prepared.retainedAllocations),

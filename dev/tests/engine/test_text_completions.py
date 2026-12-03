@@ -444,6 +444,7 @@ class TextCompletionLifecycleTests(unittest.TestCase):
                     {
                         "message": "broken",
                         "type": "server_error",
+                        "param": None,
                         "code": "runtime_error",
                     },
                 )

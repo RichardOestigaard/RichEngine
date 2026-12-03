@@ -30,16 +30,42 @@ std::string MemoryStatusReporter::update(const ResourceWaitSnapshot &wait,
   return out.str();
 }
 
-bool MemoryControl::run(MemoryPressure pressure) {
-  loop_.releaseIdleWeights();
+MemoryControl::Observation MemoryControl::sample(MemoryPressure pressure) {
   governor_.setPressure(pressure);
-  const double now = loop_.monotonicMilliseconds();
+  Observation observation;
+  observation.nowMilliseconds = loop_.monotonicMilliseconds();
   static_cast<void>(backend_.refreshMemoryStats());
-  const MemoryGovernorSnapshot memory = governor_.snapshot();
-  const ResourceWaitSnapshot wait = loop_.resourceWaitSnapshot();
-  const std::string diagnostic = reporter_.update(wait, memory.hostGrowthAllowed);
+  observation.memory = governor_.snapshot();
+  const MemoryGovernorSnapshot &memory = observation.memory;
+  const double now = observation.nowMilliseconds;
+  // The pressure listener follows the governor's effective pressure, which
+  // already combines the system pressure level with host-headroom
+  // hysteresis. The explicit reserve check keeps the validated detection
+  // rule visible even if that effective policy changes. What listens adds
+  // its own dwell, so a one-sample flap cannot reshape decode.
+  const bool hostBelowReserve =
+      memory.hostMeasurementValid &&
+      memory.hostAvailableBytes <= memory.hostReserveBytes;
+  if (pressureListener_)
+    pressureListener_(memory.pressure != MemoryPressure::Normal || hostBelowReserve,
+                      hostBelowReserve, memory.hostHeadroomBytes,
+                      memory.pressure, now);
+  observation.wait = loop_.resourceWaitSnapshot();
+  const std::string diagnostic =
+      reporter_.update(observation.wait, memory.hostGrowthAllowed);
   if (!diagnostic.empty())
     writeStderrLine(diagnostic);
+  return observation;
+}
+
+bool MemoryControl::run(MemoryPressure pressure) {
+  loop_.releaseIdleWeights();
+  const Observation observation = sample(pressure);
+  if (loop_.commandInFlight())
+    return false;
+  const MemoryGovernorSnapshot &memory = observation.memory;
+  const ResourceWaitSnapshot &wait = observation.wait;
+  const double now = observation.nowMilliseconds;
   // Requests held back by a refusal wait for memory too, the refused one
   // included while a pass defers it.
   const bool requestWaiting =

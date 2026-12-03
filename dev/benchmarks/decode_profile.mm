@@ -9,8 +9,8 @@
 // the gap between the sum of parts and the fused command shows how much a
 // cycle pays in dispatch boundaries rather than kernel work.
 
-#include "engine/wire/Types.hpp"
-#include "engine/AneFfnStartup.hpp"
+#include "engine/Types.hpp"
+#include "assembly/AneFfnStartup.hpp"
 #include "engine/RuntimeResources.hpp"
 #include "engine/memory/MemoryPlan.hpp"
 #include "model/Runtime.hpp"
@@ -151,6 +151,9 @@ struct Lane final {
   // The pages never change, so the page table keeps its first revision.
   uint64_t pageTableRevision = 1;
   std::vector<uint32_t> emitted;
+  // The exact prompt plus generated tokens, as the engine's lanes hand the
+  // runtime. qwen4exp's PLE verify hash reads this prefix.
+  std::vector<uint32_t> exactTokens;
 };
 
 void beginLane(model::Runtime &executor, Lane &lane,
@@ -159,6 +162,7 @@ void beginLane(model::Runtime &executor, Lane &lane,
   request.id = lane.id;
   request.prompt.assign(prompt.begin(), prompt.end());
   request.maxNewTokens = 256;
+  lane.exactTokens.assign(prompt.begin(), prompt.end());
   executor.beginColdRequest(request.modelView(), lane.stateLane);
 }
 
@@ -172,7 +176,8 @@ uint32_t prefillChunk(model::Runtime &executor, Lane &lane,
                       .logicalPosition = offset,
                       .tokenCount = count,
                       .pageTable = lane.pages,
-                      .pageTableRevision = lane.pageTableRevision};
+                      .pageTableRevision = lane.pageTableRevision,
+                      .requestTokens = prompt};
   item.inputTokens = prompt.subspan(offset, count);
   auto results =
       executor.prefill(plan, std::span<const ModelBatchItem>(&item, 1));
@@ -218,7 +223,8 @@ CycleTiming decodeCycle(metal::MetalBackend &backend,
                                    .logicalPosition = lane.position,
                                    .tokenCount = 0,
                                    .pageTable = lane.pages,
-                                   .pageTableRevision = lane.pageTableRevision});
+                                   .pageTableRevision = lane.pageTableRevision,
+                                   .requestTokens = lane.exactTokens});
   }
   auto results = executor.decode(plan, items);
   if (results.size() != lanes.size())
@@ -236,6 +242,9 @@ CycleTiming decodeCycle(metal::MetalBackend &backend,
     lanes[index].emitted.insert(lanes[index].emitted.end(),
                                 results[index].outputTokens.begin(),
                                 results[index].outputTokens.end());
+    lanes[index].exactTokens.insert(lanes[index].exactTokens.end(),
+                                    results[index].outputTokens.begin(),
+                                    results[index].outputTokens.end());
   }
   const auto finished = std::chrono::steady_clock::now();
   return {executor.telemetry().lastDecodeGpuSeconds,
@@ -495,7 +504,7 @@ int main(int argc, char **argv) {
       std::array<Lane, 4> lanes;
       for (uint32_t index = 0; index < maxWidth; ++index) {
         lanes[index] = {index + 1, index, 0,
-                        pageRange(index * pagesPerLane, pagesPerLane), 1, {}};
+                        pageRange(index * pagesPerLane, pagesPerLane), 1, {}, {}};
       }
       // Warm prefill and B1 decode with real work before measuring.
       admission(0);
@@ -599,7 +608,7 @@ int main(int argc, char **argv) {
         uint64_t mixedRequestId = 100;
         auto freshPrefillLane = [&]() {
           Lane lane{mixedRequestId++, 3, 0,
-                    pageRange(3 * pagesPerLane, pagesPerLane), 1, {}};
+                    pageRange(3 * pagesPerLane, pagesPerLane), 1, {}, {}};
           beginLane(executor, lane, mixedPrompt);
           return lane;
         };

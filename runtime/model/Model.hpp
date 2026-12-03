@@ -143,7 +143,20 @@ struct ModelRequest final {
   // log-mel payload, concatenated in span order; both empty without audio.
   std::span<const struct AudioSpan> audio{};
   std::span<const uint8_t> audioMel{};
+  // Original prompt positions for sparse prefill; empty for exact prefill.
+  std::span<const uint32_t> sparsePositions{};
 };
+
+// Maps a compact KV index to the original text position a sparse-prefill
+// request rotates it with. Exact requests use the identity mapping.
+[[nodiscard]] inline uint64_t
+ropePositionForSparsePositions(std::span<const uint32_t> sparsePositions,
+                               uint64_t logical) noexcept {
+  if (sparsePositions.empty()) return logical;
+  if (logical < sparsePositions.size()) return sparsePositions[logical];
+  return logical +
+         (uint64_t{sparsePositions.back()} + 1 - sparsePositions.size());
+}
 
 // One image in the prompt: the run of placeholder tokens it occupies (one per
 // merged 2x2 patch group, row-major over the merged grid), the patch grid of
@@ -380,6 +393,10 @@ struct ModelBatchItem final {
   // whole list per lane. Empty span means no pages.
   std::span<const uint32_t> pageTable{};
   std::shared_ptr<const std::vector<uint32_t>> pageTableOwner;
+  // Parallel sliding-window units in the packed-window prototype. Empty for
+  // linear storage; when present, one entry per logical KV block.
+  std::span<const uint32_t> windowPageTable{};
+  std::shared_ptr<const std::vector<uint32_t>> windowPageTableOwner;
   // pageTableRevision names the page list and is nonzero; the list equals
   // the one at revision - 1 below pageTableFirstChanged.
   uint64_t pageTableRevision = 0;
@@ -614,6 +631,9 @@ struct ModelTelemetry final {
   uint64_t gpuPredraftsAdopted = 0;
   uint64_t gpuPredraftsRejected = 0;
   uint64_t gpuPredraftsSuppressed = 0;
+  uint64_t aneDsparkBatches = 0;
+  uint64_t aneDsparkFallbacks = 0;
+  uint64_t aneDsparkFailures = 0;
   uint64_t ngramEvaluations = 0;
   uint64_t ngramSkippedGpuPredraft = 0;
   uint64_t ngramPredraftedBatches = 0;

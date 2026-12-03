@@ -43,14 +43,14 @@ public:
     return pageCount_;
   }
   [[nodiscard]] uint64_t bytesPerPage() const noexcept override {
-    return layout_.bytesPerModelPage();
+    return layout_.storageBytesPerPage();
   }
   [[nodiscard]] Layout layout() const noexcept { return layout_; }
   [[nodiscard]] uint32_t extentPages() const noexcept override {
     return extentPages_;
   }
   [[nodiscard]] uint64_t extentBytes() const noexcept {
-    return uint64_t{extentPages_} * layout_.bytesPerModelPage();
+    return uint64_t{extentPages_} * layout_.storageBytesPerPage();
   }
   // The bytes of the extents that hold memory now: a measurement of the
   // buffers, which KvPool's record of its extents must match.
@@ -107,7 +107,9 @@ private:
   [[nodiscard]] RichKvPage entry(uint32_t page) const;
   // Where an extent's index plane starts in its buffer.
   [[nodiscard]] uint64_t indexPlaneOffset() const noexcept {
-    return uint64_t{extentPages_} * layout_.kvBytesPerModelPage();
+    return uint64_t{extentPages_} *
+           (layout_.windowedLayers ? layout_.storageBytesPerPage()
+                                   : layout_.kvBytesPerModelPage());
   }
 
   metal::MetalBackend &backend_;

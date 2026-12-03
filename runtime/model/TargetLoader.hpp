@@ -317,8 +317,13 @@ loadTargetWeights(metal::MetalBackend &backend, const TargetLayout &layout, cons
   requireTargetLayout(layout);
   if (const auto *gguf = std::get_if<std::reference_wrapper<GgufTargetLoader>>(&files))
     return readTargetModelWeights(backend, layout, gguf->get(), BlockTargetFormat{}, readMixer, readFfn);
-  if (const auto *mlx = std::get_if<std::reference_wrapper<AffineTargetLoader>>(&files))
+  if (const auto *mlx = std::get_if<std::reference_wrapper<AffineTargetLoader>>(&files)) {
+    // The loader owns the layout decision: block conversion happens once in
+    // its image plan, and every architecture's reader then sees AF4 segments.
+    if (mlx->get().prefersBlockWeights())
+      return readTargetModelWeights(backend, layout, mlx->get(), AffineBlockTargetFormat{}, readMixer, readFfn);
     return readTargetModelWeights(backend, layout, mlx->get(), AffineTargetFormat{}, readMixer, readFfn);
+  }
   if (const auto *oq = std::get_if<std::reference_wrapper<OqTargetLoader>>(&files))
     return readTargetModelWeights(backend, layout, oq->get(), OqTargetFormat{}, readMixer, readFfn);
   const auto &packed = std::get<PackedTargetFiles>(files);

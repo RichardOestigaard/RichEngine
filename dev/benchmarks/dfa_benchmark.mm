@@ -21,7 +21,7 @@
 
 #include "engine/Engine.hpp"
 #include "engine/Bootstrap.hpp"
-#include "engine/wire/Json.hpp"
+#include "Json.hpp"
 #include "engine/RuntimeResources.hpp"
 #include "model/Runtime.hpp"
 

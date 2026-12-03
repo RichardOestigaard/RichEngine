@@ -2,12 +2,14 @@
 #include "TestModel.hpp"
 #include "ane/ProgramInstrumentation.hpp"
 #include "engine/RuntimeResources.hpp"
+#include "engine/memory/MemoryAudit.hpp"
 #include "engine/memory/MemoryGovernor.hpp"
 #include "engine/memory/MemoryPlan.hpp"
-#include "engine/wire/Types.hpp"
+#include "engine/Types.hpp"
 #include "metal/BackendInstrumentation.hpp"
 #include "model/Runtime.hpp"
 #include "model/CompositeStateStorage.hpp"
+#include "model/VisionAccess.hpp"
 #include "ops/PageStorage.hpp"
 #include "ops/Sampling.hpp"
 #include "ops/Vision.hpp"
@@ -70,9 +72,6 @@ std::string mebibytes(uint64_t bytes) {
                         " for " + need,
                     host.hostAvailableBytes, host.hostReserveBytes);
 }
-
-constexpr uint32_t kVocabulary = 248320;
-constexpr uint32_t kMaskWords = (kVocabulary + 31) / 32;
 
 struct Similarity final {
   double cosine = 0.0;
@@ -234,7 +233,7 @@ ModelStepResult prefillChunk(model::Runtime &executor, uint64_t requestId,
                  .items = {{requestId, tokenCount}},
                  .decodeStage = DecodeStage::Regular};
   ModelBatchItem item =
-      withRevision({requestId, logicalPosition, tokenCount, pageTable});
+      withRevision({.requestId = requestId, .logicalPosition = logicalPosition, .tokenCount = tokenCount, .pageTable = pageTable});
   item.inputTokens = inputTokens;
   auto ticket = executor.submit(
       plan, std::span<const ModelBatchItem>(&item, 1), {});
@@ -271,7 +270,7 @@ ModelStepResult decodeOne(model::Runtime &executor, uint64_t requestId,
   BatchPlan plan{.kind = WorkKind::Decode,
                  .items = {{requestId, 0}},
                  .decodeStage = decodeStage};
-  ModelBatchItem item = withRevision({requestId, logicalPosition, 0, pageTable});
+  ModelBatchItem item = withRevision({.requestId = requestId, .logicalPosition = logicalPosition, .tokenCount = 0, .pageTable = pageTable});
   auto result =
       executor.decode(plan, std::span<const ModelBatchItem>(&item, 1));
   require(result.size() == 1 && result[0].requestId == requestId,
@@ -327,7 +326,7 @@ beginMaskedDecodeOne(model::Runtime &executor, uint64_t requestId,
   BatchPlan plan{.kind = WorkKind::Decode,
                  .items = {{requestId, 0}},
                  .decodeStage = DecodeStage::Regular};
-  const std::array items{withRevision({requestId, logicalPosition, 0, pageTable})};
+  const std::array items{withRevision({.requestId = requestId, .logicalPosition = logicalPosition, .tokenCount = 0, .pageTable = pageTable})};
   return beginMaskedDecode(executor, plan, items);
 }
 
@@ -340,11 +339,13 @@ std::vector<uint32_t> pageRange(uint32_t first, uint32_t count) {
   return result;
 }
 
-std::vector<uint32_t> singletonMasks(std::span<const uint32_t> tokens) {
-  std::vector<uint32_t> result(uint64_t{tokens.size()} * kMaskWords, 0);
+std::vector<uint32_t> singletonMasks(std::span<const uint32_t> tokens,
+                                     uint32_t vocabulary) {
+  const uint32_t maskWords = model::maskWordsPerToken(vocabulary);
+  std::vector<uint32_t> result(uint64_t{tokens.size()} * maskWords, 0);
   for (uint32_t row = 0; row < tokens.size(); ++row) {
-    require(tokens[row] < kVocabulary, "singleton mask token is invalid");
-    result[uint64_t{row} * kMaskWords + tokens[row] / 32] |=
+    require(tokens[row] < vocabulary, "singleton mask token is invalid");
+    result[uint64_t{row} * maskWords + tokens[row] / 32] |=
         1U << (tokens[row] % 32);
   }
   return result;
@@ -355,21 +356,28 @@ void provideMask(model::Runtime &executor, uint64_t requestId,
                  std::span<const uint32_t> words) {
   const std::optional<std::string> rejected =
       executor.provideMask(requestId, words);
-  require(!rejected, "the runtime rejected a usable token mask: " +
+  require(!rejected, "the runtime rejected a usable token mask on request " +
+                         std::to_string(requestId) + ": " +
                          rejected.value_or(""));
 }
 
 // The convolution and recurrent halves of a GDN cell, which hold BF16 and
-// FP32 values.
+// FP32 values. A half the layout does not keep — the recurrent matrix of a
+// convolution-only (LFM) target, the FIFO of a pure dense one — is no view
+// at all: zero-length views are invalid, so the empty buffer stands for it.
 metal::MetalBuffer convolutionHalf(const metal::MetalBackend &backend,
                                    const model::GdnParityBuffers &gdn,
                                    const model::GdnStateLayout &layout) {
+  if (!layout.convolutionBytes())
+    return {};
   return backend.view(gdn.stateBase, 0, layout.convolutionBytes());
 }
 
 metal::MetalBuffer recurrentHalf(const metal::MetalBackend &backend,
                                  const model::GdnParityBuffers &gdn,
                                  const model::GdnStateLayout &layout) {
+  if (!layout.recurrentBytes())
+    return {};
   return backend.view(gdn.stateBase, layout.convolutionBytes(),
                       layout.recurrentBytes());
 }
@@ -469,11 +477,11 @@ void requireAtomicImageAdmission(model::Runtime &executor,
   {
     const ImageSpan &span = image.images.front();
     const uint64_t attemptBytes =
-        ops::Vision::scratchBytes(model.vision.tensors.layout,
+        model::visionScratchBytes(model.vision,
                                   span.gridHeight * span.gridWidth) +
         span.pixelBytes() +
-        uint64_t{ops::Vision::embeddingRows({span.gridHeight, span.gridWidth})} *
-            model.vision.tensors.layout.outputHiddenSize * sizeof(uint16_t) +
+        uint64_t{model::visionEmbeddingRows(model.vision, {span.gridHeight, span.gridWidth})} *
+            model::visionOutputHiddenSize(model.vision) * sizeof(uint16_t) +
         model.stateLayout().laneBytes();
     fault.remainingBytes = attemptBytes - 1;
     const StateAdmission denied = executor.begin(image.modelView());
@@ -601,9 +609,6 @@ void requireImageRowsAfterReclaim(model::Runtime &executor,
                                   AllocationFault &fault) {
   while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
   }
-  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
-  const uint64_t encodesBefore = executor.telemetry().imageEncodes;
-  const uint64_t reusesBefore = executor.telemetry().imageEmbeddingReuses;
   std::vector<uint32_t> prompt(128);
   for (uint32_t index = 0; index < prompt.size(); ++index)
     prompt[index] = 1 + index;
@@ -613,6 +618,35 @@ void requireImageRowsAfterReclaim(model::Runtime &executor,
   for (size_t index = 0; index < request.imagePixels.size(); ++index)
     request.imagePixels[index] = static_cast<uint8_t>(index * 7 + 3);
   const std::vector<uint32_t> pages = pageRange(120, 4);
+
+  // The first real submissions build the backend's permanent parameter
+  // staging, one submission-parity bank at a time. Exercise the same
+  // straddling-image chunks and reclaim every transient buffer before the
+  // baseline, so that permanent infrastructure is not measured as a leak.
+  {
+    EngineRequest warmup = request;
+    warmup.id = 89;
+    // A distinct digest keeps the warmup's cache entries out of the test.
+    warmup.images.front().digestLo = 149;
+    warmup.images.front().digestHi = 431;
+    const StateAdmission warmupAdmission = executor.begin(warmup.modelView());
+    require(warmupAdmission.granted(), "straddling image warmup was not admitted");
+    executor.setDraftContextPlan(
+        warmup.id, planDraftContext(0, static_cast<uint32_t>(prompt.size()), {}, model::ExecutionLimits::draftContextTokens));
+    prefillChunk(executor, warmup.id, 0,
+                 std::span<const uint32_t>(prompt).first(64), pages);
+    while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
+    }
+    prefillChunk(executor, warmup.id, 64,
+                 std::span<const uint32_t>(prompt).subspan(64), pages);
+    executor.end(warmup.id);
+    while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
+    }
+  }
+
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  const uint64_t encodesBefore = executor.telemetry().imageEncodes;
+  const uint64_t reusesBefore = executor.telemetry().imageEmbeddingReuses;
   const StateAdmission admission = executor.begin(request.modelView());
   require(admission.granted(), "straddling image request was not admitted");
   executor.setDraftContextPlan(
@@ -624,8 +658,8 @@ void requireImageRowsAfterReclaim(model::Runtime &executor,
   while (const uint64_t bytes = executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches))
     reclaimed += bytes;
   const ImageSpan &span = request.images.front();
-  const uint64_t encoderBytes = ops::Vision::scratchBytes(
-      model.vision.tensors.layout, span.gridHeight * span.gridWidth);
+  const uint64_t encoderBytes = model::visionScratchBytes(
+      model.vision, span.gridHeight * span.gridWidth);
   require(reclaimed == encoderBytes,
           "encoder whose only image is encoded survived reclaim");
   prefillChunk(executor, request.id, 64,
@@ -679,8 +713,8 @@ void requireImageRowsAfterReclaim(model::Runtime &executor,
   }
   const ImageSpan &miss = mixed.images.back();
   const uint64_t missingImageBytes = miss.pixelBytes() +
-      uint64_t{ops::Vision::embeddingRows({miss.gridHeight, miss.gridWidth})} *
-          model.vision.tensors.layout.outputHiddenSize * sizeof(uint16_t);
+      uint64_t{model::visionEmbeddingRows(model.vision, {miss.gridHeight, miss.gridWidth})} *
+          model::visionOutputHiddenSize(model.vision) * sizeof(uint16_t);
   require(executor.begin(mixed.modelView()).granted() &&
               executor.telemetry().imageEmbeddingReuses == reusedBeforeMixed + 1 &&
               backend.memoryStats().allocatedBytes ==
@@ -700,9 +734,38 @@ void requireImageRowsAfterReclaim(model::Runtime &executor,
 
   while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
   }
-  require(backend.memoryStats().allocatedBytes == originalBytes,
-          "image requests leaked resources");
+  if (backend.memoryStats().allocatedBytes != originalBytes) {
+    std::cerr << "image rows leak delta="
+              << (backend.memoryStats().allocatedBytes - originalBytes)
+              << " bytes\n";
+    require(false, "image requests leaked resources");
+  }
   std::cout << "image_rows_after_reclaim=PASS\n";
+}
+
+// A soundtrack-bearing video starts as audio and image spans in one request.
+// Its lane admission must cover both modalities in one activation; activating
+// once for audio and again for vision is the production double-activation
+// regression this exercises.
+void requireAudioImageAdmission(model::Runtime &executor,
+                                metal::MetalBackend &backend) {
+  while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
+  }
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
+  EngineRequest request = makeRequest(190, {1, 2, 3, 4, 5, 6}, 1);
+  request.images = {{0, 1, 2, 2, 139, 431}};
+  request.imagePixels.resize(request.images.front().pixelBytes());
+  request.audio = {{2, 1, 8, 171, 457}};
+  request.audioMel.resize(request.audio.front().melBytes());
+  const StateAdmission admission = executor.begin(request.modelView());
+  require(admission.granted(),
+          "audio-plus-image request was not admitted");
+  executor.end(request.id);
+  while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
+  }
+  require(backend.memoryStats().allocatedBytes == originalBytes,
+          "audio-plus-image admission leaked resources");
+  std::cout << "audio_image_admission=PASS\n";
 }
 
 void requireRepeatedImagePlacements(model::Runtime &executor,
@@ -711,7 +774,6 @@ void requireRepeatedImagePlacements(model::Runtime &executor,
                                      AllocationFault &fault) {
   while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
   }
-  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
   std::vector<uint32_t> prompt(128);
   for (uint32_t index = 0; index < prompt.size(); ++index)
     prompt[index] = 1 + index;
@@ -720,6 +782,57 @@ void requireRepeatedImagePlacements(model::Runtime &executor,
   request.imagePixels.resize(request.images.front().pixelBytes());
   for (size_t index = 0; index < request.imagePixels.size(); ++index)
     request.imagePixels[index] = static_cast<uint8_t>(index * 11 + 5);
+  const std::vector<uint32_t> pages = pageRange(120, 4);
+  const std::array<uint32_t, 1> checkpoints{64};
+  // Snapshot/restore and checkpointed draft captures build their own small
+  // permanent parameter staging on first use. Exercise the same image
+  // placements, snapshot and restore before the baseline so that permanent
+  // infrastructure is not measured as a leak; the distinct digest keeps the
+  // warmup's cache entries out of the test. Two passes cover both Metal 4
+  // parameter-staging parity banks: each pass uses three prefill submissions,
+  // so one pass alone leaves the next first chunk on the other bank.
+  for (uint64_t iteration = 0; iteration < 2; ++iteration) {
+    const uint64_t warmupId = 83 + iteration * 4;
+    EngineRequest warmup = request;
+    warmup.id = warmupId;
+    warmup.images.front().digestLo = 161;
+    warmup.images.front().digestHi = 441;
+    const auto warmupPixels = warmup.imagePixels;
+    for (uint32_t offset : {80U, 104U}) {
+      ImageSpan repeated = warmup.images.front();
+      repeated.offset = offset;
+      warmup.images.push_back(repeated);
+      warmup.imagePixels.insert(warmup.imagePixels.end(), warmupPixels.begin(),
+                                warmupPixels.end());
+    }
+    require(executor.begin(warmup.modelView()).granted(),
+            "repeated image warmup was not admitted");
+    executor.setDraftContextPlan(
+        warmup.id, planDraftContext(0, prompt.size(), checkpoints,
+                                    model::ExecutionLimits::draftContextTokens));
+    prefillChunk(executor, warmup.id, 0,
+                 std::span<const uint32_t>(prompt).first(64), pages, false);
+    auto warmupCheckpoint = executor.snapshot(warmup.id);
+    require(warmupCheckpoint != nullptr,
+            "repeated image warmup checkpoint allocation failed");
+    prefillChunk(executor, warmup.id, 64,
+                 std::span<const uint32_t>(prompt).subspan(64), pages, true);
+    executor.end(warmup.id);
+    while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
+    }
+    warmup.id = warmupId + 1;
+    const StateAdmission warmupRestore = executor.begin(warmup.modelView());
+    require(warmupRestore.granted(), "repeated image warmup restore was not admitted");
+    restoreActivePrefix(executor, warmup.id, prompt.size(), 64, warmupCheckpoint);
+    prefillChunk(executor, warmup.id, 64,
+                 std::span<const uint32_t>(prompt).subspan(64), pages, false);
+    executor.end(warmup.id);
+    warmupCheckpoint.reset();
+    while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
+    }
+  }
+
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
   require(executor.begin(request.modelView()).granted(),
           "single image allocation fixture was not admitted");
   const uint64_t singleImageBytes =
@@ -747,8 +860,6 @@ void requireRepeatedImagePlacements(model::Runtime &executor,
                   originalBytes + singleImageBytes,
           "repeated placements allocated multiple image buffers");
   const uint32_t lane = *admitted.lane;
-  const std::vector<uint32_t> pages = pageRange(120, 4);
-  const std::array<uint32_t, 1> checkpoints{64};
   executor.setDraftContextPlan(request.id, planDraftContext(0, prompt.size(), checkpoints, model::ExecutionLimits::draftContextTokens));
   const uint64_t encodes = executor.telemetry().imageEncodes;
   prefillChunk(executor, request.id, 0,
@@ -780,20 +891,31 @@ void requireRepeatedImagePlacements(model::Runtime &executor,
   checkpoint.reset();
   while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
   }
-  require(backend.memoryStats().allocatedBytes == originalBytes,
-          "repeated image placements retained resources");
+  if (backend.memoryStats().allocatedBytes != originalBytes) {
+    std::cerr << "repeated placements delta="
+              << (static_cast<int64_t>(backend.memoryStats().allocatedBytes) -
+                  static_cast<int64_t>(originalBytes))
+              << " bytes\n";
+    require(false, "repeated image placements retained resources");
+  }
   std::cout << "repeated_image_placements=PASS\n";
 }
 
-// Fills every byte of a lane's GDN recurrent state, the FP32 half of the cell
-// its next transition reads, with 0xFF: NaN, which the recurrence carries into
-// every row the lane computes. Non-finite KV would not do: the paged-attention
-// tile of some GPU families gives non-finite keys and values zero weight.
-void poisonRecurrentState(const metal::MetalBackend &backend,
-                          const model::CompositeStateStorage &states, uint32_t lane) {
-  const metal::MetalBuffer recurrent =
-      recurrentHalf(backend, states.current(lane), states.layout().target);
-  std::memset(recurrent.contents(), 0xFF, recurrent.sizeBytes());
+// Fills every byte of the mixer state a lane's next transition reads with
+// 0xFF: NaN in FP32 or BF16, which the transition carries into every row the
+// lane computes. GDN keeps that state in its recurrent half; LFM's
+// convolution-only cells keep it in the convolution half. Non-finite KV would
+// not do: the paged-attention tile of some GPU families gives non-finite keys
+// and values zero weight.
+void poisonMixerState(const metal::MetalBackend &backend,
+                      const model::CompositeStateStorage &states, uint32_t lane) {
+  const auto &layout = states.layout().target;
+  metal::MetalBuffer state =
+      recurrentHalf(backend, states.current(lane), layout);
+  if (!state.sizeBytes())
+    state = convolutionHalf(backend, states.current(lane), layout);
+  require(state.sizeBytes() != 0, "non-finite fixture found no mixer state");
+  std::memset(state.contents(), 0xFF, state.sizeBytes());
 }
 
 // Zeroes the pages: a lane computing from a NaN state writes NaN keys and
@@ -816,27 +938,30 @@ void requireNonFiniteRowFailsOnlyItsLane(model::Runtime &executor,
                                          const model::CompositeStateStorage &states,
                                          const metal::MetalBackend &backend,
                                          std::span<const uint32_t> chat,
-                                         std::span<const uint32_t> prompt) {
+                                         std::span<const uint32_t> prompt,
+                                         uint32_t vocabulary) {
   // The chat ends where the assistant starts reasoning, so a greedy lane does
   // not select a stop token there and both decode lanes stay open after
   // prefill. The prefill and constrained lanes fail whatever their tokens.
   const std::vector<uint32_t> prompt40(chat.end() - 40, chat.end());
   const std::vector<uint32_t> prompt80(prompt.begin(), prompt.begin() + 80);
   const std::vector<uint32_t> pagesA{36, 37};
-  const std::vector<uint32_t> pagesB{38, 39};
+  const std::vector<uint32_t> pagesB{38, 39, 40};
   const std::vector<uint32_t> pagesC{124, 125, 126};
-  const auto inVocabulary = [](const ModelStepResult &result) {
+  const auto inVocabulary = [vocabulary](const ModelStepResult &result) {
     return std::all_of(result.outputTokens.begin(), result.outputTokens.end(),
-                       [](uint32_t token) { return token < kVocabulary; });
+                       [vocabulary](uint32_t token) { return token < vocabulary; });
   };
 
-  beginCold(executor, makeRequest(201, prompt40, 16), 0);
-  beginCold(executor, makeRequest(202, prompt40, 16), 1);
+  // Wide drafts can emit sixteen tokens in one cycle; leave budget for the
+  // healthy lane's continuation.
+  beginCold(executor, makeRequest(201, prompt40, 32), 0);
+  beginCold(executor, makeRequest(202, prompt40, 32), 1);
   requireOpen(prefillChunk(executor, 201, 0, prompt40, pagesA),
               "non-finite decode fixture");
   requireOpen(prefillChunk(executor, 202, 0, prompt40, pagesB),
               "non-finite decode fixture");
-  poisonRecurrentState(backend, states, 0);
+  poisonMixerState(backend, states, 0);
   const BatchPlan plan{.kind = WorkKind::Decode,
                        .items = {{201, 0}, {202, 0}},
                        .decodeStage = DecodeStage::Regular};
@@ -859,9 +984,9 @@ void requireNonFiniteRowFailsOnlyItsLane(model::Runtime &executor,
   executor.end(202);
   clearPages(pages, pagesA);
 
-  beginCold(executor, makeRequest(203, prompt80, 16), 0);
+  beginCold(executor, makeRequest(203, prompt80, 32), 0);
   prefillChunk(executor, 203, 0, std::span(prompt80).first(64), pagesC);
-  poisonRecurrentState(backend, states, 0);
+  poisonMixerState(backend, states, 0);
   const ModelStepResult prefilled = prefillChunk(
       executor, 203, 64, std::span(prompt80).subspan(64), pagesC);
   require(!prefilled.failure.empty() && prefilled.outputTokens.empty(),
@@ -869,16 +994,18 @@ void requireNonFiniteRowFailsOnlyItsLane(model::Runtime &executor,
   executor.end(203);
   clearPages(pages, pagesC);
 
-  EngineRequest constrained = makeRequest(204, prompt80, 16);
+  EngineRequest constrained = makeRequest(204, prompt80, 32);
   constrained.constraint = ConstraintMode::TokenMask;
   beginCold(executor, constrained, 0);
   prefillChunk(executor, 204, 0, std::span(prompt80).first(64), pagesC);
-  poisonRecurrentState(backend, states, 0);
+  poisonMixerState(backend, states, 0);
   require(prefillChunk(executor, 204, 64, std::span(prompt80).subspan(64),
                        pagesC)
                   .nextDecodeStage == DecodeStage::ApplyInitialMask,
           "the non-finite constrained fixture did not ask for its first mask");
-  provideMask(executor, 204, std::vector<uint32_t>(kMaskWords, 0xFFFFFFFFU));
+  provideMask(executor, 204,
+              std::vector<uint32_t>(model::maskWordsPerToken(vocabulary),
+                                    0xFFFFFFFFU));
   const ModelStepResult selected =
       decodeOne(executor, 204, 80, pagesC,
                 DecodeStage::ApplyInitialMask);
@@ -909,6 +1036,39 @@ EngineRequest imageRequest(uint64_t id, ImageSpan span) {
 void requireConcurrentRequestsShareOneEncode(model::Runtime &executor,
                                              metal::MetalBackend &backend) {
   while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
+  }
+  // The packed two-lane image prefill grows the Metal 4 parameter staging
+  // bank it first lands on. Run it once on each parity bank before the
+  // baseline, with a distinct digest whose cache entries cannot leak into
+  // the measured requests.
+  for (uint64_t iteration = 0; iteration < 2; ++iteration) {
+    const EngineRequest warmupFirst =
+        imageRequest(85 + iteration * 2, {16, 16, 8, 8, 165, 447});
+    EngineRequest warmupSecond = warmupFirst;
+    warmupSecond.id = warmupFirst.id + 1;
+    require(executor.begin(warmupFirst.modelView()).granted() &&
+                executor.begin(warmupSecond.modelView()).granted(),
+            "shared image warmup was not admitted");
+    BatchPlan warmupPlan{.kind = WorkKind::Prefill,
+                         .decodeStage = DecodeStage::Regular};
+    std::array<ModelBatchItem, 2> warmupItems;
+    const std::array<std::vector<uint32_t>, 2> warmupPages{
+        pageRange(116, 4), pageRange(120, 4)};
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+      const EngineRequest &warmup = lane ? warmupSecond : warmupFirst;
+      executor.setDraftContextPlan(
+          warmup.id, planDraftContext(0, static_cast<uint32_t>(warmup.prompt.size()), {}, model::ExecutionLimits::draftContextTokens));
+      const auto tokens = static_cast<uint32_t>(warmup.prompt.size());
+      warmupPlan.items.push_back({warmup.id, tokens});
+      warmupItems[lane] =
+          withRevision({.requestId = warmup.id, .tokenCount = tokens, .pageTable = warmupPages[lane]});
+      warmupItems[lane].inputTokens = warmup.prompt;
+    }
+    static_cast<void>(executor.prefill(warmupPlan, warmupItems));
+    executor.end(warmupFirst.id);
+    executor.end(warmupSecond.id);
+    while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
+    }
   }
   const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
   const EngineRequest first = imageRequest(110, {16, 16, 8, 8, 167, 449});
@@ -1020,7 +1180,6 @@ void requireCoveredImagesAreNotStaged(model::Runtime &executor,
                                       const model::ModelPackage &model) {
   while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
   }
-  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
   std::vector<uint32_t> prompt(128);
   for (uint32_t index = 0; index < prompt.size(); ++index)
     prompt[index] = 1 + index;
@@ -1030,10 +1189,77 @@ void requireCoveredImagesAreNotStaged(model::Runtime &executor,
   for (size_t index = 0; index < request.imagePixels.size(); ++index)
     request.imagePixels[index] = static_cast<uint8_t>(index * 5 + 1);
   const std::vector<uint32_t> pages = pageRange(120, 4);
+  const std::array<uint32_t, 2> checkpoints{32, 64};
+
+  // Covered-image starts and restores build small permanent parameter
+  // staging on first use. Exercise the whole scenario before the baseline,
+  // with a distinct digest whose cache entries cannot leak into the measured
+  // requests. Two passes cover both Metal 4 staging parity banks: each pass
+  // uses three prefill submissions, so one pass alone leaves the next first
+  // chunk on the other bank.
+  for (uint64_t iteration = 0; iteration < 2; ++iteration) {
+    const uint64_t warmupId = 901 + iteration * 4;
+    EngineRequest warmup = request;
+    warmup.id = warmupId;
+    warmup.images.front().digestLo = 177;
+    warmup.images.front().digestHi = 459;
+    require(executor.begin(warmup.modelView()).granted(),
+            "covered image warmup producer was not admitted");
+    executor.setDraftContextPlan(
+        warmup.id, planDraftContext(0, prompt.size(), checkpoints,
+                                    model::ExecutionLimits::draftContextTokens));
+    prefillChunk(executor, warmup.id, 0,
+                 std::span<const uint32_t>(prompt).first(32), pages);
+    std::shared_ptr<const CompositeState> warmupBeforeImage =
+        executor.snapshot(warmup.id);
+    prefillChunk(executor, warmup.id, 32,
+                 std::span<const uint32_t>(prompt).subspan(32, 32), pages,
+                 false);
+    std::shared_ptr<const CompositeState> warmupPastImage =
+        executor.snapshot(warmup.id);
+    require(warmupBeforeImage && warmupPastImage,
+            "covered image warmup states were not snapshotted");
+    executor.end(warmup.id);
+    while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
+    }
+
+    for (const uint64_t offset : {1U, 2U}) {
+      warmup.id = warmupId + offset;
+      ModelRequest coveredWarmup = warmup.modelView();
+      coveredWarmup.restoredTokens = 64;
+      require(executor.begin(coveredWarmup).granted(),
+              "covered image warmup start was not admitted");
+      if (offset == 1) {
+        bool refused = false;
+        try {
+          static_cast<void>(executor.beginRestore(warmup.id, 32,
+                                                  warmupBeforeImage, true, {}));
+        } catch (const std::invalid_argument &error) {
+          refused = std::string(error.what()) ==
+                    "restore stops before images its activation left out";
+        }
+        require(refused, "a covered image warmup restore was accepted");
+      } else {
+        restoreActivePrefix(executor, warmup.id, prompt.size(), 64,
+                            warmupPastImage);
+        prefillChunk(executor, warmup.id, 64,
+                     std::span<const uint32_t>(prompt).subspan(64), pages,
+                     true);
+      }
+      executor.end(warmup.id);
+      while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
+      }
+    }
+    warmupBeforeImage.reset();
+    warmupPastImage.reset();
+    while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
+    }
+  }
+
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
   // An earlier turn leaves states before the image and past it.
   const StateAdmission producer = executor.begin(request.modelView());
   require(producer.granted(), "covered image producer was not admitted");
-  const std::array<uint32_t, 2> checkpoints{32, 64};
   executor.setDraftContextPlan(request.id, planDraftContext(0, prompt.size(), checkpoints, model::ExecutionLimits::draftContextTokens));
   prefillChunk(executor, request.id, 0, std::span<const uint32_t>(prompt).first(32), pages);
   std::shared_ptr<const CompositeState> beforeImage = executor.snapshot(request.id);
@@ -1083,8 +1309,13 @@ void requireCoveredImagesAreNotStaged(model::Runtime &executor,
   pastImage.reset();
   while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
   }
-  require(backend.memoryStats().allocatedBytes == originalBytes,
-          "covered image starts leaked resources");
+  if (backend.memoryStats().allocatedBytes != originalBytes) {
+    std::cerr << "covered image starts delta="
+              << (static_cast<int64_t>(backend.memoryStats().allocatedBytes) -
+                  static_cast<int64_t>(originalBytes))
+              << " bytes\n";
+    require(false, "covered image starts leaked resources");
+  }
   std::cout << "covered_images_are_not_staged=PASS\n";
 }
 
@@ -1102,8 +1333,8 @@ void requireRefusedStartKeepsItsRows(model::Runtime &executor,
   const uint64_t laneBytes = model.stateLayout().laneBytes();
   const auto imageBytes = [&](const ImageSpan &span) {
     return span.pixelBytes() +
-           uint64_t{ops::Vision::embeddingRows({span.gridHeight, span.gridWidth})} *
-               model.vision.tensors.layout.outputHiddenSize * sizeof(uint16_t);
+           uint64_t{model::visionEmbeddingRows(model.vision, {span.gridHeight, span.gridWidth})} *
+               model::visionOutputHiddenSize(model.vision) * sizeof(uint16_t);
   };
   std::vector<uint32_t> prompt(128);
   for (uint32_t index = 0; index < prompt.size(); ++index)
@@ -1186,10 +1417,9 @@ void requireReclaimTakesOneCacheUnit(model::Runtime &executor,
                                      const model::ModelPackage &model) {
   while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
   }
-  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
   const auto rowBytes = [&](const ImageSpan &span) {
-    return uint64_t{ops::Vision::embeddingRows({span.gridHeight, span.gridWidth})} *
-           model.vision.tensors.layout.outputHiddenSize * sizeof(uint16_t);
+    return uint64_t{model::visionEmbeddingRows(model.vision, {span.gridHeight, span.gridWidth})} *
+           model::visionOutputHiddenSize(model.vision) * sizeof(uint16_t);
   };
   std::vector<uint32_t> prompt(128);
   for (uint32_t index = 0; index < prompt.size(); ++index)
@@ -1200,6 +1430,29 @@ void requireReclaimTakesOneCacheUnit(model::Runtime &executor,
                              request.images[1].pixelBytes());
   for (size_t index = 0; index < request.imagePixels.size(); ++index)
     request.imagePixels[index] = static_cast<uint8_t>(index * 9 + 4);
+
+  // One full-width prefill of this two-image shape builds permanent parameter
+  // staging on first use. Exercise the same admission, prefill and reclaim
+  // path once on each Metal 4 parity bank before the baseline, with distinct
+  // digests whose cache entries cannot leak into the measured request.
+  for (uint64_t iteration = 0; iteration < 2; ++iteration) {
+    EngineRequest warmup = request;
+    warmup.id = 941 + iteration;
+    warmup.images[0].digestLo = 235 + iteration * 4;
+    warmup.images[0].digestHi = 527 + iteration * 4;
+    warmup.images[1].digestLo = 237 + iteration * 4;
+    warmup.images[1].digestHi = 529 + iteration * 4;
+    require(executor.begin(warmup.modelView()).granted(),
+            "cache-unit warmup was not admitted");
+    executor.setDraftContextPlan(
+        warmup.id, planDraftContext(0, prompt.size(), {}, model::ExecutionLimits::draftContextTokens));
+    prefillChunk(executor, warmup.id, 0, warmup.prompt, pageRange(120, 4), false);
+    executor.end(warmup.id);
+    while (executor.reclaimIdleState(false, IdleMemory::BuffersThenCaches)) {
+    }
+  }
+
+  const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
   const StateAdmission admission = executor.begin(request.modelView());
   require(admission.granted(), "two-image request was not admitted");
   executor.setDraftContextPlan(request.id, planDraftContext(0, prompt.size(), {}, model::ExecutionLimits::draftContextTokens));
@@ -1237,7 +1490,7 @@ void requireEncoderFitsItsImages(model::Runtime &executor,
   const uint64_t originalBytes = backend.memoryStats().allocatedBytes;
   const auto scratchBytes = [&](const EngineRequest &request) {
     const ImageSpan &span = request.images.front();
-    return ops::Vision::scratchBytes(model.vision.tensors.layout,
+    return model::visionScratchBytes(model.vision,
                                      span.gridHeight * span.gridWidth);
   };
   const EngineRequest small = imageRequest(123, {16, 16, 8, 8, 223, 503});
@@ -1405,6 +1658,107 @@ void warmupEos(model::RuntimeContext context, model::ModelPackage &package) {
             << " decode_stop=" << decodeStop << '\n';
 }
 
+// The synthetic device of the memory planning checks, shaped like the audit
+// and plan suites' so their numbers stay comparable.
+DeviceCapabilities memoryPlanDevice() {
+  DeviceCapabilities device;
+  device.deviceName = "test";
+  device.appleGpuFamily = 9;
+  device.macosMajor = 27;
+  device.macosMinor = 0;
+  device.physicalMemoryBytes = 32 * kGiB;
+  device.recommendedMaxWorkingSetBytes = 24 * kGiB;
+  device.maxBufferLengthBytes = 16 * kGiB;
+  device.maxThreadgroupMemoryBytes = 32 * 1024;
+  device.maxThreadgroupWidth = 1024;
+  device.hasUnifiedMemory = true;
+  return device;
+}
+
+// A pure dense attention target with a Null draft (Granite) carries no
+// recurrent lane cells and no GPU draft, so its lane state is legitimately
+// zero bytes and the profile validates. Zero lane state stays a broken plan
+// while either contributor exists: a GPU draft, or the target's recurrent
+// state without one.
+void requireZeroLaneStateValidation() {
+  ModelMemoryProfile granite = test::modelMemoryProfile(2 * kGiB, 0, 0);
+  granite.footprint.hasGpuDraft = false;
+  granite.footprint.targetHasRecurrentState = false;
+  granite.footprint.runtime.laneStatePlannedAllocatedBytes = 0;
+  require(!granite.validationError(),
+          "zero lane state without draft or recurrent state was refused");
+
+  ModelMemoryProfile drafted = test::modelMemoryProfile(2 * kGiB, 1 * kGiB, 0);
+  drafted.footprint.hasGpuDraft = true;
+  drafted.footprint.targetHasRecurrentState = false;
+  drafted.footprint.runtime.laneStatePlannedAllocatedBytes = 0;
+  require(drafted.validationError().value_or("") == "lane_state_bytes_required",
+          "zero lane state with a GPU draft was accepted");
+
+  ModelMemoryProfile recurrent = test::modelMemoryProfile(2 * kGiB, 0, 0);
+  recurrent.footprint.hasGpuDraft = false;
+  recurrent.footprint.targetHasRecurrentState = true;
+  recurrent.footprint.runtime.laneStatePlannedAllocatedBytes = 0;
+  require(recurrent.validationError().value_or("") == "lane_state_bytes_required",
+          "zero lane state with recurrent target state was accepted");
+  std::cout << "zero_lane_state_validation=PASS\n";
+}
+
+// A consistent warmup report on the plan's own numbers, with the measured
+// lane state given by the caller.
+ActualMemoryReport warmupReport(const EngineMemoryPlan &memoryPlan,
+                                uint64_t stateBytes) {
+  const auto &b = memoryPlan.breakdown();
+  ActualMemoryReport result;
+  result.targetWeightsBytes = b.targetWeightsBytes;
+  result.draftWeightsBytes = b.draftWeightsBytes;
+  result.visionWeightsBytes = b.visionWeightsBytes;
+  result.stateAllocatedBytes = stateBytes;
+  result.sharedPrefillBytes = b.sharedPrefillBytes;
+  result.sharedDecodeBytes = b.sharedDecodeBytes;
+  result.kvAllocatedBytes = b.kvExtentBytes;
+  result.backendAllocatedBytes =
+      result.targetWeightsBytes + result.draftWeightsBytes +
+      result.visionWeightsBytes + result.stateAllocatedBytes +
+      result.sharedPrefillBytes + result.sharedDecodeBytes +
+      result.kvAllocatedBytes;
+  result.deviceCurrentAllocatedBytes = result.backendAllocatedBytes;
+  result.devicePeakAllocatedBytes = result.backendAllocatedBytes + 16 * kMiB;
+  result.backendPeakAllocatedBytes = result.devicePeakAllocatedBytes;
+  return result;
+}
+
+// The audit reads zero measured lane state as the complete measurement of a
+// plan that budgets none — the Granite shape — and as a missing measurement
+// of a plan that budgets it.
+void requireZeroLaneStateAudit() {
+  ModelMemoryProfile granite = test::modelMemoryProfile(2 * kGiB, 0, 0);
+  granite.footprint.hasGpuDraft = false;
+  granite.footprint.targetHasRecurrentState = false;
+  granite.footprint.runtime.laneStatePlannedAllocatedBytes = 0;
+  const EngineMemoryPlan granitePlan =
+      test::requireMemoryPlan(memoryPlanDevice(), granite);
+  require(granitePlan.breakdown().laneStateBytes == 0,
+          "a plan without draft or recurrent state budgeted lane state");
+  const MemoryAuditResult graniteAudit =
+      auditActualMemory(granitePlan, warmupReport(granitePlan, 0));
+  require(graniteAudit.valid && graniteAudit.error == MemoryAuditError::None,
+          "zero measured state failed the audit of a zero lane-state plan");
+
+  ModelMemoryProfile recurrent = test::modelMemoryProfile(2 * kGiB, 1 * kGiB, 0);
+  recurrent.footprint.hasGpuDraft = true;
+  recurrent.footprint.targetHasRecurrentState = true;
+  const EngineMemoryPlan recurrentPlan =
+      test::requireMemoryPlan(memoryPlanDevice(), recurrent);
+  require(recurrentPlan.breakdown().laneStateBytes != 0,
+          "the lane-state fixture lost its planned lane state");
+  const MemoryAuditResult missing =
+      auditActualMemory(recurrentPlan, warmupReport(recurrentPlan, 0));
+  require(!missing.valid && missing.error == MemoryAuditError::MissingMeasurement,
+          "zero measured state passed the audit of a lane-state plan");
+  std::cout << "zero_lane_state_audit=PASS\n";
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1450,6 +1804,17 @@ int main(int argc, char **argv) {
             "cannot measure available host memory before loading the oracle model");
     const std::filesystem::path modelRoot(argv[2]);
     const auto descriptor = model::inspectModelPackage(modelRoot);
+    const uint32_t vocabulary = descriptor.capabilities.vocabularySize;
+    const uint32_t maskWords = model::maskWordsPerToken(vocabulary);
+    require(vocabulary != 0, "oracle model has no vocabulary");
+    // Seed tokens carry no tokenizer semantics: they only need deterministic,
+    // varied rows. Keep wide-vocabulary values unchanged and wrap them into a
+    // narrower target's range.
+    const auto fitSeedTokens = [vocabulary](std::vector<uint32_t> tokens) {
+      for (uint32_t &token : tokens)
+        token %= vocabulary;
+      return tokens;
+    };
     // Production's weight byte count with a different bound. Production checks
     // it only against the Metal hard budget, then guards host headroom at every
     // Metal operation while loading. This oracle has no such guard, so the
@@ -1471,13 +1836,19 @@ int main(int argc, char **argv) {
       ModelMemoryFootprint footprint{
           model.targetActualAllocatedBytes(),
           model.draftActualAllocatedBytes(),
-          model.vision.actualAllocatedBytes,
-          executorPlan, 0, 0, aneFfnBytes};
+          model::visionAllocatedBytes(model.vision),
+          executorPlan, /*hasGpuDraft=*/model.draftActualAllocatedBytes() != 0,
+          /*stateStagingBytes=*/0, aneFfnBytes,
+          /*targetHasRecurrentState=*/true};
       ModelMemoryProfile profile{
           model.name(), model.maximumContextTokens(),
           model.targetKvLayout(format), footprint};
       return evaluateEngineMemoryPlan(backend.capabilities(), profile, 0);
     };
+    // The lane-state validation and audit rules hold for the synthetic
+    // shapes before the oracle's own plan is checked against the hardware.
+    requireZeroLaneStateValidation();
+    requireZeroLaneStateAudit();
 
     // A pool of 128 pages, or the smallest extent if larger, in whole extents
     // of the size the memory plan would pick for it.
@@ -1665,6 +2036,8 @@ int main(int argc, char **argv) {
             "warmup runway fixture failed to recover its KV extent");
     while (states.releaseOneIdle(false)) {
     }
+    if (model.descriptor.hasVision() && model.descriptor.hasAudio())
+      requireAudioImageAdmission(executor, backend);
     // The engine refuses image requests to a model without vision before they
     // reach the runtime, which treats one as a broken invariant.
     if (model.descriptor.hasVision()) {
@@ -1691,13 +2064,13 @@ int main(int argc, char **argv) {
       return 0;
     }
 
-    const std::vector<uint32_t> samplingSeedTokens{
+    const std::vector<uint32_t> samplingSeedTokens = fitSeedTokens({
         248045, 8678,   198,   24342,  286,    4879,  369,    716,   310,
         830,    11553,  13,    5044,   1683,   15060, 1472,   279,   3274,
         11,     9307,   1328,  30800,  11,     2814,  47675,  25605, 11,
         321,    60445,  55404, 11,     27224,  11,    321,    30246, 303,
         279,    1534,   4087,  13,     248046, 198,   248045, 846,   198,
-        9419,   248046, 198,   248045, 74455,  198,   248068, 198};
+        9419,   248046, 198,   248045, 74455,  198,   248068, 198});
     // A natural token pattern: a run of zero tokens can make the target select
     // a stop token right after prefill, which leaves no decode cycle to test.
     std::vector<uint32_t> prompt128(128);
@@ -1806,15 +2179,15 @@ int main(int argc, char **argv) {
       executor.end(99);
     }
     requireNonFiniteRowFailsOnlyItsLane(executor, pages, states, backend,
-                                        samplingSeedTokens, prompt128);
+                                        samplingSeedTokens, prompt128,
+                                        vocabulary);
 
 
     // Compare the active GDN state from one 16-row chunk and two M8 commits
     // within the numerical tolerance below. Their next-token decisions are
     // diagnostic because the command partitions round differently.
-    const std::vector<uint32_t> prompt16{
-        248045, 8678, 198,   24342, 286,  4879, 369,   716,
-        310,    830,  11553, 13,    5044, 1683, 15060, 1472};
+    const std::vector<uint32_t> prompt16(
+        samplingSeedTokens.begin(), samplingSeedTokens.begin() + 16);
     const std::vector<uint32_t> baselinePages{8};
     const std::vector<uint32_t> partitionedPages{9};
     EngineRequest chunkBaseline = makeRequest(50, prompt16, 2);
@@ -1840,9 +2213,12 @@ int main(int argc, char **argv) {
     const Similarity convolution =
         compareBfloat(convolutionHalf(backend, states.current(2), gdnLayout),
                       convolutionHalf(backend, states.current(3), gdnLayout));
-    const Similarity recurrent =
-        compareFloat(recurrentHalf(backend, states.current(2), gdnLayout),
-                     recurrentHalf(backend, states.current(3), gdnLayout));
+    Similarity recurrent{.cosine = 1.0};
+    if (gdnLayout.recurrentBytes()) {
+      recurrent =
+          compareFloat(recurrentHalf(backend, states.current(2), gdnLayout),
+                       recurrentHalf(backend, states.current(3), gdnLayout));
+    }
     std::cout
         << "partition_equivalence conv_cos=" << convolution.cosine
         << " parity=" << baselineMetadata.activeParity << '/'
@@ -1943,7 +2319,7 @@ int main(int argc, char **argv) {
                     .nextDecodeStage == DecodeStage::ApplyInitialMask,
             "constrained short prefill did not ask for its first mask");
     const std::array<uint32_t, 1> forcedMicroToken{106};
-    provideMask(executor, 56, singletonMasks(forcedMicroToken));
+    provideMask(executor, 56, singletonMasks(forcedMicroToken, vocabulary));
     ModelStepResult forcedMicro =
         decodeOne(executor, 56, prompt8.size(), constrainedPages,
                   DecodeStage::ApplyInitialMask);
@@ -1970,13 +2346,13 @@ int main(int argc, char **argv) {
                        std::span<const uint32_t>(prompt129).subspan(128, 1),
                        pageTable),
           id, 129, pageTable);
-      require(result.draftedTokens == 7,
+      require(result.draftedTokens != 0,
               "oracle prompt ended right after prefill; no cycle to test");
       require(!result.outputTokens.empty() &&
                   result.outputTokens.size() <= outputLimit,
-              "fixed DFlash-8 decode exceeded its output limit");
-      require(result.acceptedDraftTokens <= 7,
-              "fixed DFlash-8 acceptance accounting mismatch");
+              "fixed-width decode exceeded its output limit");
+      require(result.acceptedDraftTokens <= result.draftedTokens,
+              "fixed-width acceptance accounting mismatch");
       const size_t stored =
           result.outputTokens.size() - result.outputTokensWithoutKv;
       require(stored >= 1 && states.metadata(0).lengths.targetTokens ==
@@ -2000,17 +2376,19 @@ int main(int argc, char **argv) {
                       .nextDecodeStage == DecodeStage::ApplyInitialMask,
               "replay did not request its initial mask");
       const std::array<uint32_t, 1> firstAnchor{result.outputTokens.front()};
-      provideMask(executor, replayId, singletonMasks(firstAnchor));
+      provideMask(executor, replayId, singletonMasks(firstAnchor, vocabulary));
       static_cast<void>(decodeOne(executor, replayId, 129, replayPages,
                                   DecodeStage::ApplyInitialMask));
       auto pending =
           beginMaskedDecodeOne(executor, replayId, 129, replayPages);
+      // A context-dependent drafter (ngram) exposes however many proposals
+      // its own replay context produces; only the rows the original cycle
+      // committed must be present so the forced mask can reproduce them.
       require(pending.maskRequests.size() == 1 &&
-                  pending.maskRequests[0].simulationTokens.size() == 8,
+                  pending.maskRequests[0].simulationTokens.size() >= stored,
               "replay proposals were not exposed");
       const auto &proposed = pending.maskRequests[0].simulationTokens;
-      std::array<uint32_t, 9> maskTokens{};
-      maskTokens.fill(100);
+      std::vector<uint32_t> maskTokens(proposed.size() + 1, 100);
       for (size_t row = 0; row < stored; ++row) {
         require(proposed[row] == result.outputTokens[row],
                 "replay proposal differs from committed token");
@@ -2018,7 +2396,7 @@ int main(int argc, char **argv) {
       }
       if (stored < proposed.size())
         maskTokens[stored] = proposed[stored] == 101 ? 102 : 101;
-      provideMask(executor, replayId, singletonMasks(maskTokens));
+      provideMask(executor, replayId, singletonMasks(maskTokens, vocabulary));
       const auto replayed = finishMaskedDecode(std::move(pending));
       require(replayed.size() == 1 &&
                   replayed[0].acceptedDraftTokens == stored - 1 &&
@@ -2027,7 +2405,7 @@ int main(int argc, char **argv) {
                   states.metadata(1).lengths.targetTokens == 129 + stored,
               "replay did not commit exactly the supplied prefix");
       requireCommittedStateIdentical(
-          states, 0, 1, "fixed DFlash-8 retained=" + std::to_string(stored));
+          states, 0, 1, "fixed-width retained=" + std::to_string(stored));
       executor.end(replayId);
       executor.end(id);
     }
@@ -2144,10 +2522,13 @@ int main(int argc, char **argv) {
                          pageTable)
                     .nextDecodeStage == DecodeStage::ApplyInitialMask,
             "initial constrained anchor did not request empty simulation");
-    const uint32_t anchorA = 100;
+    // Anchors continue the periodic prompt: a context-dependent (ngram)
+    // drafter only exposes proposals when its context matches history, and
+    // the multi-row verify semantics under test need those proposals.
+    const uint32_t anchorA = prompt16[1];
     std::array<uint32_t, 1> initialTokens{anchorA};
-    std::vector<uint32_t> initialWords = singletonMasks(initialTokens);
-    require(initialWords.size() == kMaskWords,
+    std::vector<uint32_t> initialWords = singletonMasks(initialTokens, vocabulary);
+    require(initialWords.size() == maskWords,
             "empty simulation did not produce exactly one mask row");
     provideMask(executor, 40, initialWords);
     // The first token's selection drafts nothing and, with budget left,
@@ -2164,17 +2545,21 @@ int main(int argc, char **argv) {
         beginMaskedDecodeOne(executor, 40, 129, pageTable);
     require(verify.maskRequests.size() == 1 &&
                 verify.maskRequests[0].requestId == 40 &&
-                verify.maskRequests[0].simulationTokens.size() == 8 &&
+                !verify.maskRequests[0].simulationTokens.empty() &&
                 verify.maskRequests[0].simulationTokens.front() == anchorA &&
                 verify.ticket->ownsMaskWait(40),
             "constraint proposals were not exposed during target forward");
     uint32_t nextB =
         verify.maskRequests[0].simulationTokens[1] == 101 ? 102 : 101;
-    std::array<uint32_t, 9> verifyTokens{anchorA, nextB, 103, 104, 105,
-                                         106,     107,   108, 109};
-    std::vector<uint32_t> verifyWords = singletonMasks(verifyTokens);
-    require(verifyWords.size() == uint64_t{9} * kMaskWords,
-            "DFlash-8 verify did not produce nine mask rows");
+    std::vector<uint32_t> verifyTokens(
+        verify.maskRequests[0].simulationTokens.size() + 1, 100);
+    verifyTokens[0] = anchorA;
+    verifyTokens[1] = nextB;
+    std::vector<uint32_t> verifyWords = singletonMasks(verifyTokens, vocabulary);
+    require(verifyWords.size() == uint64_t{verifyTokens.size()} * maskWords,
+            "constrained verify did not produce one mask per simulation row plus its successor");
+    const size_t verifySimulationSize =
+        verify.maskRequests[0].simulationTokens.size();
     provideMask(executor, 40, verifyWords);
     auto constrainedResults = finishMaskedDecode(std::move(verify));
     require(constrainedResults.size() == 1,
@@ -2187,7 +2572,7 @@ int main(int argc, char **argv) {
                     std::vector<uint32_t>{anchorA, nextB} &&
                 constrainedFirst.outputTokensWithoutKv == 1 &&
                 !constrainedFirst.finished &&
-                constrainedFirst.draftedTokens == 7 &&
+                constrainedFirst.draftedTokens + 1 == verifySimulationSize &&
                 constrainedFirst.acceptedDraftTokens == 0,
             "constrained verify mask offset is incorrect");
     executor.end(40);
@@ -2203,30 +2588,27 @@ int main(int argc, char **argv) {
                          pageTable)
                     .nextDecodeStage == DecodeStage::ApplyInitialMask,
             "perfect constrained accounting skipped its initial mask");
-    const uint32_t perfectAnchor = 120;
+    const uint32_t perfectAnchor = prompt16[1];
     std::array<uint32_t, 1> perfectInitialTokens{perfectAnchor};
-    provideMask(executor, 44, singletonMasks(perfectInitialTokens));
+    provideMask(executor, 44, singletonMasks(perfectInitialTokens, vocabulary));
     static_cast<void>(decodeOne(executor, 44, 129, pageTable,
                                 DecodeStage::ApplyInitialMask));
     PendingMaskedDecode perfectPending =
         beginMaskedDecodeOne(executor, 44, 129, pageTable);
     require(perfectPending.maskRequests.size() == 1 &&
-                perfectPending.maskRequests[0].simulationTokens.size() == 8,
+                !perfectPending.maskRequests[0].simulationTokens.empty(),
             "perfect constraint did not overlap its mask request");
     uint32_t rejected =
         perfectPending.maskRequests[0].simulationTokens[3] == 121 ? 122 : 121;
-    std::array<uint32_t, 9> perfectVerify{perfectAnchor,
-                                          perfectPending.maskRequests[0]
-                                              .simulationTokens[1],
-                                          perfectPending.maskRequests[0]
-                                              .simulationTokens[2],
-                                          rejected,
-                                          123,
-                                          124,
-                                          125,
-                                          126,
-                                          127};
-    provideMask(executor, 44, singletonMasks(perfectVerify));
+    std::vector<uint32_t> perfectVerify(
+        perfectPending.maskRequests[0].simulationTokens.size() + 1, 100);
+    perfectVerify[0] = perfectAnchor;
+    perfectVerify[1] = perfectPending.maskRequests[0].simulationTokens[1];
+    perfectVerify[2] = perfectPending.maskRequests[0].simulationTokens[2];
+    perfectVerify[3] = rejected;
+    const size_t perfectSimulationSize =
+        perfectPending.maskRequests[0].simulationTokens.size();
+    provideMask(executor, 44, singletonMasks(perfectVerify, vocabulary));
     auto perfectResults = finishMaskedDecode(std::move(perfectPending));
     require(perfectResults.size() == 1,
             "perfect constrained overlap returned the wrong width");
@@ -2234,7 +2616,7 @@ int main(int argc, char **argv) {
     require(perfectResult.nextDecodeStage == DecodeStage::Regular &&
                 perfectResult.outputTokens.size() == 4 &&
                 perfectResult.outputTokensWithoutKv == 1 &&
-                perfectResult.draftedTokens == 7 &&
+                perfectResult.draftedTokens + 1 == perfectSimulationSize &&
                 perfectResult.acceptedDraftTokens == 2,
             "constrained acceptance did not report two of seven");
     executor.end(44);
@@ -2248,9 +2630,9 @@ int main(int argc, char **argv) {
                          pageTable)
                     .nextDecodeStage == DecodeStage::ApplyInitialMask,
             "second exact constrained hit skipped initial mask");
-    const uint32_t anchorC = 105;
+    const uint32_t anchorC = prompt16[2];
     std::array<uint32_t, 1> alternateTokens{anchorC};
-    provideMask(executor, 41, singletonMasks(alternateTokens));
+    provideMask(executor, 41, singletonMasks(alternateTokens, vocabulary));
     ModelStepResult alternateOutput =
         decodeOne(executor, 41, 129, pageTable,
                   DecodeStage::ApplyInitialMask);
@@ -2301,9 +2683,9 @@ int main(int argc, char **argv) {
                 crossReplay[1].nextDecodeStage ==
                     DecodeStage::ApplyInitialMask,
             "B2 recurrent restore did not replay one complete token");
-    const std::array<uint32_t, 2> crossAnchors{110, 111};
-    provideMask(executor, 42, singletonMasks(std::span(crossAnchors).first(1)));
-    provideMask(executor, 43, singletonMasks(std::span(crossAnchors).last(1)));
+    const std::array<uint32_t, 2> crossAnchors{prompt16[1], prompt16[1]};
+    provideMask(executor, 42, singletonMasks(std::span(crossAnchors).first(1), vocabulary));
+    provideMask(executor, 43, singletonMasks(std::span(crossAnchors).last(1), vocabulary));
     const BatchPlan crossInitialPlan{.kind = WorkKind::Decode,
                                      .items = {{42, 0}, {43, 0}},
                                      .decodeStage = DecodeStage::ApplyInitialMask};
@@ -2328,11 +2710,24 @@ int main(int argc, char **argv) {
                       crossAnchors[lane],
               "B1 initial constrained cycle did not draft from its anchor");
       crossNext[lane] =
-          initial.maskRequests[0].simulationTokens[1] == 112 ? 113 : 112;
-      const std::array<uint32_t, 9> verify{
-          crossAnchors[lane], crossNext[lane], 114, 115, 116, 117, 118, 119, 120};
-      provideMask(executor, id, singletonMasks(verify));
+          initial.maskRequests[0].simulationTokens[1] == prompt16[3]
+              ? prompt16[4]
+              : prompt16[3];
+      std::vector<uint32_t> verify(
+          initial.maskRequests[0].simulationTokens.size() + 1, 100);
+      verify[0] = crossAnchors[lane];
+      verify[1] = crossNext[lane];
+      std::cout << "cross_b1_mask lane=" << lane << " rows=" << verify.size()
+                << " row0=" << verify[0] << '\n';
+      provideMask(executor, id, singletonMasks(verify, vocabulary));
       const auto initialResults = finishMaskedDecode(std::move(initial));
+      std::cout << "cross_b1_result lane=" << lane
+                << " out=" << initialResults[0].outputTokens.size()
+                << " tok0=" << (initialResults[0].outputTokens.empty() ? 0 : initialResults[0].outputTokens[0])
+                << " drafted=" << initialResults[0].draftedTokens
+                << " accepted=" << initialResults[0].acceptedDraftTokens
+                << " nokv=" << initialResults[0].outputTokensWithoutKv
+                << " fin=" << initialResults[0].finished << '\n';
       require(initialResults.size() == 1 &&
                   initialResults[0].outputTokens ==
                       std::vector<uint32_t>{crossAnchors[lane]} &&
@@ -2351,26 +2746,44 @@ int main(int argc, char **argv) {
                 crossPending.ticket->ownsMaskWait(42) &&
                 crossPending.ticket->ownsMaskWait(43),
             "B2 target forward did not own both constraint masks");
-    std::array<std::array<uint32_t, 9>, 2> crossVerify{};
+    // The lane's pending anchor is whatever its first cycle committed; a
+    // context-dependent drafter does not guarantee the rejected successor
+    // becomes that anchor (an anchor-only verify regenerates it), so the
+    // mask synchronizes to the exposed simulation instead of assuming it.
+    std::array<uint32_t, 2> crossAnchors2{};
+    std::array<std::vector<uint32_t>, 2> crossVerify{};
     for (uint32_t lane = 0; lane < 2; ++lane) {
       const auto &simulation =
           crossPending.maskRequests[lane].simulationTokens;
       const uint32_t rejected = simulation[1] == 121 ? 122 : 121;
-      crossVerify[lane] =
-          {crossNext[lane], rejected, 123, 124, 125, 126, 127, 128, 129};
+      crossAnchors2[lane] = simulation[0];
+      crossVerify[lane].assign(simulation.size() + 1, 100);
+      crossVerify[lane][0] = simulation[0];
+      crossVerify[lane][1] = rejected;
+      std::cout << "cross_b2_mask lane=" << lane
+                << " sim0=" << simulation[0] << " rows=" << crossVerify[lane].size()
+                << " row0=" << crossVerify[lane][0] << '\n';
       provideMask(executor, crossPending.maskRequests[lane].requestId,
-                  singletonMasks(crossVerify[lane]));
+                  singletonMasks(crossVerify[lane], vocabulary));
     }
     auto crossResults = finishMaskedDecode(std::move(crossPending));
+    for (uint32_t lane = 0; lane < std::min<size_t>(2, crossResults.size()); ++lane) {
+      std::cout << "cross_b2_result lane=" << lane << " out=";
+      for (uint32_t tok : crossResults[lane].outputTokens) std::cout << tok << ',';
+      std::cout << " nokv=" << crossResults[lane].outputTokensWithoutKv
+                << " drafted=" << crossResults[lane].draftedTokens
+                << " accepted=" << crossResults[lane].acceptedDraftTokens
+                << " expect=" << crossAnchors2[lane] << '/' << crossVerify[lane][1] << '\n';
+    }
     require(crossResults.size() == 2 &&
                 crossResults[0].outputTokens ==
-                    std::vector<uint32_t>{crossNext[0], crossVerify[0][1]} &&
+                    std::vector<uint32_t>{crossAnchors2[0], crossVerify[0][1]} &&
                 crossResults[1].outputTokens ==
-                    std::vector<uint32_t>{crossNext[1], crossVerify[1][1]} &&
+                    std::vector<uint32_t>{crossAnchors2[1], crossVerify[1][1]} &&
                 crossResults[0].outputTokensWithoutKv == 1 &&
                 crossResults[1].outputTokensWithoutKv == 1 &&
-                crossResults[0].draftedTokens == 7 &&
-                crossResults[1].draftedTokens == 7 &&
+                crossResults[0].draftedTokens != 0 &&
+                crossResults[1].draftedTokens != 0 &&
                 crossResults[0].acceptedDraftTokens == 0 &&
                 crossResults[1].acceptedDraftTokens == 0,
             "B2 constrained overlap corrupted a lane");
@@ -2472,11 +2885,11 @@ int main(int argc, char **argv) {
               << equivalentB1.outputTokens.size() << '\n';
     executor.end(68);
 
-    const std::vector<uint32_t> productionSeedTokens{
+    const std::vector<uint32_t> productionSeedTokens = fitSeedTokens({
         248045, 846,   198,    2427,  38453, 494,    220, 16,     11,  4237,
         1754,   1324,  321,    1141,  6163,  803,    383, 264,    491, 1500,
         13,     14569, 2980,   488,   5372,  220,    17,  15,     15,  13,
-        248046, 198,   248045, 74455, 198,   248068, 271, 248069, 271};
+        248046, 198,   248045, 74455, 198,   248068, 271, 248069, 271});
     std::vector<uint32_t> productionPrefix(128);
     for (uint32_t index = 0; index < productionPrefix.size(); ++index) {
       productionPrefix[index] =
@@ -3004,7 +3417,7 @@ int main(int argc, char **argv) {
                 "preempted request retained its GDN/draft buffers");
         if (deliverInitialMask) {
           const std::array<uint32_t, 1> anchor{100};
-          provideMask(executor, sequence.id, singletonMasks(anchor));
+          provideMask(executor, sequence.id, singletonMasks(anchor, vocabulary));
         }
         stateLane = resume();
         const uint32_t length = static_cast<uint32_t>(sequence.prompt.size());
@@ -3068,7 +3481,7 @@ int main(int argc, char **argv) {
       if (constrained) {
         if (!preempt) {
           const std::array<uint32_t, 1> anchor{100};
-          provideMask(executor, sequence.id, singletonMasks(anchor));
+          provideMask(executor, sequence.id, singletonMasks(anchor, vocabulary));
         }
         const ModelStepResult selected =
             decodeOne(executor, sequence.id, sequence.prompt.size(), pageTable,
@@ -3085,10 +3498,11 @@ int main(int argc, char **argv) {
         if (constrained) {
           auto pending = beginMaskedDecodeOne(
               executor, sequence.id, sequence.prompt.size(), pageTable);
-          std::array<uint32_t, 9> forced;
+          std::vector<uint32_t> forced(
+              pending.maskRequests[0].simulationTokens.size() + 1);
           for (uint32_t row = 0; row < forced.size(); ++row)
             forced[row] = 100 + static_cast<uint32_t>(transcript.size()) + row;
-          provideMask(executor, sequence.id, singletonMasks(forced));
+          provideMask(executor, sequence.id, singletonMasks(forced, vocabulary));
           result = finishMaskedDecode(std::move(pending)).front();
           for (size_t row = 0; row < result.outputTokens.size(); ++row)
             require(row < forced.size() && result.outputTokens[row] == forced[row],

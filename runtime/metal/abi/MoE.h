@@ -35,6 +35,38 @@ struct MoeRouteParams {
 static_assert(sizeof(MoeRouteParams) == 24,
               "MoE routing parameters are 24 bytes on both sides");
 
+// Cache-conditional routed-expert skipping (moe_route_cache_skip). The
+// threshold is a normalized routed-share cutoff: a missing expert whose
+// routing weight divided by weight_scale is below it is dead-marked. The
+// surviving routed weights are rescaled to weight_scale, so their relative
+// shares absorb the skipped mass.
+struct MoeCacheSkipParams {
+  uint32_t rows;
+  uint32_t top_k;
+  uint32_t routes_per_row;
+  uint32_t experts;
+  float threshold;
+  float weight_scale;
+};
+
+static_assert(sizeof(MoeCacheSkipParams) == 24,
+              "MoE cache-skip parameters are 24 bytes on both sides");
+
+// Token-lead hidden-state extrapolation (moe_hidden_delta_predict). Row zero
+// of each verify lane is the carrier; lane_rows is the packed verify stride
+// in the source rows. predicted = current + delta * (current - previous),
+// with first-use prediction falling back to current. The kernel also carries
+// previous forward to current, so the next decode step has a full-token lead.
+struct MoeHiddenDeltaParams {
+  uint32_t lanes;
+  uint32_t width;
+  uint32_t lane_rows;
+  float delta;
+};
+
+static_assert(sizeof(MoeHiddenDeltaParams) == 16,
+              "MoE hidden-delta parameters are 16 bytes on both sides");
+
 // Every row carries top_k routed experts followed by the shared expert, whose
 // id is `experts` and whose routing weight is the sigmoid of its scalar gate.
 // Routes are sorted by expert: tile t covers grouped rows [t * tile_rows,
@@ -48,6 +80,28 @@ struct MoeTileDescriptor {
 
 static_assert(sizeof(MoeTileDescriptor) == 8,
               "MoE tile descriptors are 8 bytes on both sides");
+
+// GPU compaction of one streamed hit/miss repetition. A 32-lane ordered
+// scan of contiguous tile spans scans the grouping's tile descriptors after
+// the CPU-published slot table is event-visible, writes the original tile
+// rows that repetition owns in grouping order, and derives the indirect
+// gate/up and down grids from the live count.
+struct MoeCompactStreamParams {
+  uint32_t experts;
+  uint32_t capacity;
+  uint32_t gateUpColumns;
+  uint32_t downColumns;
+  uint32_t includeShared;
+  // Fallback compaction mode: 1 is a hit repetition and 2 a miss repetition.
+  // The device-side unified hit launch suppresses them independently.
+  uint32_t reserved;
+  // Maximum exact union size that can be pinned against eviction while all
+  // batches stage. Above it the multi-batch conservative fallback owns hits.
+  uint32_t unionCapacity;
+};
+
+static_assert(sizeof(MoeCompactStreamParams) == 28,
+              "MoE compact-stream parameters are 28 bytes on both sides");
 
 // A verify step's grouping (moe_group_routes_verified) routes only each
 // lane's verify rows (the draft selector's, VerifyRowsParams in abi/Sampling.h):
@@ -302,10 +356,56 @@ struct MoeGgufStreamParams {
   // Matches MoeGgufExpertParams: nonzero keeps sparse prefill tiles on the
   // staged matmul instead of the row-count-dependent column-dot path.
   uint32_t force_staged;
+  // Split hit/miss passes repeat the routed tile grid. The resident shared
+  // expert belongs to exactly one repetition: nonzero skips its tiles in
+  // this pass. Routed experts remain controlled by the slot table.
+  uint32_t skip_shared;
+  // Per-slot compact byte strides of this projection's regions. Zero means
+  // the legacy padded layout, whose one compact byte stream per expert made
+  // `local * output_size` its row offset. A format without plane1 repeats
+  // its meta stride in plane1_stride.
+  uint32_t plane0_stride;
+  uint32_t plane1_stride;
+  uint32_t meta_stride;
+  // Valid output rows in a compact-native expert (zero when the layout is
+  // padded to whole 256-row quant tiles). Down passes leave it zero because
+  // compacting their input columns needs no partial-row tile rule.
+  uint32_t valid_rows;
 };
 
-static_assert(sizeof(MoeGgufStreamParams) == 40,
-              "MoE GGUF streamed expert parameters are 40 bytes on both sides");
+static_assert(sizeof(MoeGgufStreamParams) == 60,
+              "MoE GGUF streamed expert parameters are 60 bytes on both sides");
+
+// The streamed fused gate+up pass (moe_expert_gguf_streamed_*_gu): one
+// dispatch resolves both projections through the same slot/chunk tables and
+// stores silu(gate) * up to the intermediate. Formats are explicit per
+// projection; region selection uses projection 0 for gate and 1 for up.
+struct MoeGgufStreamFusedParams {
+  uint32_t input_size;
+  uint32_t output_size; // per expert
+  uint32_t experts;
+  uint32_t gate_routed_format;
+  uint32_t gate_shared_format;
+  uint32_t up_routed_format;
+  uint32_t up_shared_format;
+  uint32_t floor_slots;
+  uint32_t chunk_slots;
+  uint32_t reserved;
+  uint32_t force_staged;
+  uint32_t skip_shared;
+  // Compact per-slot region strides of the two projections. Zero means the
+  // legacy padded layout. valid_rows follows MoeGgufStreamParams.
+  uint32_t gate_plane0_stride;
+  uint32_t gate_plane1_stride;
+  uint32_t gate_meta_stride;
+  uint32_t up_plane0_stride;
+  uint32_t up_plane1_stride;
+  uint32_t up_meta_stride;
+  uint32_t valid_rows;
+};
+
+static_assert(sizeof(MoeGgufStreamFusedParams) == 76,
+              "MoE GGUF streamed fused parameters are 76 bytes on both sides");
 
 // The fused gate+up pass (moe_expert_gguf_*_gu): one dispatch computes both
 // projections of a tile and stores silu(gate) * up — the split passes'

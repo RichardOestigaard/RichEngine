@@ -236,9 +236,8 @@ void DSparkDraft::addContextPrefill(
   }
 }
 
-void DSparkDraft::addDecode(
+void DSparkDraft::addTransformer(
     metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
-    const ops::Projection &vocabularyProjection,
     std::span<const uint32_t> cacheLengths,
     const metal::MetalBuffer &devicePack) const {
   const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
@@ -268,7 +267,6 @@ void DSparkDraft::addDecode(
   // bidirectional DSpark drafts). Every dispatch is static per batch width
   // except the attention split/reduce, so the layers and head replay as one
   // baked indirect command buffer span.
-  graph.beginBakedSpan();
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
     const uint32_t current = layer & 1;
     const uint32_t next = current ^ 1;
@@ -359,16 +357,49 @@ void DSparkDraft::addDecode(
                                    layout.queryRows()));
     }
   }
+}
 
-  // The final norm feeds the shared vocabulary head; the DSpark selector
-  // works on the head's logits directly and needs no projection of its own.
-  const ops::LinearPlan headPlan = linear.decodePlan(vocabularyProjection, lanes, ops::LinearEpilogue::None, nullptr, layout.queryRows());
-  const ops::PreparedInput finalHidden = ops::Normalization::addRms(
+ops::PreparedInput DSparkDraft::addFinalNorm(
+    metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
+    uint32_t lanes, const ops::LinearPlan &headPlan) const {
+  const DFlashDraftLayout &layout = weights_.layout;
+  const uint32_t rows = lanes * layout.queryRows();
+  return ops::Normalization::addRms(
       graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
-      buffers.finalHidden, layout.hiddenSize, rows, scratch, headPlan.input());
-  linear.add(
-      graph, {.input = buffers.finalHidden, .output = buffers.logits, .scratch = scratch, .prepared = finalHidden},
+      buffers.finalHidden, layout.hiddenSize, rows, buffers.linearScratch,
+      headPlan.input());
+}
+
+void DSparkDraft::addVocabularyHead(
+    metal::CommandGraph &graph, const DFlashDecodeBuffers &buffers,
+    const ops::Projection &vocabularyProjection, const ops::LinearPlan &headPlan,
+    const ops::PreparedInput &prepared) const {
+  operators_.linear().add(
+      graph, {.input = buffers.finalHidden, .output = buffers.logits,
+              .scratch = buffers.linearScratch, .prepared = prepared},
       vocabularyProjection, headPlan);
+}
+
+void DSparkDraft::addDecode(
+    metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
+    const ops::Projection &vocabularyProjection,
+    std::span<const uint32_t> cacheLengths,
+    const metal::MetalBuffer &devicePack,
+    std::span<const uint32_t> /*passLimits*/) const {
+  const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
+  if (!lanes || lanes > ExecutionLimits::maximumBatchWidth ||
+      buffers.persistentKeys.size() != weights_.layout.layers ||
+      buffers.persistentValues.size() != weights_.layout.layers) {
+    throw std::invalid_argument("invalid draft decode batch");
+  }
+  const ops::LinearPlan headPlan = operators_.linear().decodePlan(
+      vocabularyProjection, lanes, ops::LinearEpilogue::None, nullptr,
+      weights_.layout.queryRows());
+  graph.beginBakedSpan();
+  addTransformer(graph, buffers, cacheLengths, devicePack);
+  const ops::PreparedInput finalHidden =
+      addFinalNorm(graph, buffers, lanes, headPlan);
+  addVocabularyHead(graph, buffers, vocabularyProjection, headPlan, finalHidden);
   graph.endBakedSpan();
 }
 
@@ -575,8 +606,8 @@ DSparkDraftWeights loadDSparkDraftWeights(metal::MetalBackend &backend,
                                           DFlashDraftLayout layout) {
   requireLayout(layout);
   DSparkDraftWeights result =
-      std::holds_alternative<std::reference_wrapper<DSparkCheckpointLoader>>(files)
-          ? readDraft(backend, std::get<std::reference_wrapper<DSparkCheckpointLoader>>(files).get(), layout)
+      std::holds_alternative<std::reference_wrapper<DraftCheckpointLoader>>(files)
+          ? readDraft(backend, std::get<std::reference_wrapper<DraftCheckpointLoader>>(files).get(), layout)
           : readDraft(backend, std::get<PackedDSparkDraftFiles>(files), layout);
   if (getenv("RICHENGINE_DRAFT_WBF16")) {
     std::vector<std::pair<metal::MetalBuffer, uint64_t>> repacks;
@@ -593,7 +624,7 @@ DSparkDraftWeights loadDSparkDraftWeights(metal::MetalBackend &backend,
       WeightImages &images =
           std::holds_alternative<PackedDSparkDraftFiles>(files)
               ? std::get<PackedDSparkDraftFiles>(files).images
-              : std::get<std::reference_wrapper<DSparkCheckpointLoader>>(files)
+              : std::get<std::reference_wrapper<DraftCheckpointLoader>>(files)
                     .get()
                     .images();
       images.setPostRestore([repacks = std::move(repacks)] {

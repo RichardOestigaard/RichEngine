@@ -77,6 +77,28 @@ struct TargetGeometry {
   // dense target).
   bool attentionQueryGate = true;
   bool attentionQkNorm = true;
+  // qwen4exp: hyper-connections of hyperConnections streams and hyperRank
+  // low rank; the QSA indexer of indexerTopBlocks blocks of
+  // indexerBlockTokens tokens (the indexerHeads fields above also serve it);
+  // and the PLE n-gram embedding feeding pleLayer.
+  uint32_t hyperConnections = 0;
+  uint32_t hyperRank = 0;
+  uint32_t indexerTopBlocks = 0;
+  uint32_t packedExpertWidth = 0;
+  uint32_t pleLayer = 0;
+  uint32_t pleNgram = 0;
+  uint32_t pleHeadsPerNgram = 0;
+  uint32_t pleHeadDimension = 0;
+  uint32_t pleConvolutionTaps = 0;
+  [[nodiscard]] uint64_t streamWidth() const noexcept {
+    return uint64_t{hyperConnections} * hiddenSize;
+  }
+  [[nodiscard]] uint32_t pleHeads() const noexcept {
+    return (pleNgram - 1) * pleHeadsPerNgram;
+  }
+  [[nodiscard]] uint64_t pleWidth() const noexcept {
+    return uint64_t{pleHeads()} * pleHeadDimension;
+  }
   // maxwell-moe: the MBSA indexer projections (query of indexerHeads heads,
   // the shared key of one, each indexerHeadDimension wide) and their
   // per-head norms after the mixer's output projection; the manifold-
@@ -133,6 +155,9 @@ struct TargetGeometry {
   // maximums.
   float expertWeightsScale = 0.0F;
   uint32_t moeLatentSize = 0;
+  // Opt-in SSD expert streaming: nemotron_h_moe LatentMoE routed expert
+  // tensors are planned as metadata-only descriptors, not resident planes.
+  bool streamExperts = false;
   // The general.architecture a GGUF of this target declares; empty keeps
   // the Qwen families' names.
   std::string arch;
@@ -180,6 +205,14 @@ struct TensorRows {
   uint64_t rows = 0;
   uint64_t rowBytes = 0;
   RowOrder order{};
+  // The split-GGUF part this tensor is read from; null uses the image
+  // writer's primary source, preserving single-file images.
+  const WeightSource *file = nullptr;
+  // First source row of this run (0 normally), used to take one expert's
+  // rows from an expert-major tensor.
+  uint64_t first = 0;
+  // A run of zero rows rather than file bytes (expert-row padding).
+  bool zeros = false;
 };
 
 // Header and descriptor bytes.
@@ -194,6 +227,9 @@ enum class Conversion : uint8_t {
   None,
   NarrowToBfloat16,
   WidenToFloat32,
+  // F16 -> F32, exact: the qwen4exp PLE convolution ships F16 while the
+  // kernels read fp32 taps.
+  WidenF16ToFloat32,
   // F32 -> bf16 by rounding, not exactness: LFM2's shortconv taps ship F32
   // in the QAD GGUFs, whose distilled values need not narrow exactly.
   RoundToBfloat16
@@ -211,8 +247,10 @@ struct Repack {
   uint64_t rows = 0;
   uint64_t columns = 0;
   uint64_t plane0 = 0, plane1 = 0, meta = 0; // image offsets; plane1 when the format has one
+  // Alternate RICHENGINE_DECODE_I4B Q4_0 planes (K-major signed int4 plus fp16 scales).
+  bool i4b = false;
   // NVFP4's tensor-global fp32 scale (the sibling `.scale` tensor llama.cpp
-  // multiplies the matmul's output by), folded into every meta unit.
+  // multiplies the matmul's output by), also written into the descriptor.
   float scale = 1.0f;
   std::vector<TensorRows> sources;
 };

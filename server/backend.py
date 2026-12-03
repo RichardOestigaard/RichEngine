@@ -63,10 +63,11 @@ _trace_tokens_lock = threading.Lock()
 # the rings it reads stay populated either way since trace consumers may
 # want them.
 NGRAM_HINT = os.environ.get("RICHENGINE_NGRAM_HINT", "1") != "0"
-# How many recent requests the hint checks, and how far into the prompt
-# tail the corpus probe looks.
+# How many recent requests the hint checks, how far into the prompt tail
+# the corpus probe looks, and the most output bytes that ring may hold.
 _NGRAM_HINT_RING = 64
 _NGRAM_SUFFIX_PROBE = 16
+_NGRAM_HINT_OUTPUT_BYTES = 256 * 1024
 
 
 def _pack_tokens(tokens):
@@ -76,6 +77,32 @@ def _pack_tokens(tokens):
         return array("I", tokens).tobytes()
     except (OverflowError, TypeError, ValueError):
         return b""
+
+
+def _pack_prompt_tokens(prefix_tokens, prompt_tokens):
+    """Combined packed prompt bytes, falling back to independently packed
+    streams when either token sequence cannot pack."""
+    if not prefix_tokens:
+        return _pack_tokens(prompt_tokens)
+    if not prompt_tokens:
+        return _pack_tokens(prefix_tokens)
+    try:
+        # array()'s sequence fast path beats extending token lists item by
+        # item; extending an already packed array stays in C.
+        packed = array("I", prefix_tokens)
+        packed.extend(array("I", prompt_tokens))
+        return packed.tobytes()
+    except (OverflowError, TypeError, ValueError):
+        return _pack_tokens(prefix_tokens) + _pack_tokens(prompt_tokens)
+
+
+def _job_prompt_bytes(job):
+    """The job's immutable packed prompt snapshot, packed at most once."""
+    packed = job.ngram_prompt_bytes
+    if packed is None:
+        packed = _pack_prompt_tokens(job.prefix_tokens, job.prompt_tokens)
+        job.ngram_prompt_bytes = packed
+    return packed
 
 
 def trace_tokens(job, streamer, result, error):
@@ -180,7 +207,7 @@ class Job:
     # Image placeholder spans with their grids and digests, plus the
     # concatenated resized pixels the engine encodes during prefill.
     image_spans: tuple = ()
-    image_pixels: bytes = b""
+    image_pixels: bytes | wire.ByteSegments = b""
     image_owner: object | None = None
     # Audio placeholder spans with their mel frame counts and digests, plus
     # the concatenated float32 [128, T] mels the engine encodes during prefill.
@@ -220,6 +247,16 @@ class Job:
     # reference it instead of copying it per job; the prompt on the wire is
     # prefix_tokens + prompt_tokens.
     prefix_tokens: tuple = ()
+    # Cached packed prompt bytes for the n-gram hint and completion ring.
+    # The bytes object is immutable even though the token list is not.
+    ngram_prompt_bytes: bytes | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+    # Experimental sparse-prefill original positions for prompt_tokens;
+    # empty for exact dense prefill.
+    sparse_positions: tuple = ()
+    # Original client prompt length before sparse reduction; zero when dense.
+    specprefill_original_prompt_tokens: int = 0
     # The request asked for more output than the context leaves, and
     # max_new_tokens was lowered to what it leaves.
     output_clamped_to_context: bool = False
@@ -246,7 +283,9 @@ class Job:
     def prompt_total(self):
         """The whole prompt's length: the shared prefix plus the job's own
         tokens."""
-        return len(self.prefix_tokens) + len(self.prompt_tokens)
+        return self.specprefill_original_prompt_tokens or (
+            len(self.prefix_tokens) + len(self.prompt_tokens)
+        )
 
 
 class CallbackStreamer:
@@ -419,6 +458,8 @@ class _JobState:
     terminal_enqueued: bool = False
     detached: bool = False
     shutdown_requested: bool = False
+    # The engine's StartEvent: the request has left admission and is running.
+    started: bool = False
     first_token_batch_tokens: int = 0
     # Last PromptProgressEvent's elapsed time within the start→first-token
     # window: where prompt processing ended and generation began.
@@ -461,7 +502,14 @@ class NativeBackend:
         self.tool_call_open_id = tool_call_open_id
         self.request_logger = request_logger
         self.active = {}
+        # Admission is closed while draining; closed means the forced path has
+        # run. close() must still cancel a drain in progress, so the two are
+        # not one flag.
         self.closing = False
+        self.draining = False
+        self.closed = False
+        self.active_empty = threading.Event()
+        self.active_empty.set()
         self.lock = threading.RLock()
         self.status_snapshot = None
         self.status_snapshot_at = None
@@ -485,11 +533,12 @@ class NativeBackend:
         # why restarts stopped.
         self.engine_error = None
         self.terminals = queue.Queue()
-        # Recent completed requests' prompts and outputs — the n-gram
-        # corpus hint's evidence. Bounded rings; each entry is one
-        # request's token-id tuple.
+        # Recent completed requests' packed prompts and outputs — the n-gram
+        # corpus hint's evidence. Both rings are count-bounded; outputs are
+        # byte-bounded too because their scans cost their length.
         self.recent_prompts = collections.deque(maxlen=_NGRAM_HINT_RING)
         self.recent_outputs = collections.deque(maxlen=_NGRAM_HINT_RING)
+        self.recent_output_bytes = 0
         self.finalizer = threading.Thread(
             target=self._finalize_loop,
             name="richengine-http-finalizer",
@@ -648,7 +697,10 @@ class NativeBackend:
         )
 
     def is_ready(self):
-        # The engine's own ready folds in memory pressure and Metal health.
+        # A draining server may finish admitted work, but it must not invite
+        # new work. The engine's own ready folds in memory pressure and Metal.
+        if self.is_closing():
+            return False
         return self.status()["ready"] is True
 
     @staticmethod
@@ -807,6 +859,7 @@ class NativeBackend:
             flags=job.flags,
             shared_prefix_tokens=job.shared_prefix_tokens,
             branch_boundary_tokens=job.branch_boundary_tokens,
+            sparse_positions=job.sparse_positions,
         )
         return engine_runtime.GenerationRequest(
             frame, job.deadline, self._mask_provider(job), job.image_owner
@@ -861,7 +914,7 @@ class NativeBackend:
                     return
                 if state.call is None:
                     state.call = call
-                cancel = job.cancelled.is_set() or self.closing
+                cancel = job.cancelled.is_set() or state.shutdown_requested
             # A raise here is the call's callback error, which cancels it.
             self._on_event(state, event)
             if cancel:
@@ -890,8 +943,19 @@ class NativeBackend:
                     )
                 )
                 return None
+            self.active_empty.clear()
             self.active[job.request_id] = state
         return state, request, on_event, on_complete
+
+    def _remember_output(self, packed):
+        if len(packed) > _NGRAM_HINT_OUTPUT_BYTES:
+            return
+        if len(self.recent_outputs) == self.recent_outputs.maxlen:
+            self.recent_output_bytes -= len(self.recent_outputs[0])
+        self.recent_outputs.append(packed)
+        self.recent_output_bytes += len(packed)
+        while self.recent_output_bytes > _NGRAM_HINT_OUTPUT_BYTES:
+            self.recent_output_bytes -= len(self.recent_outputs.popleft())
 
     def _ngram_hint(self, job):
         """Whether the request looks like it will reuse earlier traffic:
@@ -906,7 +970,7 @@ class NativeBackend:
         # fixed emission format — the corpus's strongest reuse case.
         if job.constraint is not None or job.may_call_tools:
             return True
-        prompt = _pack_tokens(job.prefix_tokens) + _pack_tokens(job.prompt_tokens)
+        prompt = _job_prompt_bytes(job)
         if not prompt:
             return False
         for earlier in self.recent_prompts:
@@ -948,7 +1012,11 @@ class NativeBackend:
             with self.lock:
                 if not state.detached:
                     state.call = call
-                cancel = state.detached or self.closing or job.cancelled.is_set()
+                cancel = (
+                    state.detached
+                    or state.shutdown_requested
+                    or job.cancelled.is_set()
+                )
             if cancel:
                 call.cancel()
         except Exception as error:
@@ -1007,7 +1075,7 @@ class NativeBackend:
             ):
                 if (
                     state.detached
-                    or self.closing
+                    or state.shutdown_requested
                     or job.cancelled.is_set()
                 ):
                     call.cancel()
@@ -1100,6 +1168,8 @@ class NativeBackend:
         state.detach()
         if self.active.get(state.job.request_id) is state:
             del self.active[state.job.request_id]
+        if not self.active:
+            self.active_empty.set()
 
     def _on_event(self, state, event):
         job = state.job
@@ -1110,6 +1180,7 @@ class NativeBackend:
                 event.lane,
             )
             with self.lock:
+                state.started = True
                 job.cache = cache
             job.events.put(("start", None))
         elif isinstance(event, wire.PromptProgressEvent):
@@ -1227,7 +1298,9 @@ class NativeBackend:
                     if stop_sequence is not None
                     else self._FINISH_NAMES[done.reason]
                 ),
-                prompt_tokens=done.prompt_tokens,
+                prompt_tokens=(
+                    job.specprefill_original_prompt_tokens or done.prompt_tokens
+                ),
                 completion_tokens=(
                     len(state.streamer.token_ids)
                     if stop_sequence is not None
@@ -1285,12 +1358,10 @@ class NativeBackend:
             result = None
             error = APIError(503, "server is shutting down", "server_shutdown")
         trace_tokens(job, state.streamer, result, error)
-        self.recent_prompts.append(
-            _pack_tokens(job.prefix_tokens) + _pack_tokens(job.prompt_tokens)
-        )
-        self.recent_outputs.append(
-            _pack_tokens(getattr(state.streamer, "token_ids", ()))
-        )
+        self.recent_prompts.append(_job_prompt_bytes(job))
+        output_ids = getattr(state.streamer, "token_ids", ())
+        if len(output_ids) <= _NGRAM_HINT_OUTPUT_BYTES // 4:
+            self._remember_output(_pack_tokens(output_ids))
         self._record(job, result=result, error=error)
         job.events.put(("error", error) if error else ("done", result))
 
@@ -1384,10 +1455,73 @@ class NativeBackend:
         except Exception as logging_error:
             log_unexpected(logging_error)
 
+    def is_closing(self):
+        """Whether admission has closed, during a drain and after close."""
+        with self.lock:
+            return self.closing
+
+    def begin_drain(self):
+        """Close admission without cancelling requests the engine started.
+
+        Requests still waiting for native admission end as server_shutdown at
+        once. Requests already started keep streaming until their ordinary
+        terminal; close() remains the forced path and cancels them."""
+        waiting = []
+        calls = []
+        with self.lock:
+            if self.closed or self.draining:
+                return
+            self.closing = True
+            self.draining = True
+            for state in list(self.active.values()):
+                # RuntimeCall records StartEvent just before invoking the
+                # backend callback; either observation means the engine has
+                # admitted the request and started it.
+                call_started = state.call is not None and (
+                    getattr(state.call, "_start", None) is not None
+                )
+                if state.started or call_started or state.terminal_enqueued:
+                    continue
+                state.shutdown_requested = True
+                if state.call is not None:
+                    calls.append(state.call)
+                self._detach_locked(state)
+                waiting.append(state)
+        self.wakeup.set()
+        for call in calls:
+            call.cancel()
+        for state in waiting:
+            error = APIError(503, "server is shutting down", "server_shutdown")
+            self._record(state.job, error=error)
+            state.job.events.put(("error", error))
+
+    def wait_drained(self, timeout):
+        """Wait up to timeout seconds for every active request to finish."""
+        deadline = None if timeout is None else time.monotonic() + timeout
+        while True:
+            with self.lock:
+                if not self.active:
+                    return True
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                return False
+            self.active_empty.wait(remaining)
+
+    def drain(self, timeout):
+        """Drain started requests for up to timeout, then force close()."""
+        if timeout is not None and not 0 <= timeout < float("inf"):
+            raise ValueError(
+                "shutdown drain timeout must be a finite non-negative number"
+            )
+        self.begin_drain()
+        self.wait_drained(timeout)
+        self.close()
+
     def close(self):
         with self.lock:
-            if self.closing:
+            if self.closed:
                 return
+            self.closed = True
             self.closing = True
             calls = []
             for state in self.active.values():

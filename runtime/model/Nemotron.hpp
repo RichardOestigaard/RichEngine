@@ -114,6 +114,7 @@ namespace richengine::model {
   layout.packedSharedWidth = 3712;
   layout.moeSharedExpert = true;
   layout.moeUngatedExperts = true;
+  layout.moeSharedExpertUnitWeight = true;
   layout.moeRoutedScale = 2.5F;
   layout.rmsEpsilon = 1e-5F;
   layout.maskToken = 990;
@@ -185,6 +186,7 @@ namespace richengine::model {
   layout.packedSharedWidth = 5376;
   layout.moeSharedExpert = true;
   layout.moeUngatedExperts = true;
+  layout.moeSharedExpertUnitWeight = true;
   layout.moeRoutedScale = 5.0F;
   layout.moeLatentSize = 1024;
   layout.rmsEpsilon = 1e-5F;

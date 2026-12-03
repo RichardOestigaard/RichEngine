@@ -76,6 +76,12 @@ SERVER_FILES = (
     "http_security.py",
     "origins.py",
     "serve_options.py",
+    "unix_socket.py",
+    "audio.py",
+    "decisions.py",
+    "dfa.py",
+    "reply_guards.py",
+    "video.py",
     "thinking.py",
     "schema_validation.py",
     "crash_trace.py",
@@ -100,17 +106,24 @@ def digest(path):
 
 
 def stage_runtime(destination, version):
+    engine_files = ("richengine", "richengine.metallib", "richengine8.metallib")
     for folder, names in (
         ("install", INSTALL_FILES),
         ("install/tuning", TUNING_FILES),
         ("install/completions", COMPLETION_FILES),
         ("server", SERVER_FILES),
-        ("engine", ("richengine", "richengine.metallib", "richengine8.metallib")),
+        ("engine", engine_files),
     ):
         (destination / folder).mkdir()
         source = ROOT / ("build" if folder == "engine" else folder)
         for name in names:
             shutil.copy2(source / name, destination / folder / name)
+    # Width eight is an opt-in sibling engine. Its executable resolves both
+    # verify geometry metallibs beside itself, so engine/w8 is self-contained.
+    width8 = destination / "engine/w8"
+    width8.mkdir()
+    for name in engine_files:
+        shutil.copy2(ROOT / "build-w8" / name, width8 / name)
     # The family registry is data: every families/*.json ships, so a new
     # model needs no package-list edit.
     families_dir = destination / "install/families"

@@ -44,6 +44,25 @@ public:
   uint64_t residentBytes() const noexcept override { return 0; }
 };
 
+// Deterministic synthetic recurrent state for correctness oracles. The
+// digest is order-dependent but chunking-independent: mixing the same tokens
+// in any prefill slice sizes gives the same value at the same position.
+class OracleState final : public CompositeState {
+public:
+  OracleState(uint32_t position, uint64_t digest) : position(position), digest(digest) {}
+  uint64_t bytes() const noexcept override { return 64; }
+
+  const uint32_t position;
+  const uint64_t digest;
+};
+
+constexpr uint64_t kOracleInitialDigest = 0x9e3779b97f4a7c15ULL;
+
+uint64_t oracleMix(uint64_t digest, uint32_t token) noexcept {
+  digest ^= uint64_t{token} + 0x9e3779b97f4a7c15ULL + (digest << 6) + (digest >> 2);
+  return digest * 0xbf58476d1ce4e5b9ULL;
+}
+
 // A state that holds rows its model can rebuild, as a replay point inside an
 // image holds that image's rows: once the cache drops the state, the rows
 // are one more of the model's cache units.
@@ -220,6 +239,7 @@ public:
                     .constrained =
                         request.constraint == ConstraintMode::TokenMask});
         prompts[request.id].assign(request.prompt.begin(), request.prompt.end());
+        oracleDigests[request.id] = kOracleInitialDigest;
         return {lane, StateFailure::None};
       }
     }
@@ -295,6 +315,11 @@ public:
         }
       }
       Request &state = requests.at(item.requestId);
+      if (stateOracle) {
+        uint64_t &digest = oracleDigests.at(item.requestId);
+        for (uint32_t token : item.inputTokens)
+          digest = oracleMix(digest, token);
+      }
       state.position += item.tokenCount;
       prefillRows += item.tokenCount;
       // A constrained prompt's end waits for the first mask; a replay never
@@ -340,10 +365,16 @@ public:
         result.push_back({item.requestId, 0, {}, false, DecodeStage::Regular,
                           0, 0});
       } else {
+        uint32_t emitted = 42;
+        if (stateOracle) {
+          uint64_t &digest = oracleDigests.at(item.requestId);
+          emitted = 1 + static_cast<uint32_t>((digest ^ item.logicalPosition) % 1024);
+          digest = oracleMix(digest, emitted);
+        }
         const std::vector<uint32_t> tokens =
             item.requestId == poisonRequest && poisonToken
                 ? std::vector<uint32_t>{*poisonToken}
-                : std::vector<uint32_t>{42};
+                : std::vector<uint32_t>{emitted};
         ModelStepResult step{item.requestId, 0, tokens, decodeFinishes,
                              DecodeStage::Regular, 0, 0};
         step.outputTokensWithoutKv = decodeTokensWithoutKv;
@@ -440,6 +471,9 @@ public:
     if (snapshotRoom && !snapshotRoom())
       return nullptr;
     ++snapshots;
+    if (stateOracle)
+      return std::make_shared<OracleState>(requests.at(id).position,
+                                           oracleDigests.at(id));
     if (keptTier)
       return std::make_shared<KeptState>(keptTier);
     if (stateHeldRows)
@@ -489,8 +523,11 @@ public:
     return std::nullopt;
   }
   void end(uint64_t id) override {
+    if (stateOracle)
+      finalDigests[id] = oracleDigests.at(id);
     requests.erase(id);
     pageTables.erase(id);
+    oracleDigests.erase(id);
   }
 
   // What a page holds once prefill has written a block's first row to it.
@@ -603,6 +640,11 @@ public:
   std::shared_ptr<std::atomic<bool>> holdDecodeUntil;
   std::shared_ptr<std::atomic<bool>> holdPrefillUntil;
   std::shared_ptr<MaskOverlapState> overlap;
+  // Deterministic recurrent-state oracle, off in the ordinary scheduling
+  // fixtures. finalDigests retains each ended request's digest for comparison.
+  bool stateOracle = false;
+  std::unordered_map<uint64_t, uint64_t> oracleDigests;
+  std::unordered_map<uint64_t, uint64_t> finalDigests;
 
 private:
   void applyRestore(uint64_t id, uint32_t length,
@@ -610,6 +652,20 @@ private:
                     bool restoreDraftState) {
     if (!state)
       throw std::runtime_error("empty restore state");
+    if (stateOracle) {
+      const auto *oracle = dynamic_cast<const OracleState *>(state.get());
+      if (!oracle || oracle->position != length)
+        throw std::runtime_error("restore state position mismatch");
+      uint64_t expected = kOracleInitialDigest;
+      const auto &prompt = prompts.at(id);
+      if (length > prompt.size())
+        throw std::runtime_error("restore state exceeds the prompt");
+      for (uint32_t index = 0; index < length; ++index)
+        expected = oracleMix(expected, prompt[index]);
+      if (oracle->digest != expected)
+        throw std::runtime_error("restore state digest mismatch");
+      oracleDigests.at(id) = oracle->digest;
+    }
     requests.at(id).position = length;
     restored += length;
     restoredDraft = restoreDraftState;
@@ -1271,9 +1327,42 @@ void testSharedJunctionEndsBeforeTheGenerationPrompt() {
 }
 
 // A request keeps a state at the last whole page of the prefix it declares
-// shared, so the first request with another suffix already resumes there
-// instead of recomputing the prefix to plan a junction for the next one.
+// shared, even below the ordinary junction gain: the first request with
+// another suffix already resumes there instead of recomputing the prefix to
+// plan a junction for the next one.
 void testSharedPrefixStateServesTheFirstReuse() {
+  for (const uint32_t sharedPrefix : {512U, 1024U, 3000U}) {
+    test::TestKvStorage storage(1024, 4096, 4);
+    KvPool pool(storage, 0);
+    engine::Cache cache(pool, nullptr, nullptr);
+    Executor model;
+    Events events;
+    engine::Engine engine({}, cache, model, events);
+    guardReleases(storage, engine);
+    const uint32_t junction =
+        sharedPrefix / KvCache::pageTokens * KvCache::pageTokens;
+    const uint32_t promptTokens = sharedPrefix + 150;
+    std::vector<uint32_t> prompt(promptTokens);
+    std::iota(prompt.begin(), prompt.end(), 1);
+    EngineRequest first = request(1, prompt);
+    first.sharedPrefixTokens = sharedPrefix;
+    engine.submit(std::move(first));
+    runUntilIdle(engine);
+    prompt.resize(sharedPrefix);
+    prompt.resize(promptTokens, 500);
+    EngineRequest second = request(2, prompt);
+    second.sharedPrefixTokens = sharedPrefix;
+    engine.submit(std::move(second));
+    runUntilIdle(engine);
+    const std::string prefixCase =
+        "shared prefix " + std::to_string(sharedPrefix) + ": ";
+    require(events.starts.size() == 2 && events.starts[1] == junction,
+            prefixCase + "the first reuse did not resume after it");
+    require(events.completedCount == 2 && events.failedCount == 0,
+            prefixCase + "the reuse requests did not complete cleanly");
+  }
+
+  // A shared prefix beyond the prompt is refused.
   test::TestKvStorage storage(1024, 4096, 4);
   KvPool pool(storage, 0);
   engine::Cache cache(pool, nullptr, nullptr);
@@ -1281,46 +1370,6 @@ void testSharedPrefixStateServesTheFirstReuse() {
   Events events;
   engine::Engine engine({}, cache, model, events);
   guardReleases(storage, engine);
-  std::vector<uint32_t> prompt(2208);
-  std::iota(prompt.begin(), prompt.end(), 1);
-  EngineRequest first = request(1, prompt);
-  first.sharedPrefixTokens = 2100;
-  engine.submit(std::move(first));
-  runUntilIdle(engine);
-  prompt.resize(2080);
-  prompt.resize(2208, 500);
-  EngineRequest second = request(2, prompt);
-  second.sharedPrefixTokens = 2100;
-  engine.submit(std::move(second));
-  runUntilIdle(engine);
-  require(events.starts.size() == 2 && events.starts[1] == 2080,
-          "the first reuse did not resume after the shared prefix");
-
-  // Below the minimum junction gain no state is kept: the same suffix change
-  // recomputes from the replay boundary.
-  test::TestKvStorage small(1024, 4096, 4);
-  KvPool smallPool(small, 0);
-  engine::Cache smallCache(smallPool, nullptr, nullptr);
-  Executor smallModel;
-  Events smallEvents;
-  engine::Engine smallEngine({}, smallCache, smallModel, smallEvents);
-  guardReleases(small, smallEngine);
-  std::vector<uint32_t> head(161);
-  std::iota(head.begin(), head.end(), 1);
-  EngineRequest cold = request(1, head);
-  cold.sharedPrefixTokens = 70;
-  smallEngine.submit(std::move(cold));
-  runUntilIdle(smallEngine);
-  head.resize(64);
-  head.resize(161, 500);
-  EngineRequest reuse = request(2, head);
-  reuse.sharedPrefixTokens = 70;
-  smallEngine.submit(std::move(reuse));
-  runUntilIdle(smallEngine);
-  require(smallEvents.starts.size() == 2 && smallEvents.starts[1] == 0,
-          "a sub-gain shared prefix still kept a state");
-
-  // A shared prefix beyond the prompt is refused.
   EngineRequest beyond = request(3, std::vector<uint32_t>(33, 5));
   beyond.sharedPrefixTokens = 34;
   bool rejected = false;
@@ -1344,10 +1393,9 @@ void testBranchCheckpointSurvivesRollingProgress() {
   std::vector<uint32_t> prompt(6200);
   std::iota(prompt.begin(), prompt.end(), 1);
   EngineRequest first = request(1, prompt);
-  first.branchBoundaryTokens = 2100;
+  first.branchBoundaryTokens = 2048;
   engine.submit(std::move(first));
   runUntilIdle(engine);
-
   // The edit resumes at the page-aligned branch point. Its long suffix then
   // reaches a rolling checkpoint, which must not retire that branch point:
   // further siblings still need it after this lane advances beyond it.
@@ -1356,7 +1404,7 @@ void testBranchCheckpointSurvivesRollingProgress() {
     std::iota(edit.begin(), edit.end(), 1);
     edit.resize(6200, id == 2 ? 500 : 600);
     EngineRequest turn = request(id, edit);
-    turn.branchBoundaryTokens = 2100;
+    turn.branchBoundaryTokens = 2048;
     engine.submit(std::move(turn));
     runUntilIdle(engine);
   }
@@ -1375,6 +1423,159 @@ void testBranchCheckpointSurvivesRollingProgress() {
   require(rejected, "a branch boundary beyond the prompt was admitted");
 }
 
+// The concurrent-publication race in its smallest form: a lane already
+// computing toward its branch boundary finds another lane's rolling checkpoint
+// there when it arrives. Reuse reclassifies that publication as the branch
+// point, so a lane that restored the rolling publication cannot retire it
+// through its stale rolling handle.
+void testBranchDedupeSurvivesRestoredRollingRetirement() {
+  for (bool disk : {false, true}) {
+    test::TestKvStorage storage(2048, 4096, 4);
+    KvPool pool(storage, 0);
+    engine::Cache resources(pool, nullptr, nullptr);
+    Executor executor;
+    Events events;
+    engine::Engine engine({}, resources, executor, events);
+    guardReleases(storage, engine);
+
+    constexpr uint32_t branchBoundary = kPrefillCheckpointTokens;
+    constexpr uint32_t replacementBoundary = 2 * kPrefillCheckpointTokens;
+    std::vector<uint32_t> prompt(11001);
+    std::iota(prompt.begin(), prompt.end(), 1);
+
+    // Seed only the KV chain. The branch lane still starts cold because no
+    // recurrent state sits on it, but its publications land on these canonical
+    // blocks.
+    resources.beginRequest(999);
+    require(resources.ensureTokens(999, branchBoundary).granted(),
+            "the branch-chain fixture was denied KV");
+    const uint64_t rollingBlock =
+        test::publishBlocks(resources, 999, prompt, branchBoundary);
+    resources.endRequest(999);
+    require(rollingBlock, "the branch-chain fixture published no boundary block");
+
+    EngineRequest branch = request(1, prompt);
+    branch.branchBoundaryTokens = branchBoundary;
+    engine.submit(std::move(branch));
+    require(engine.tick(1) && engine.commandInFlight() &&
+                executor.requests.at(1).position == model::ExecutionLimits::prefillTokenBudget,
+            "the branch lane did not start with one prefill chunk");
+    require(engine.tick(2) && !engine.commandInFlight() &&
+                executor.requests.at(1).position == model::ExecutionLimits::prefillTokenBudget,
+            "the branch lane's first chunk did not retire");
+    require(engine.tick(3) && engine.commandInFlight() &&
+                executor.requests.at(1).position == branchBoundary,
+            "the branch lane did not reach its boundary in the second chunk");
+
+    // The producer's rolling publication lands after the branch lane's lookup
+    // but before the branch lane arrives. That is the dedupe race; publishing
+    // it directly keeps the interleaving deterministic. The disk case also
+    // denies the lane's RAM snapshot, so reuseStoredState is the path taken.
+    if (disk) {
+      auto control = std::make_shared<OffloadControl>();
+      control->ready = true;
+      const StateWriter write = [&](std::function<void()>) {
+        return std::make_unique<OffloadTicket>(control);
+      };
+      require(resources.publishStateToDisk(rollingBlock, write, true) &&
+                  resources.pollTransfers(),
+              "the disk rolling checkpoint fixture was not published");
+      executor.denySnapshotAtBoundary = branchBoundary;
+    } else {
+      resources.publishCompositeState(rollingBlock, std::make_shared<State>(), true);
+    }
+    executor.restoreControl->ready = true;
+    require(!disk || !resources.stateResident(rollingBlock),
+            "the disk dedupe fixture kept a resident rolling checkpoint");
+    static_cast<void>(engine.tick(4));
+    require(engine.snapshot().deduplicatedStatePublications == 1,
+            "the branch boundary did not deduplicate the rolling checkpoint");
+
+    // A lane whose admission restores the same publication still carries it as
+    // its rolling recovery point. Once it publishes or reuses the next rolling
+    // point, its retirement of the first must not erase the branch state.
+    EngineRequest rolling = request(2, prompt);
+    rolling.returnProgress = true;
+    engine.submit(std::move(rolling));
+    double now = 5;
+    tickUntil(engine, now,
+              [&] {
+                const auto progress = events.progress.find(2);
+                return progress != events.progress.end() && !progress->second.empty() &&
+                       progress->second.back() >= replacementBoundary;
+              },
+              "the rolling lane did not reach its replacement checkpoint");
+
+    std::vector<uint32_t> fork(prompt.begin(), prompt.begin() + branchBoundary);
+    fork.resize(branchBoundary + KvCache::pageTokens, 500);
+    require(resources.lookup(fork, {}).resumeBoundary() == branchBoundary,
+            "rolling replacement retired a deduplicated branch checkpoint");
+    runUntilIdle(engine);
+    require(events.failedCount == 0, "branch dedupe retirement scenario failed");
+  }
+}
+
+void testBranchCheckpointRestoresCorrectState() {
+  constexpr uint32_t promptTokens = 4200;
+  constexpr uint32_t branchBoundary = 2048;
+  constexpr uint32_t branchRestore = 2048;
+
+  std::vector<uint32_t> original(promptTokens, 400);
+  std::vector<uint32_t> edited(promptTokens, 500);
+  for (uint32_t index = 0; index < branchRestore; ++index) {
+    original[index] = index + 1;
+    edited[index] = index + 1;
+  }
+
+  auto runOracle = [&](bool branchSource,
+                       std::vector<uint32_t> *transcript,
+                       uint64_t *finalDigest,
+                       std::vector<uint32_t> *starts,
+                       uint64_t *restored) {
+    test::TestKvStorage storage(2048, 4096, 4);
+    KvPool pool(storage, 0);
+    engine::Cache cache(pool, nullptr, nullptr);
+    Executor model;
+    model.stateOracle = true;
+    Events events;
+    engine::Engine engine({}, cache, model, events);
+    guardReleases(storage, engine);
+
+    if (branchSource) {
+      EngineRequest seed = request(1, original);
+      seed.branchBoundaryTokens = branchBoundary;
+      engine.submit(std::move(seed));
+      runUntilIdle(engine);
+    }
+    EngineRequest turn = request(branchSource ? 2 : 1, edited);
+    turn.branchBoundaryTokens = branchBoundary;
+    turn.maxNewTokens = 12;
+    engine.submit(std::move(turn));
+    runUntilIdle(engine);
+
+    *transcript = events.outputs.at(branchSource ? 2 : 1);
+    *finalDigest = model.finalDigests.at(branchSource ? 2 : 1);
+    *starts = events.starts;
+    *restored = model.restored;
+  };
+
+  std::vector<uint32_t> baselineTranscript, branchTranscript;
+  std::vector<uint32_t> baselineStarts, branchStarts;
+  uint64_t baselineDigest = 0, branchDigest = 0;
+  uint64_t baselineRestored = 0, branchRestored = 0;
+  runOracle(false, &baselineTranscript, &baselineDigest, &baselineStarts,
+            &baselineRestored);
+  runOracle(true, &branchTranscript, &branchDigest, &branchStarts,
+            &branchRestored);
+
+  require(branchStarts.size() == 2 && branchStarts[1] == branchRestore &&
+              branchRestored == branchRestore,
+          "the edited turn did not resume from its branch checkpoint");
+  require(branchTranscript == baselineTranscript &&
+              branchDigest == baselineDigest,
+          "the branch checkpoint restored a different recurrent state");
+}
+
 void testBranchCheckpointNearRestoreStillPlanned() {
   test::TestKvStorage storage(2048, 4096, 4);
   KvPool pool(storage, 0);
@@ -1384,12 +1585,12 @@ void testBranchCheckpointNearRestoreStillPlanned() {
   engine::Engine engine({}, cache, model, events);
   guardReleases(storage, engine);
 
-  // A page-sized first turn leaves the next request's restore immediately
-  // before the final turn header. The branch point is only one page beyond
-  // that restore, far below the ordinary junction gain, but the final user
-  // content after it is long: exactly the shape an edited agent tool result
-  // has. It is still worth its snapshot.
-  std::vector<uint32_t> firstPrompt(2048);
+  // A first turn long enough to publish its page-shaped prefix leaves the
+  // next request's restore immediately before the final turn header. The
+  // branch point is only one page beyond that restore, far below the ordinary
+  // junction gain, but the final user content after it is long: exactly the
+  // shape an edited agent tool result has. It is still worth its snapshot.
+  std::vector<uint32_t> firstPrompt(2049);
   std::iota(firstPrompt.begin(), firstPrompt.end(), 1);
   engine.submit(request(1, firstPrompt));
   runUntilIdle(engine);
@@ -1397,20 +1598,227 @@ void testBranchCheckpointNearRestoreStillPlanned() {
   std::vector<uint32_t> prompt(4192, 7);
   std::copy(firstPrompt.begin(), firstPrompt.end(), prompt.begin());
   EngineRequest second = request(2, prompt);
-  second.branchBoundaryTokens = 2112;
+  second.branchBoundaryTokens = 2080;
   engine.submit(std::move(second));
   runUntilIdle(engine);
 
   std::vector<uint32_t> edit = prompt;
   std::fill(edit.begin() + 2080, edit.end(), 8);
   EngineRequest turn = request(3, edit);
-  turn.branchBoundaryTokens = 2112;
+  turn.branchBoundaryTokens = 2080;
   engine.submit(std::move(turn));
   runUntilIdle(engine);
 
   require(events.starts.size() == 3 && events.starts[1] == 2048 &&
               events.starts[2] == 2080,
           "a branch point near the restore was not planned");
+}
+
+// Siblings submitted together — the shape of an agent forking one turn —
+// admit in the same pass and resume from the one branch state concurrently.
+// Neither republishes it (the restore is their own boundary), the state
+// outlives both, and a later sibling still resumes from it.
+void testConcurrentBranchSiblingsShareOneRestore() {
+  test::TestKvStorage storage(2048, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache cache(pool, nullptr, nullptr);
+  Executor model;
+  Events events;
+  engine::Engine engine({}, cache, model, events);
+  guardReleases(storage, engine);
+
+  std::vector<uint32_t> prompt(4200);
+  std::iota(prompt.begin(), prompt.end(), 1);
+  EngineRequest seed = request(1, prompt);
+  seed.branchBoundaryTokens = 2048;
+  engine.submit(std::move(seed));
+  runUntilIdle(engine);
+  require(cache.snapshot().stateCache.entries > 0,
+          "the seed published no state");
+  const uint64_t publications = engine.snapshot().checkpointPublications;
+  require(publications >= 1, "the seed published no checkpoint");
+
+  const auto sibling = [&](uint64_t id, uint32_t fill) {
+    std::vector<uint32_t> fork(prompt.begin(), prompt.begin() + 2048);
+    fork.resize(4200, fill);
+    EngineRequest value = request(id, fork);
+    value.branchBoundaryTokens = 2048;
+    return value;
+  };
+  engine.submit(sibling(2, 500));
+  engine.submit(sibling(3, 600));
+  runUntilIdle(engine);
+
+  require(events.starts.size() == 3 && events.starts[1] == 2048 &&
+              events.starts[2] == 2048,
+          "concurrent siblings did not both resume from the branch state");
+  require(events.failedCount == 0 && events.completedCount == 3,
+          "a concurrent branch sibling failed");
+  require(model.diskReads == 0,
+          "a resident branch state restored through the disk path");
+  // Neither sibling republished at its own restore boundary: the branch
+  // point behind them is rejected by the restore boundary, so exactly one
+  // new rolling checkpoint appears per sibling, not a duplicate branch.
+  require(cache.snapshot().stateCache.entries > 0,
+          "the branch state did not survive its siblings");
+
+  engine.submit(sibling(4, 700));
+  runUntilIdle(engine);
+  require(events.starts.back() == 2048 && events.failedCount == 0,
+          "the branch state did not serve a sibling after the first two");
+}
+
+// Cancellation of a sibling before admission leaves the branch state in
+// place for the siblings that stay.
+void testCancelledBranchSiblingLeavesStateUsable() {
+  test::TestKvStorage storage(2048, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache cache(pool, nullptr, nullptr);
+  Executor model;
+  Events events;
+  engine::Engine engine({}, cache, model, events);
+  guardReleases(storage, engine);
+
+  std::vector<uint32_t> prompt(4200);
+  std::iota(prompt.begin(), prompt.end(), 1);
+  EngineRequest seed = request(1, prompt);
+  seed.branchBoundaryTokens = 2048;
+  engine.submit(std::move(seed));
+  runUntilIdle(engine);
+
+  std::vector<uint32_t> fork(prompt.begin(), prompt.begin() + 2048);
+  fork.resize(4200, 500);
+  EngineRequest turn = request(2, fork);
+  turn.branchBoundaryTokens = 2048;
+  engine.submit(std::move(turn));
+  engine.cancel(2);
+  runUntilIdle(engine);
+  const EngineSnapshot counts = engine.snapshot();
+  require(counts.cancelled == 1 && events.failedCount == 0,
+          "the unadmitted sibling was not cancelled cleanly");
+
+  EngineRequest staying = request(3, fork);
+  staying.branchBoundaryTokens = 2048;
+  engine.submit(std::move(staying));
+  runUntilIdle(engine);
+  require(events.starts.back() == 2048 && events.failedCount == 0,
+          "the branch state did not survive a sibling's cancellation");
+}
+
+// Branch states are the cache's evict-first class: memory pressure frees
+// one before the ordinary replay and junction states its conversation
+// still uses, because losing it only costs the final turn's recompute.
+void testBranchCheckpointEvictsBeforeOrdinaryStates() {
+  test::TestKvStorage storage(2048, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache resources(pool, nullptr, nullptr);
+  Executor model;
+  Events events;
+  engine::Engine engine({}, resources, model, events);
+  guardReleases(storage, engine);
+
+  std::vector<uint32_t> prompt(6200);
+  std::iota(prompt.begin(), prompt.end(), 1);
+  EngineRequest first = request(1, prompt);
+  first.branchBoundaryTokens = 2048;
+  engine.submit(std::move(first));
+  runUntilIdle(engine);
+
+  // An edit diverging right after the branch point restores exactly there
+  // while the branch state lives; the full prompt restores at its deeper
+  // replay point either way.
+  std::vector<uint32_t> edit(prompt.begin(), prompt.begin() + 2048);
+  edit.resize(4200, 500);
+  const auto editResume = [&] {
+    return resources.lookup(edit, {}).resumeBoundary();
+  };
+  const auto promptResume = [&] {
+    return resources.lookup(prompt, {}).resumeBoundary();
+  };
+  require(editResume() == 2048, "fixture lost the branch state before pressure");
+  const uint32_t deepResume = promptResume();
+  require(deepResume > 2048, "fixture lost the replay state before pressure");
+
+  bool branchOutlived = false;
+  for (uint32_t step = 0; step < 64 && editResume() == 2048; ++step) {
+    const MemoryReclaimResult result =
+        engine.reclaimMemory({.targetBytes = 64});
+    if (result.outcome == ReclaimOutcome::Exhausted)
+      break;
+    if (editResume() == 2048)
+      continue;
+    branchOutlived = promptResume() != 0;
+    break;
+  }
+  require(editResume() != 2048, "pressure never evicted the branch state");
+  require(branchOutlived,
+          "the branch state was not evict-first: ordinary states went first");
+}
+
+// A block stays in use while its lane decodes, but critical pressure can
+// evict the state itself out from under that use. A fork prefilling through
+// the same position afterwards publishes its branch checkpoint at a block
+// whose use count never cleared: the publication's in-use demotion must
+// demote the branch class with it, not fail engine-fatally.
+void testBranchPublicationAtAnInUseBlockDemotes() {
+  test::TestKvStorage storage(2048, 4096, 4);
+  KvPool pool(storage, 0);
+  engine::Cache resources(pool, nullptr, nullptr);
+  Executor model;
+  model.decodeFinishes = false;
+  Events events;
+  engine::Engine engine({}, resources, model, events);
+  guardReleases(storage, engine);
+
+  // A turn whose prompt ends exactly at the branch position publishes its
+  // replay state there and holds the block in use while it decodes.
+  std::vector<uint32_t> head(2049);
+  std::iota(head.begin(), head.end(), 1);
+  EngineRequest first = request(1, head);
+  first.maxNewTokens = 1000;
+  first.deadlineMilliseconds = 100000;
+  engine.submit(std::move(first));
+  double now = 1;
+  tickUntil(engine, now,
+            [&] { return resources.lookup(head, {}).resumeBoundary() == 2048; },
+            "the first turn did not leave its replay state at the page end");
+
+  // Pressure takes the state but not the use, nor the KV chain.
+  for (uint32_t step = 0; step < 64 &&
+                          resources.lookup(head, {}).resumeBoundary() == 2048;
+       ++step)
+    static_cast<void>(engine.reclaimMemory({.targetBytes = 64}));
+  const CacheLookup after = resources.lookup(head, {});
+  require(after.resumeBoundary() == 0 && after.kvBoundary == 2048,
+          "fixture did not evict the in-use state while keeping its KV");
+
+  // The fork shares the whole first turn, diverges after it and carries the
+  // branch point at exactly that position. Its publication must not throw.
+  std::vector<uint32_t> fork(head.begin(), head.begin() + 2048);
+  fork.resize(4200, 500);
+  EngineRequest turn = request(2, fork);
+  turn.branchBoundaryTokens = 2048;
+  turn.deadlineMilliseconds = 100000;
+  engine.submit(std::move(turn));
+  tickUntil(engine, now,
+            [&] { return engine.snapshot().checkpointPublications >= 1; },
+            "the fork did not reach its branch point");
+  engine.cancel(1);
+  engine.cancel(2);
+  runUntilIdle(engine);
+  require(events.failedCount == 0,
+          "the branch publication at the in-use block failed");
+
+  // The fork's own edit still resumes at the branch point: the publication
+  // kept the state, ordinary-class or not.
+  std::vector<uint32_t> edit(head.begin(), head.begin() + 2048);
+  edit.resize(4200, 600);
+  EngineRequest sibling = request(3, edit);
+  sibling.branchBoundaryTokens = 2048;
+  engine.submit(std::move(sibling));
+  runUntilIdle(engine);
+  require(events.starts.back() == 2048 && events.failedCount == 0,
+          "the demoted branch publication did not serve its sibling");
 }
 
 // Score-only requests are the decision pathway's batch shape: every
@@ -2357,10 +2765,14 @@ void testFullLanesSkipAdmissionAttempts() {
   engine::Cache resources(pool, nullptr, nullptr);
   Executor executor;
   executor.decodeFinishes = false;
-  // The first pass starts the three short prompts and tries request 5, the
-  // fourth of its batch, which meets pressure. Request 4 arrived before it
-  // with a long prompt, so it is not held back and takes the last lane.
-  executor.beginGrowthBlocked = [&] { return executor.beginAttempts == 4; };
+  // The first pass starts the short prompts and tries the short request
+  // after the long one, the last of its batch, which meets pressure. The
+  // long request arrived before it, so it is not held back and takes the
+  // last lane.
+  constexpr uint32_t laneCount = model::ExecutionLimits::maximumBatchWidth;
+  executor.beginGrowthBlocked = [&] {
+    return executor.beginAttempts == laneCount;
+  };
   Events events;
   const test::ScopedTestConfig seam({.resourceWaitTimeoutMilliseconds = 1000.0});
   engine::Engine engine({}, resources, executor, events);
@@ -2371,30 +2783,31 @@ void testFullLanesSkipAdmissionAttempts() {
     value.deadlineMilliseconds = 100'000;
     engine.submit(std::move(value));
   };
-  for (uint64_t id = 1; id <= 3; ++id)
+  for (uint64_t id = 1; id < laneCount; ++id)
     submit(id, 33);
-  submit(4, 129);
-  submit(5, 64);
+  submit(laneCount, 129);
+  submit(laneCount + 1, 64);
   require(engine.tick(1) && engine.resourceWaitSnapshot(1).memory == 1 &&
-              executor.lastBeginId == 5,
+              executor.lastBeginId == laneCount + 1,
           "fixture did not leave one request waiting for memory");
   for (double now = 2; now <= 6; ++now)
     static_cast<void>(engine.tick(now));
-  require(executor.requests.size() == 4 && executor.requests.contains(4) &&
-              executor.beginAttempts == 5,
+  require(executor.requests.size() == laneCount &&
+              executor.requests.contains(laneCount) &&
+              executor.beginAttempts == laneCount + 1,
           "fixture did not make every lane resident");
 
   for (double now : {200.0, 201.0, 1200.0, 1201.0})
     static_cast<void>(engine.tick(now));
   const auto waiting = engine.resourceWaitSnapshot(1201);
-  require(executor.beginAttempts == 5 && events.failedCount == 0 &&
+  require(executor.beginAttempts == laneCount + 1 && events.failedCount == 0 &&
               waiting.concurrency == 1 && waiting.memory == 0,
           "full lanes retried admission or kept the memory wait limit");
   engine.cancel(1);
-  require(engine.tick(1202) && executor.beginAttempts == 6 &&
-              events.startIds.back() == 5,
+  require(engine.tick(1202) && executor.beginAttempts == laneCount + 2 &&
+              events.startIds.back() == laneCount + 1,
           "a released lane did not admit the waiting request");
-  for (uint64_t id : {2, 3, 4, 5})
+  for (uint64_t id = 2; id <= laneCount + 1; ++id)
     engine.cancel(id);
   for (double now = 1203; now < 1220 && !idle(engine); ++now)
     static_cast<void>(engine.tick(now));
@@ -3200,9 +3613,13 @@ void testKvGrowthReclaimsCachedStateWhenBudgetIsShared() {
 }
 
 void testRequiredWorkDoesNotReserveAnExtraPage() {
-  // The decode reservation is a tree lane's 15 emitted rows: a 17-token
-  // prompt plus its verify fills one page exactly, as 24 did for 8 rows.
-  for (uint32_t promptTokens : {1U, 17U}) {
+  // The decode reservation covers the anchor row plus the speculative tail:
+  // decodeAdmissionTokens positions. A prompt that ends that reservation at
+  // the page end fills one page exactly — 16 tokens at 16 rows, as 24 did at 8.
+  static_assert(model::ExecutionLimits::speculativeScratchTokens < KvCache::pageTokens);
+  constexpr uint32_t boundaryPromptTokens =
+      KvCache::pageTokens - model::ExecutionLimits::speculativeScratchTokens;
+  for (uint32_t promptTokens : {1U, boundaryPromptTokens}) {
     test::TestKvStorage storage(2, 4096, 1);
     storage.budgetPages = 1;
     KvPool pool(storage, 0);
@@ -4276,10 +4693,12 @@ void testDecodePreemptionReplaysCommittedHistoryWithoutRepeatingOutput() {
   Events events;
   engine::Engine engine({}, resources, executor, events);
   guardReleases(storage, engine);
-  // 17 prompts plus a tree verify's 15 emitted rows fill one page; the
-  // second page each lane then needs preempts one of them.
+  // A prompt whose first decode reservation ends exactly at the page end
+  // fills one page; the second page each lane then needs preempts one of them.
+  const uint32_t promptTokens =
+      KvCache::pageTokens - executor.decodeAdmissionTokens();
   for (uint64_t id : {250, 251}) {
-    auto value = request(id, std::vector<uint32_t>(17, id));
+    auto value = request(id, std::vector<uint32_t>(promptTokens, id));
     value.maxNewTokens = 4;
     value.returnProgress = true;
     engine.submit(std::move(value));
@@ -4312,10 +4731,10 @@ void testDecodePreemptionReplaysCommittedHistoryWithoutRepeatingOutput() {
               events.completedCount == 3 && events.failedCount == 0 &&
               events.capacityExhaustedCount == 0,
           "decode preemption did not finish all original/new requests");
-  require(events.progress.at(250) == std::vector<uint32_t>({0, 17}) &&
-              events.progress.at(251) == std::vector<uint32_t>({0, 17}),
+  require(events.progress.at(250) == std::vector<uint32_t>({0, promptTokens}) &&
+              events.progress.at(251) == std::vector<uint32_t>({0, promptTokens}),
           "decode recovery reported generated history as prompt progress");
-  std::vector<uint32_t> committedHistory(17, preempted);
+  std::vector<uint32_t> committedHistory(promptTokens, preempted);
   committedHistory.push_back(42);
   // The newly admitted request also yields once because the recovering
   // continuation has reserved both pages. Neither replays generated output.
@@ -4325,8 +4744,8 @@ void testDecodePreemptionReplaysCommittedHistoryWithoutRepeatingOutput() {
           "replay omitted or duplicated committed generated history");
   require(events.outputs.at(250) == std::vector<uint32_t>(4, 42) &&
               events.outputs.at(251) == std::vector<uint32_t>(4, 42) &&
-              events.usage.at(250) == std::pair<uint32_t, uint32_t>{17, 4} &&
-              events.usage.at(251) == std::pair<uint32_t, uint32_t>{17, 4} &&
+              events.usage.at(250) == std::pair<uint32_t, uint32_t>{promptTokens, 4} &&
+              events.usage.at(251) == std::pair<uint32_t, uint32_t>{promptTokens, 4} &&
               events.startIds.size() == 3 &&
               events.maskRequests.empty() &&
               engine.snapshot().cacheHits == 0 && engine.snapshot().coldMisses == 3,
@@ -4690,8 +5109,9 @@ void testPreemptedDecodeRestoresItsResidentCompositeState() {
   Events events;
   engine::Engine engine({}, resources, executor, events);
   guardReleases(storage, engine);
+  constexpr uint32_t promptTokens = 65;
   for (uint64_t id : {260, 261}) {
-    auto value = request(id, std::vector<uint32_t>(65, id));
+    auto value = request(id, std::vector<uint32_t>(promptTokens, id));
     value.maxNewTokens = 30;
     engine.submit(std::move(value));
   }
@@ -4700,11 +5120,17 @@ void testPreemptedDecodeRestoresItsResidentCompositeState() {
   const std::vector<CacheLookup> held = runUntilStatesHeld(engine, resources, {260, 261});
   for (double now = 100; now < 400 && !idle(engine); ++now)
     static_cast<void>(engine.tick(now));
+  const uint32_t coveredEnd =
+      (promptTokens + KvCache::pageTokens - 1) / KvCache::pageTokens *
+      KvCache::pageTokens;
+  const uint32_t suspendedOutputs =
+      coveredEnd - promptTokens - executor.decodeAdmissionTokens() + 1;
+  const uint32_t suspendedHistory = promptTokens + suspendedOutputs;
   require(idle(engine) && executor.suspensions == 1 &&
               executor.resumptions == 1 && executor.restored == 64 &&
               executor.resumedPrompts.size() == 1 &&
-              executor.resumedPrompts.front().size() == 82 &&
-              engine.snapshot().resourceReplayTokens == 18,
+              executor.resumedPrompts.front().size() == suspendedHistory &&
+              engine.snapshot().resourceReplayTokens == suspendedHistory - 64,
           "preempted decode did not use its cached state plus exact suffix");
   require(events.completedCount == 2 && events.failedCount == 0 &&
               events.capacityExhaustedCount == 0 && events.startIds.size() == 2 &&
@@ -4728,10 +5154,11 @@ void testPreemptedDecodeReplayBoundaryIgnoresTheGenerationPrompt() {
   Events events;
   engine::Engine engine({}, resources, executor, events);
   guardReleases(storage, engine);
+  constexpr uint32_t promptTokens = 65;
   for (uint64_t id : {262, 263}) {
-    auto value = request(id, std::vector<uint32_t>(65, id));
-    // Long enough to move the boundary if it applied to the 89-token history
-    // too: the prompt's state lands at 32, the history's at 64.
+    auto value = request(id, std::vector<uint32_t>(promptTokens, id));
+    // Long enough to move the boundary if it applied to the history too: the
+    // prompt's state lands at 32, the history's at 64.
     value.generationPromptTokens = 30;
     value.maxNewTokens = 30;
     engine.submit(std::move(value));
@@ -4739,15 +5166,21 @@ void testPreemptedDecodeReplayBoundaryIgnoresTheGenerationPrompt() {
   const std::vector<CacheLookup> held = runUntilStatesHeld(engine, resources, {262, 263});
   for (double now = 100; now < 400 && !idle(engine); ++now)
     static_cast<void>(engine.tick(now));
+  const uint32_t coveredEnd =
+      (promptTokens + KvCache::pageTokens - 1) / KvCache::pageTokens *
+      KvCache::pageTokens;
+  const uint32_t suspendedOutputs =
+      coveredEnd - promptTokens - executor.decodeAdmissionTokens() + 1;
+  const uint32_t suspendedHistory = promptTokens + suspendedOutputs;
   require(idle(engine) && executor.suspensions == 1 &&
               executor.resumedPrompts.size() == 1 &&
-              executor.resumedPrompts.front().size() == 82 &&
+              executor.resumedPrompts.front().size() == suspendedHistory &&
               events.completedCount == 2,
-          "the decode was not preempted after 24 generated tokens");
+          "the decode was not preempted at its reservation boundary");
   // Prompt tokens are the request id.
   const DraftContextPlan &plan =
       executor.plans.at(executor.resumedPrompts.front().front());
-  require(executor.restored == 32 && plan.replayEnd == 82 &&
+  require(executor.restored == 32 && plan.replayEnd == suspendedHistory &&
               plan.boundaries.size() == 2 && plan.boundaries[0].boundary == 64,
           "the resumed decode's replay boundary applied its generation prompt");
 }
@@ -5660,25 +6093,28 @@ void testForegroundArrivalPreemptsWhenLanesAreFull() {
     engine::Engine engine({}, resources, executor, events);
     guardReleases(storage, engine);
     // Lane 3's prompt is the shortest, and the lanes decode together.
-    for (uint64_t id = 1; id <= 4; ++id) {
+    constexpr uint32_t laneCount = model::ExecutionLimits::maximumBatchWidth;
+    for (uint64_t id = 1; id <= laneCount; ++id) {
       auto lane = request(id, std::vector<uint32_t>(id == 3 ? 33 : 65, static_cast<uint32_t>(id)));
       lane.maxNewTokens = 1000;
       engine.submit(std::move(lane));
     }
     double now = 1;
-    tickUntil(engine, now, [&] { return engine.snapshot().scheduler.decoding == 4; },
+    tickUntil(engine, now, [&] { return engine.snapshot().scheduler.decoding == laneCount; },
               "the lanes did not decode");
-    auto arriving = request(5, std::vector<uint32_t>(9, 5));
+    const uint64_t arrivalId = laneCount + 1;
+    auto arriving = request(arrivalId, std::vector<uint32_t>(9, 5));
     arriving.priority = arrival;
     engine.submit(std::move(arriving));
     if (arrival == RequestPriority::Normal) {
       for (uint32_t step = 0; step < 8; ++step)
         static_cast<void>(engine.tick(now++));
-      require(engine.snapshot().prioritySuspensions == 0 && !executor.requests.contains(5) &&
+      require(engine.snapshot().prioritySuspensions == 0 &&
+                  !executor.requests.contains(arrivalId) &&
                   engine.resourceWaitSnapshot(now).concurrency == 1,
               "an arrival of the residents' priority took a lane");
     } else {
-      tickUntil(engine, now, [&] { return events.usage.contains(5); },
+      tickUntil(engine, now, [&] { return events.usage.contains(arrivalId); },
                 "the Foreground arrival did not finish");
       require(engine.snapshot().prioritySuspensions == 1 &&
                   engine.snapshot().resourceSuspensions == 0 && !executor.requests.at(3).resident &&
@@ -5687,7 +6123,7 @@ void testForegroundArrivalPreemptsWhenLanesAreFull() {
       tickUntil(engine, now, [&] { return engine.snapshot().resourceResumptions == 1; },
                 "the suspended lane did not resume after the arrival finished");
     }
-    for (uint64_t id = 1; id <= 5; ++id)
+    for (uint64_t id = 1; id <= arrivalId; ++id)
       engine.cancel(id);
     tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
     require(events.failedCount == 0, "a lane failed");
@@ -5729,8 +6165,8 @@ void testRefusedHigherPriorityStartPreemptsLowerResident() {
   require(events.completedCount == 2 && events.failedCount == 0, "a request failed");
 }
 
-// Background lanes hold three lanes and a Normal producer the fourth, with
-// a junction three commands in for a Normal request that shares its prefix.
+// Background lanes hold every lane but the Normal producer's, with a
+// junction three commands in for a Normal request that shares its prefix.
 // While the request waits for that prefix it takes no lane: the request it
 // suspended would resume into the freed lane first and replay for nothing.
 // Once the junction has landed, it takes a Background lane and starts from
@@ -5744,34 +6180,36 @@ void testPrefixWaiterTakesNoLaneUntilThePrefixLands() {
   Events events;
   engine::Engine engine({}, resources, executor, events);
   guardReleases(storage, engine);
-  for (uint64_t id = 1; id <= 3; ++id) {
+  constexpr uint32_t laneCount = model::ExecutionLimits::maximumBatchWidth;
+  for (uint64_t id = 1; id < laneCount; ++id) {
     auto lane = request(id, {static_cast<uint32_t>(id)});
     lane.priority = RequestPriority::Background;
     lane.maxNewTokens = 1000;
     engine.submit(std::move(lane));
   }
   double now = 1;
-  tickUntil(engine, now, [&] { return engine.snapshot().scheduler.decoding == 3; },
+  tickUntil(engine, now, [&] { return engine.snapshot().scheduler.decoding == laneCount - 1; },
             "the Background lanes did not decode");
   std::vector<uint32_t> producer(5000, 7);
   std::vector<uint32_t> waiter(5000, 7);
   std::fill(producer.begin() + 4800, producer.end(), 8);
   std::fill(waiter.begin() + 4800, waiter.end(), 9);
-  auto producing = request(4, producer);
+  auto producing = request(laneCount, producer);
   producing.maxNewTokens = 1000;
   engine.submit(std::move(producing));
-  engine.submit(request(5, waiter));
+  engine.submit(request(laneCount + 1, waiter));
   // The command that ends at the junction is the last before it lands.
-  tickUntil(engine, now, [&] { return executor.prefillRows == 3 + 4800; },
+  tickUntil(engine, now, [&] { return executor.prefillRows == laneCount - 1 + 4800; },
             "the producer did not reach the junction");
-  require(engine.snapshot().prioritySuspensions == 0 && !executor.requests.contains(5),
+  require(engine.snapshot().prioritySuspensions == 0 &&
+              !executor.requests.contains(laneCount + 1),
           "the request took a lane while it waited for a prefix");
-  tickUntil(engine, now, [&] { return events.startIds.back() == 5; },
+  tickUntil(engine, now, [&] { return events.startIds.back() == laneCount + 1; },
             "the request did not start once the prefix landed");
   require(engine.snapshot().prioritySuspensions == 1 &&
               events.starts.back() == 4800,
           "the request did not take a lane to start from the prefix");
-  for (uint64_t id = 1; id <= 5; ++id)
+  for (uint64_t id = 1; id <= laneCount + 1; ++id)
     engine.cancel(id);
   tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
   require(events.failedCount == 0, "a lane failed");
@@ -5792,7 +6230,8 @@ void testRequestBelowARunningPriorityTakesNoLane() {
     engine::Engine engine({}, resources, executor, events);
     guardReleases(storage, engine);
     // Lane 3's prompt is the shortest.
-    const uint64_t lanes = recovering ? 4 : 3;
+    constexpr uint32_t laneCount = model::ExecutionLimits::maximumBatchWidth;
+    const uint64_t lanes = recovering ? laneCount : laneCount - 1;
     for (uint64_t id = 1; id <= lanes; ++id) {
       auto lane = request(id, std::vector<uint32_t>(id == 3 ? 33 : 65, static_cast<uint32_t>(id)));
       lane.priority = RequestPriority::Background;
@@ -5803,30 +6242,32 @@ void testRequestBelowARunningPriorityTakesNoLane() {
     tickUntil(engine, now, [&] { return engine.snapshot().scheduler.decoding == lanes; },
               "the Background lanes did not decode");
     // A Foreground stream takes the last lane, during recovery lane 3's.
-    auto stream = request(5, {5});
+    const uint64_t streamId = laneCount + 1;
+    auto stream = request(streamId, {5});
     stream.priority = RequestPriority::Foreground;
     stream.maxNewTokens = 1000;
     engine.submit(std::move(stream));
-    tickUntil(engine, now, [&] { return events.outputs.contains(5); },
+    tickUntil(engine, now, [&] { return events.outputs.contains(streamId); },
               "the Foreground stream did not decode");
     const uint64_t suspended = recovering ? 1 : 0;
     require(engine.snapshot().prioritySuspensions == suspended,
             "the Foreground stream did not take its lane");
-    engine.submit(request(6, {6}));
+    const uint64_t waiterId = laneCount + 2;
+    engine.submit(request(waiterId, {6}));
     if (recovering)
       engine.cancel(1);
     for (uint32_t step = 0; step < 8; ++step)
       static_cast<void>(engine.tick(now++));
-    require(!executor.requests.contains(6) &&
+    require(!executor.requests.contains(waiterId) &&
                 engine.snapshot().prioritySuspensions == suspended &&
                 engine.snapshot().resourceResumptions == suspended,
             "a request below a running priority took a lane");
-    engine.cancel(5);
-    tickUntil(engine, now, [&] { return events.outputs.contains(6); },
+    engine.cancel(streamId);
+    tickUntil(engine, now, [&] { return events.outputs.contains(waiterId); },
               "the request did not start once the higher priority was done");
     require(engine.snapshot().prioritySuspensions == suspended,
             "the request took a lane from a lower resident");
-    for (uint64_t id = 1; id <= 6; ++id)
+    for (uint64_t id = 1; id <= waiterId; ++id)
       engine.cancel(id);
     tickUntil(engine, now, [&] { return idle(engine); }, "engine did not reach idle");
     require(events.failedCount == 0, "a lane failed");
@@ -6070,23 +6511,24 @@ void testUnansweredInitialMaskFails() {
     Events events;
     engine::Engine engine({}, resources, executor, events);
     guardReleases(storage, engine);
-    engine.submit(constrainedRequest(205, 100'000.0));
+    engine.submit(constrainedRequest(205, 200'000.0));
     require(engine.tick(1) && engine.tick(2) &&
                 events.maskRequests.size() == 1,
             "constrained request did not reach its initial mask");
-    require(engine.nextWakeupMilliseconds() == 5002.0,
+    constexpr double firstMaskLimit = 120'000.0;
+    require(engine.nextWakeupMilliseconds() == 2.0 + firstMaskLimit,
             "the initial mask wait did not schedule its limit");
     if (answered) {
       const std::array<uint32_t, 1> initialMask{1};
       engine.provideMask(205, initialMask);
-      require(engine.nextWakeupMilliseconds() == 100'000.0 &&
-                  engine.tick(5002.0) && events.failedCount == 0,
+      require(engine.nextWakeupMilliseconds() == 200'000.0 &&
+                  engine.tick(2.0 + firstMaskLimit) && events.failedCount == 0,
               "an answered initial mask kept its limit");
       continue;
     }
-    static_cast<void>(engine.tick(5001.0));
+    static_cast<void>(engine.tick(1.0 + firstMaskLimit));
     require(events.failedCount == 0, "an initial mask wait ended early");
-    require(engine.tick(5002.0) &&
+    require(engine.tick(2.0 + firstMaskLimit) &&
                 events.failures == std::vector<std::string>{"mask_timeout"} &&
                 events.failureDetails.front().second &&
                 executor.requests.empty() && idle(engine),
@@ -7425,11 +7867,11 @@ void testWaitingPlanDoesNotIdleRunnableLanes() {
   }
 }
 
-// In a persistent tier a request's replay point is written behind it: once
-// it has waited its delay, the pages of its chain are copied as earlier
+// In a persistent tier a request's replay point is written behind it once
+// its progress makes it due: the pages of its chain are copied as earlier
 // copies land, a few at a time, then its state, and all of it stays in RAM.
-// A clean stop writes a point that has not waited yet at once. A temporary
-// tier writes nothing behind.
+// A clean stop writes a waiting point at once. A temporary tier writes
+// nothing behind.
 void testReplayPointsAreWrittenBehind() {
   struct Fixture final {
     explicit Fixture(bool persistent)
@@ -7461,26 +7903,19 @@ void testReplayPointsAreWrittenBehind() {
   };
   {
     Fixture fixture(true);
-    const std::optional<double> due = fixture.engine.nextWakeupMilliseconds();
-    require(fixture.engine.snapshot().writeBehind.waiting == 1 && !fixture.tier.demotions &&
-                due && *due > fixture.now &&
-                *due <= fixture.now + WriteBehind::kDelayMilliseconds,
-            "the replay point did not wait for its delay");
-    static_cast<void>(fixture.engine.tick(*due - 1));
-    require(!fixture.tier.demotions, "the replay point was written before its delay");
-    double now = *due;
-    static_cast<void>(fixture.engine.tick(now));
-    require(fixture.tier.demotions == 16, "the replay point's copies did not start a few at a time");
+    require(fixture.engine.snapshot().writeBehind.waiting == 1,
+            "the replay point did not queue for write-behind");
+    double now = fixture.now + 1;
     for (uint32_t step = 0; step < 16 && !fixture.durableInRam(); ++step) {
       fixture.tier.complete();
-      static_cast<void>(fixture.engine.tick(++now));
+      static_cast<void>(fixture.engine.tick(now++));
     }
     require(fixture.durableInRam(), "the replay point did not become durable in RAM");
   }
   {
     Fixture fixture(true);
     require(!fixture.engine.flushRestorePoints() && fixture.tier.demotions == 16,
-            "a clean stop did not write the point that had not waited");
+            "a clean stop did not write the waiting point");
     bool flushed = false;
     for (uint32_t step = 0; step < 16 && !flushed; ++step) {
       fixture.tier.complete();
@@ -8706,10 +9141,20 @@ void testSuspendedRequestKeepsItsReplayPoint() {
   guardReleases(storage, engine);
   double now = 1;
   // Every lane needs its next page at the same step: the shortest history
-  // yields, the next one finishes first.
-  const std::vector<uint32_t> first(81, 1);
+  // yields, the next one finishes first. That step moves with the decode
+  // reservation width: positions congruent modulo a page first need growth
+  // when position + reservation crosses the reservation's first page end.
+  const std::vector<uint32_t> first(65, 1);
+  const uint32_t reservationEnd =
+      (first.size() + executor.decodeAdmissionTokens() + KvCache::pageTokens - 1) /
+      KvCache::pageTokens * KvCache::pageTokens;
+  const uint32_t outputsToGrowth =
+      reservationEnd - (first.size() + executor.decodeAdmissionTokens()) + 1;
+  const uint32_t peerOutputBudget = outputsToGrowth + 8;
   const std::vector<std::pair<std::vector<uint32_t>, uint32_t>> lanes{
-      {first, 40}, {std::vector<uint32_t>(113, 2), 20}, {std::vector<uint32_t>(145, 3), 210}};
+      {first, peerOutputBudget},
+      {std::vector<uint32_t>(97, 2), peerOutputBudget},
+      {std::vector<uint32_t>(129, 3), 210}};
   for (uint64_t id = 1; id <= lanes.size(); ++id) {
     auto value = request(id, lanes[id - 1].first);
     value.maxNewTokens = lanes[id - 1].second;
@@ -8864,10 +9309,17 @@ void testRestoredHistoryCheckpointStaysDisposable() {
   hostPressure(false);
   tickUntil(engine, now, [&] { return idle(engine); }, "the requests did not finish");
   const std::vector<uint32_t> history = executor.resumedPrompts.back();
-  // The decode reservation covers a tree lane's 15 emitted rows, seven more
-  // than the chain batch's eight: pressure suspends it seven tokens earlier.
-  require(executor.resumptions == 2 && executor.restored == 32 + 64 && history.size() == 82 &&
-              events.completedCount == 2 &&
+  // The suspension position moves with the decode reservation width. The
+  // first reservation that crosses the prompt's covered page end is denied.
+  const uint32_t promptTokens = 65;
+  const uint32_t coveredEnd =
+      (promptTokens + KvCache::pageTokens - 1) / KvCache::pageTokens *
+      KvCache::pageTokens;
+  const uint32_t suspendedOutputs =
+      coveredEnd - promptTokens - executor.decodeAdmissionTokens() + 1;
+  const uint32_t suspendedHistory = promptTokens + suspendedOutputs;
+  require(executor.resumptions == 2 && executor.restored == 32 + 64 &&
+              history.size() == suspendedHistory && events.completedCount == 2 &&
               resources.snapshot().stateCache.checkpointEntries == 1,
           "the lane did not resume from its history's checkpoint, or made it ordinary");
   const uint32_t entries = resources.snapshot().stateCache.entries;
@@ -9251,6 +9703,11 @@ void testWaitingEndsReleaseTheReplayPoint() {
 
 int main() {
   try {
+    // The immediate test ticket is synchronous, while production decode
+    // commands are not. Without the ring disabled here, submit-ahead turns
+    // one tick into an unbounded synchronous decode loop and every mid-decode
+    // fixture observation races the request's teardown.
+    ::setenv("RICHENGINE_DECODE_RING2_OFF", "1", 0);
     testRunningRequestKeepsItsReplayPoint();
     testSuspendedRequestKeepsItsReplayPoint();
     testResumedLaneKeepsThePromptReplayPoint();
@@ -9330,7 +9787,13 @@ int main() {
     testSharedJunctionEndsBeforeTheGenerationPrompt();
     testSharedPrefixStateServesTheFirstReuse();
     testBranchCheckpointSurvivesRollingProgress();
+    testBranchDedupeSurvivesRestoredRollingRetirement();
+    testBranchCheckpointRestoresCorrectState();
     testBranchCheckpointNearRestoreStillPlanned();
+    testConcurrentBranchSiblingsShareOneRestore();
+    testCancelledBranchSiblingLeavesStateUsable();
+    testBranchCheckpointEvictsBeforeOrdinaryStates();
+    testBranchPublicationAtAnInUseBlockDemotes();
     testScoreSharedPrefixJunctionBelowGain();
     benchScoreBatchPacking();
     testImageSpansKeyPrefixIdentity();

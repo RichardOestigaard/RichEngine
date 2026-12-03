@@ -152,6 +152,7 @@ ModelDescriptor nemotronDescriptorFor(std::string name,
   descriptor.nemotronVision = {.depth = 32,
                                .hiddenSize = 1280,
                                .patchDimension = 768,
+                               .videoPatchDimension = 1536,
                                .intermediateSize = 5120,
                                .mergedHiddenSize = 5120,
                                .projectorHiddenSize = 20480,
@@ -191,7 +192,6 @@ ModelDescriptor boltDescriptor(std::string name) {
   descriptor.tuning.ngramGpuMix = true;
   descriptor.tuning.ngramGpuMixMinWidth = 2;
   descriptor.tuning.ngramMixCorpusOnly = true;
-  descriptor.tuning.ngramDraftAgreement = true;
   return descriptor;
 }
 

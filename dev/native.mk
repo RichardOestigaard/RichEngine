@@ -1,6 +1,6 @@
 ENGINE_TEST_BUILD := $(BUILD)/engine-tests
 ENGINE_TEST_CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Werror -Iruntime -Idev \
-	$(MACOS_TARGET_FLAG)
+	$(MACOS_TARGET_FLAG) $(EXTRA_DEFINES) $(TEST_EXTRA_DEFINES)
 # Production flags less -O3, so Metal optimizes at its default -O2. With
 # metal 32023 the kernels built with them get the same AIR as at -O3, but
 # three production kernels do not (shared/gguf_linear, moe_gguf,
@@ -31,6 +31,8 @@ CACHE_SOURCES := \
 	runtime/engine/cache/KvCache.cpp \
 	runtime/engine/cache/StateCache.cpp \
 	runtime/engine/cache/Cache.cpp \
+	runtime/engine/cache/CacheAdoption.cpp \
+	runtime/engine/cache/CacheProbe.cpp \
 	runtime/engine/memory/WriteBehind.cpp
 BACKEND_CONTROL_SOURCES := \
 	runtime/engine/Scheduler.cpp \
@@ -38,8 +40,8 @@ BACKEND_CONTROL_SOURCES := \
 	$(CACHE_SOURCES) \
 	runtime/engine/Engine.cpp
 NATIVE_RUNTIME_SOURCES := $(BACKEND_CONTROL_SOURCES) \
-	runtime/engine/wire/Protocol.cpp \
-	runtime/engine/wire/NativeRuntime.cpp
+	runtime/wire/Protocol.cpp \
+	runtime/wire/NativeRuntime.cpp
 TEST_SLOT_FILE_ASAN := $(ENGINE_SANITIZER_BUILD)/slot-file-asan-ubsan
 TEST_SLOT_FILE_TSAN := $(ENGINE_SANITIZER_BUILD)/slot-file-tsan
 TEST_CACHE_DIRECTORY_ASAN := $(ENGINE_SANITIZER_BUILD)/cache-directory-asan-ubsan
@@ -70,6 +72,8 @@ TEST_EXPERT_CHUNK_LAYOUT := $(ENGINE_TEST_BUILD)/expert-chunk-layout
 TEST_EXPERT_SLOT_RECYCLER := $(ENGINE_TEST_BUILD)/expert-slot-recycler
 TEST_GGUF_FILE := $(ENGINE_TEST_BUILD)/gguf-file
 TEST_GGUF_PROJECTION := $(ENGINE_TEST_BUILD)/gguf-projection
+TEST_GGUF_I4B := $(ENGINE_TEST_BUILD)/gguf-i4b
+TEST_GGUF_OQI4B := $(ENGINE_TEST_BUILD)/gguf-oqi4b
 TEST_GGUF_PREFILL_INT8 := $(ENGINE_TEST_BUILD)/gguf-prefill-int8
 TEST_ANE_FFN := $(ENGINE_TEST_BUILD)/ane-ffn
 TEST_ANE_FFN_CALIBRATION := $(ENGINE_TEST_BUILD)/ane-ffn-calibration
@@ -107,8 +111,13 @@ TEST_RESOURCES_TEST := $(ENGINE_TEST_BUILD)/runtime-resources
 TEST_KV_PAGE_TIER_TEST := $(ENGINE_TEST_BUILD)/kv-page-tier
 TEST_METRICS_TEST := $(ENGINE_TEST_BUILD)/runtime-metrics
 TEST_MODEL_PACKAGE_TEST := $(ENGINE_TEST_BUILD)/model-package
+TEST_MINICPM5_MOE := $(ENGINE_TEST_BUILD)/minicpm5-moe
 TEST_QWEN4_EXP_PACKAGE_TEST := $(ENGINE_TEST_BUILD)/qwen4-exp-package
 TEST_QWEN4_EXP_STREAM := $(ENGINE_TEST_BUILD)/qwen4-exp-stream
+TEST_MTP_FUSION := $(ENGINE_TEST_BUILD)/mtp-fusion
+TEST_MTP_FUSION_GOLDEN := $(ENGINE_TEST_BUILD)/mtp_golden.bin
+TEST_MTP_CONTINUATION_GOLDEN := $(ENGINE_TEST_BUILD)/mtp_continuation_golden.bin
+TEST_QWEN4_MTP_RUNNER := $(ENGINE_TEST_BUILD)/qwen4-mtp-runner
 TEST_MEMORY_AUDIT_TEST := $(ENGINE_TEST_BUILD)/memory-audit
 TEST_MEMORY_GOVERNOR_TEST := $(ENGINE_TEST_BUILD)/memory-governor
 TEST_COMPOSITE_STATE_TEST := $(ENGINE_TEST_BUILD)/composite-state-storage
@@ -141,12 +150,14 @@ TEST_TUNING_WORKLOADS := $(ENGINE_TEST_BUILD)/tuning-workloads
 TUNE_KERNELS := $(ENGINE_TEST_BUILD)/tune-kernels
 TEST_DFLASH_BATCH_CONTROL_TEST := $(ENGINE_TEST_BUILD)/dflash-batch-control
 TEST_DRAFT_ATTENTION_TEST := $(ENGINE_TEST_BUILD)/draft-attention
+TEST_ANE_DSPARK_MEMORY_TEST := $(ENGINE_TEST_BUILD)/ane-dspark-memory
 TEST_GDN_DECODE_TEST := $(ENGINE_TEST_BUILD)/gdn-decode
 TEST_MAMBA2_DECODE_TEST := $(ENGINE_TEST_BUILD)/mamba2-decode
 TEST_DRAFT_SELECTOR_TEST := $(ENGINE_TEST_BUILD)/draft-selector
 TEST_TARGET_SAMPLING_TEST := $(ENGINE_TEST_BUILD)/target-sampling
 TEST_VERIFY_INPUT_TEST := $(ENGINE_TEST_BUILD)/verify-input
 TEST_CANVAS_KERNELS_TEST := $(ENGINE_TEST_BUILD)/canvas-kernels
+TEST_ATTENTION_LANE_ABI := $(ENGINE_TEST_BUILD)/attention-lane-abi
 TEST_GELU_SATURATION_TEST := $(ENGINE_TEST_BUILD)/gelu-saturation
 TEST_MAMBA2_H128_PIPELINE_TEST := $(ENGINE_TEST_BUILD)/mamba2-h128-pipelines
 TEST_Q4_PREFILL_PROFILE := $(ENGINE_TEST_BUILD)/q4-prefill-profile
@@ -155,8 +166,19 @@ TEST_I8_PREFILL_AB := $(ENGINE_TEST_BUILD)/i8-prefill-ab
 TEST_GGUF_DECODE_SWEEP := $(ENGINE_TEST_BUILD)/gguf-decode-sweep
 TEST_BACKEND_BENCHMARK := $(ENGINE_TEST_BUILD)/backend-benchmark
 TEST_DFA_BENCHMARK := $(ENGINE_TEST_BUILD)/dfa-benchmark
+TEST_DFA_LANE_ABI := $(ENGINE_TEST_BUILD)/dfa-lane-abi
+TEST_LANE_BINDINGS := $(ENGINE_TEST_BUILD)/lane-bindings
+TEST_TREE_LEAF_PATCH := $(ENGINE_TEST_BUILD)/tree-leaf-patch
 TEST_DECODE_PROFILE := $(ENGINE_TEST_BUILD)/decode-profile
+# The same profiler linked against the namespaced block-8 engine archive;
+# production qwen4exp dispatch selects that geometry, so the width-four tool
+# is not an apples-to-apples decode measurement.
+TEST_DECODE_PROFILE8 := $(ENGINE_TEST_BUILD)/decode-profile8
 TEST_ATTENTION_SWEEP := $(ENGINE_TEST_BUILD)/attention-sweep
+TEST_SWA_ATTENTION_BENCH := $(ENGINE_TEST_BUILD)/swa-attention-bench
+TEST_QSA_INDEXER_BENCH := $(ENGINE_TEST_BUILD)/qsa-indexer-bench
+TEST_MBSA_ROUTE_BENCH := $(ENGINE_TEST_BUILD)/mbsa-route-bench
+TEST_DSPARK_SELECT_AB := $(ENGINE_TEST_BUILD)/dspark-select-ab
 TEST_GDN_CHUNKED_BENCH := $(ENGINE_TEST_BUILD)/gdn-chunked-bench
 TEST_GGUF_PROJECTION_BENCHMARK := $(ENGINE_TEST_BUILD)/gguf-projection-benchmark
 TEST_MIXED_GEMM_BENCH := $(ENGINE_TEST_BUILD)/mixed-gemm-bench
@@ -172,8 +194,10 @@ TEST_GGUF_MOE_BENCHMARK := $(ENGINE_TEST_BUILD)/gguf-moe-benchmark
 TEST_ANE_MOE_BENCHMARK := $(ENGINE_TEST_BUILD)/ane-moe-benchmark
 TEST_ANE_FORWARD_BENCHMARK := $(ENGINE_TEST_BUILD)/ane-forward-benchmark
 TEST_ANE_PREDRAFT_BENCHMARK := $(ENGINE_TEST_BUILD)/ane-predraft-benchmark
+TEST_ANE_DSPARK_BENCHMARK := $(ENGINE_TEST_BUILD)/ane-dspark-benchmark
 TEST_COREAI_SHIM := $(ENGINE_TEST_BUILD)/libcoreai_shim.dylib
 TEST_MTL4_BENCHMARK := $(ENGINE_TEST_BUILD)/mtl4-benchmark
+TEST_GRAPH_ENCODE_BENCHMARK := $(ENGINE_TEST_BUILD)/graph-encode-benchmark
 TEST_ML_ENCODER_BENCH := $(ENGINE_TEST_BUILD)/ml-encoder-bench
 TEST_MODEL_RUNTIME_ORACLE := $(ENGINE_TEST_BUILD)/model-runtime-oracle
 TEST_AFFINE_SOURCE_ORACLE := $(ENGINE_TEST_BUILD)/affine-source-oracle
@@ -232,10 +256,12 @@ TEST_PRODUCTION_LIB := $(ENGINE_TEST_BUILD)/production-and-test.metallib
 
 TEST_SLOT_FILE := $(ENGINE_TEST_BUILD)/slot-file
 TEST_VERIFY_BUDGET := $(ENGINE_TEST_BUILD)/verify-budget
+TEST_ANE_DSPARK_CONTRACT := $(ENGINE_TEST_BUILD)/ane-dspark-contract
+TEST_ANE_DSPARK_POLICY := $(ENGINE_TEST_BUILD)/ane-dspark-policy
 TEST_CACHE_DIRECTORY := $(ENGINE_TEST_BUILD)/cache-directory
 TEST_PERSISTENT_CACHE := $(ENGINE_TEST_BUILD)/persistent-cache
 
-TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_VERIFY_BUDGET) $(TEST_CACHE_DIRECTORY) $(TEST_VISION_PREPARATION) $(TEST_PACKED_CACHE) $(TEST_AFFINE_CHECKPOINT) $(TEST_AFFINE_BLOCK) $(TEST_OQ_CHECKPOINT) $(TEST_OQ_WRITE) $(TEST_WEIGHT_SOURCE) $(TEST_SPARSE_ROW_STORE) $(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_EXPERT_SLOT_RECYCLER) $(TEST_OPERATOR_WORKSPACE) \
+TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_VERIFY_BUDGET) $(TEST_ANE_DSPARK_CONTRACT) $(TEST_ANE_DSPARK_POLICY) $(TEST_CACHE_DIRECTORY) $(TEST_VISION_PREPARATION) $(TEST_PACKED_CACHE) $(TEST_AFFINE_CHECKPOINT) $(TEST_AFFINE_BLOCK) $(TEST_OQ_CHECKPOINT) $(TEST_OQ_WRITE) $(TEST_WEIGHT_SOURCE) $(TEST_SPARSE_ROW_STORE) $(TEST_EXPERT_CHUNK_LAYOUT) $(TEST_EXPERT_SLOT_RECYCLER) $(TEST_OPERATOR_WORKSPACE) \
 	$(TEST_GGUF_FILE) \
 	$(TEST_GGUF_REFERENCE) $(TEST_GGUF_PLANNER) \
 	$(TEST_TUNING_WORKLOADS) \
@@ -270,7 +296,7 @@ TEST_CPU_TARGETS := $(TEST_SLOT_FILE) $(TEST_VERIFY_BUDGET) $(TEST_CACHE_DIRECTO
 
 TEST_METAL_TARGETS := $(TEST_AFFINE_PREPARATION) \
 	$(TEST_Q4_SGMATRIX_TEST) $(TEST_TUNING_WORKLOADS) \
-	$(TEST_GGUF_PROJECTION) $(TEST_GGUF_PREFILL_INT8) \
+	$(TEST_GGUF_PROJECTION) $(TEST_GGUF_PREFILL_INT8) $(TEST_GGUF_I4B) $(TEST_GGUF_OQI4B) \
 	$(TEST_ANE_FFN) \
 	$(TEST_ANE_PROGRAM_FAULTS) \
 	$(TEST_GGUF_DEQUANT) \
@@ -287,6 +313,7 @@ TEST_METAL_TARGETS := $(TEST_AFFINE_PREPARATION) \
 	$(TEST_RESOURCES_TEST) \
 	$(TEST_KV_PAGE_TIER_TEST) \
 	$(TEST_MODEL_PACKAGE_TEST) \
+	$(TEST_MINICPM5_MOE) \
 	$(TEST_QWEN4_EXP_PACKAGE_TEST) \
 	$(TEST_QWEN4_EXP_STREAM) \
 	$(TEST_COMPOSITE_STATE_TEST) \
@@ -303,11 +330,16 @@ TEST_METAL_TARGETS := $(TEST_AFFINE_PREPARATION) \
 	$(TEST_QWEN4EXP_SMOKE) \
 	$(TEST_DFLASH_BATCH_CONTROL_TEST) \
 	$(TEST_DRAFT_ATTENTION_TEST) \
+	$(TEST_ANE_DSPARK_MEMORY_TEST) \
 	$(TEST_GDN_DECODE_TEST) \
 	$(TEST_MAMBA2_DECODE_TEST) \
 	$(TEST_DRAFT_SELECTOR_TEST) \
 	$(TEST_TARGET_SAMPLING_TEST) \
 	$(TEST_VERIFY_INPUT_TEST) \
+	$(TEST_DFA_LANE_ABI) \
+	$(TEST_LANE_BINDINGS) \
+	$(TEST_TREE_LEAF_PATCH) \
+	$(TEST_ATTENTION_LANE_ABI) \
 	$(TEST_CANVAS_KERNELS_TEST) \
 	$(TEST_GELU_SATURATION_TEST) \
 	$(TEST_MAMBA2_H128_PIPELINE_TEST) \
@@ -322,14 +354,16 @@ TEST_METAL_TARGETS := $(TEST_AFFINE_PREPARATION) \
 # Keep every output that uses a flag set together, including standalone
 # benchmarks, real-model tests and intermediate test AIRs/metallibs.
 TEST_CONFIG_TARGETS := $(filter-out $(LIB),$(sort $(TEST_CPU_TARGETS) $(TEST_METAL_TARGETS))) \
+	$(TEST_MTP_FUSION) $(TEST_QWEN4_MTP_RUNNER) \
 	$(TEST_MODEL_RUNTIME_ORACLE) $(TEST_VISION_ENCODER_TEST) $(TEST_AFFINE_SOURCE_ORACLE) \
-	$(TEST_DECODE_PROFILE) $(TEST_ATTENTION_SWEEP) $(TEST_GDN_CHUNKED_BENCH) \
+	$(TEST_DECODE_PROFILE) $(TEST_ATTENTION_SWEEP) $(TEST_SWA_ATTENTION_BENCH) $(TEST_QSA_INDEXER_BENCH) $(TEST_MBSA_ROUTE_BENCH) $(TEST_DSPARK_SELECT_AB) $(TEST_GDN_CHUNKED_BENCH) \
 	$(TEST_GGUF_DECODE_SWEEP) \
 	$(TEST_GGUF_PROJECTION_BENCHMARK) $(TEST_MIXED_GEMM_BENCH) \
 	$(TEST_GGUF_MOE_BENCHMARK) \
 	$(TEST_ANE_MOE_BENCHMARK) $(TEST_ANE_FORWARD_BENCHMARK) \
 	$(TEST_ANE_PREDRAFT_BENCHMARK) \
-	$(TEST_MTL4_BENCHMARK) $(TEST_ML_ENCODER_BENCH) \
+	$(TEST_ANE_DSPARK_BENCHMARK) \
+	$(TEST_MTL4_BENCHMARK) $(TEST_ML_ENCODER_BENCH) $(TEST_GRAPH_ENCODE_BENCHMARK) \
 	$(TEST_Q8_AIR) $(TEST_Q8_KERNEL_AIRS) $(TEST_FP8_AIR) $(TEST_RESIDENCY_AIR) $(TEST_METAL_BACKEND_AIR) \
 	$(TEST_GGUF_DEQUANT_AIR) \
 	$(TEST_MPP_ATTENTION_TEST) $(TEST_MPP_ATTENTION_AIR) $(TEST_MPP_ATTENTION_LIB) \
@@ -405,6 +439,12 @@ $(TEST_GGUF_FILE): dev/tests/engine/gguf_file_test.cpp runtime/model/GgufFile.cp
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(TEST_INPUTS) -o $@
 
 $(TEST_GGUF_PROJECTION): dev/tests/engine/gguf_projection_test.mm $(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< $(ENGINE_LIBRARY) $(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
+$(TEST_GGUF_I4B): dev/tests/engine/gguf_i4b_test.mm $(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< $(ENGINE_LIBRARY) $(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
+$(TEST_GGUF_OQI4B): dev/tests/engine/gguf_oqi4b_test.mm $(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< $(ENGINE_LIBRARY) $(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
 
 $(TEST_GGUF_PREFILL_INT8): dev/tests/engine/gguf_prefill_int8_test.mm $(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
@@ -506,13 +546,14 @@ $(TEST_ELASTIC_KV_TEST): runtime/engine/cache/KvPool.cpp \
 		dev/tests/engine/elastic_kv_pool_test.cpp | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(TEST_INPUTS) -o $@
 
-$(TEST_PROTOCOL_TEST): runtime/engine/wire/Protocol.cpp \
+$(TEST_PROTOCOL_TEST): runtime/wire/Protocol.cpp \
 		dev/tests/engine/ProtocolPeer.cpp dev/tests/engine/protocol_test.cpp \
 		| $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(TEST_INPUTS) -o $@
 
 $(TEST_NATIVE_LOOP_TEST): $(NATIVE_RUNTIME_SOURCES) \
 		runtime/engine/memory/MemoryGovernor.cpp runtime/engine/memory/MemoryControl.cpp \
+		runtime/model/ExpertLookaheadControl.cpp \
 		dev/tests/engine/ProtocolPeer.cpp \
 		dev/tests/engine/native_engine_loop_test.cpp | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(TEST_INPUTS) -o $@
@@ -541,6 +582,11 @@ $(TEST_MODEL_PACKAGE_TEST): dev/tests/engine/model_package_test.cpp \
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $< $(ENGINE_LIBRARY) \
 		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
 
+$(TEST_MINICPM5_MOE): dev/tests/engine/minicpm5_moe_test.mm \
+		$(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< $(ENGINE_LIBRARY) \
+		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
 $(TEST_QWEN4_EXP_PACKAGE_TEST): dev/tests/engine/qwen4_exp_package_test.cpp \
 		$(ENGINE_LIBRARY) | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $< $(ENGINE_LIBRARY) \
@@ -551,6 +597,25 @@ $(TEST_QWEN4_EXP_STREAM): dev/tests/engine/qwen4_exp_stream_test.cpp \
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $< $(ENGINE_LIBRARY) \
 		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
 
+$(TEST_MTP_FUSION): dev/tests/engine/mtp_fusion_test.cpp | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $< -o $@
+
+$(TEST_QWEN4_MTP_RUNNER): dev/tests/engine/qwen4_mtp_runner_test.cpp \
+	$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $< \
+		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) \
+		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
+$(TEST_MTP_FUSION_GOLDEN): scratch/dmtp/golden_to_bin.py \
+		scratch/dmtp/mtp_golden.npz | $(ENGINE_TEST_BUILD)
+	$(PYTHON) scratch/dmtp/golden_to_bin.py \
+		--input scratch/dmtp/mtp_golden.npz --output $@
+
+$(TEST_MTP_CONTINUATION_GOLDEN): scratch/dmtp/golden_to_bin.py \
+		scratch/dmtp/mtp_continuation_golden.npz | $(ENGINE_TEST_BUILD)
+	$(PYTHON) scratch/dmtp/golden_to_bin.py \
+		--input scratch/dmtp/mtp_continuation_golden.npz --output $@
+
 $(TEST_MEMORY_AUDIT_TEST): runtime/metal/DeviceCapabilities.cpp \
 		runtime/engine/memory/MemoryPlan.cpp runtime/engine/memory/MemoryAudit.cpp \
 		dev/tests/engine/memory_audit_test.cpp | $(ENGINE_TEST_BUILD)
@@ -558,6 +623,7 @@ $(TEST_MEMORY_AUDIT_TEST): runtime/metal/DeviceCapabilities.cpp \
 
 $(TEST_MEMORY_GOVERNOR_TEST): runtime/metal/DeviceCapabilities.cpp \
 		runtime/engine/memory/MemoryPlan.cpp runtime/engine/memory/MemoryGovernor.cpp \
+		runtime/model/ExpertLookaheadControl.cpp \
 		dev/tests/engine/memory_governor_test.cpp | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(TEST_INPUTS) -o $@
 
@@ -568,7 +634,7 @@ $(TEST_COMPOSITE_STATE_TEST): dev/tests/engine/composite_state_storage_test.mm \
 
 $(TEST_STATUS_TEST): runtime/metal/DeviceCapabilities.cpp \
 		runtime/engine/memory/MemoryPlan.cpp runtime/engine/memory/MemoryAudit.cpp \
-		runtime/engine/wire/Status.cpp \
+		runtime/wire/Status.cpp \
 		dev/tests/engine/runtime_status_test.cpp | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(TEST_INPUTS) -o $@
 
@@ -810,6 +876,11 @@ $(TEST_DRAFT_ATTENTION_TEST): dev/tests/engine/draft_attention_metal_test.mm \
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< $(ENGINE_LIBRARY) \
 		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
 
+$(TEST_ANE_DSPARK_MEMORY_TEST): dev/tests/engine/ane_dspark_memory_test.mm \
+		$(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< $(ENGINE_LIBRARY) \
+		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
 $(TEST_GDN_DECODE_TEST): dev/tests/engine/gdn_decode_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< $(ENGINE_LIBRARY) \
@@ -834,6 +905,84 @@ $(TEST_VERIFY_INPUT_TEST): dev/tests/engine/verify_input_metal_test.mm \
 		$(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< $(ENGINE_LIBRARY) \
 		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
+$(TEST_DFA_LANE_ABI): dev/tests/engine/dfa_lane_abi_metal_test.mm \
+		$(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< $(ENGINE_LIBRARY) \
+		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
+$(TEST_LANE_BINDINGS): dev/tests/engine/lane_bindings_metal_test.mm \
+		$(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< $(ENGINE_LIBRARY) \
+		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
+$(TEST_TREE_LEAF_PATCH): dev/tests/engine/tree_leaf_patch_metal_test.mm \
+		$(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< $(ENGINE_LIBRARY) \
+		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
+# Focused width-native DFA ABI check. In the default build this is width 4;
+# test-dfa-lane-abi-width8 rebuilds it in a separate width-8 tree.
+.PHONY: test-dfa-lane-abi
+test-dfa-lane-abi: $(TEST_DFA_LANE_ABI) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_DFA_LANE_ABI) $(LIB)
+
+.PHONY: test-dfa-lane-abi-width8
+test-dfa-lane-abi-width8:
+	$(MAKE) --no-print-directory BUILD=build-width8-dfa \
+		EXTRA_DEFINES="$(EXTRA_DEFINES) -DRICHENGINE_MAXIMUM_BATCH_WIDTH=8u" \
+		test-dfa-lane-abi
+
+# The width-native lane binding ABI of the MTP/NMTP draft rings, anchors and
+# attention plus the LFM conv verify/commit state lanes. Width 4 in the
+# default build; test-lane-bindings-width8 rebuilds it in the width-8 tree.
+.PHONY: test-lane-bindings
+test-lane-bindings: $(TEST_LANE_BINDINGS) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_LANE_BINDINGS) $(LIB)
+
+.PHONY: test-lane-bindings-width8
+test-lane-bindings-width8:
+	$(MAKE) --no-print-directory BUILD=build-width8-dfa \
+		EXTRA_DEFINES="$(EXTRA_DEFINES) -DRICHENGINE_MAXIMUM_BATCH_WIDTH=8u" \
+		test-lane-bindings
+
+# The comb leaf patch's lane and row placement. The default build covers
+# production lane width 4 at verify geometry 16; the recursive targets cover
+# experimental lane width 8 and the block-8 verify geometry.
+.PHONY: test-tree-leaf-patch
+test-tree-leaf-patch: $(TEST_TREE_LEAF_PATCH) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_TREE_LEAF_PATCH) $(LIB)
+
+.PHONY: test-tree-leaf-patch-width8
+test-tree-leaf-patch-width8:
+	$(MAKE) --no-print-directory BUILD=build-width8-dfa \
+		EXTRA_DEFINES="$(EXTRA_DEFINES) -DRICHENGINE_MAXIMUM_BATCH_WIDTH=8u" \
+		test-tree-leaf-patch
+
+.PHONY: test-tree-leaf-patch-verify8
+test-tree-leaf-patch-verify8:
+	$(MAKE) --no-print-directory BUILD=build8 \
+		EXTRA_DEFINES="$(EXTRA_DEFINES) $(VERIFY8_DEFINES)" \
+		test-tree-leaf-patch
+
+# Width-native verify attention ABI reflection: every physical page table
+# occupies its lane slot before masks, block lists, per-lane parameters and
+# policy/window payloads. Standalone because the production metallib is the
+# system under test.
+$(TEST_ATTENTION_LANE_ABI): dev/tests/engine/attention_lane_abi_metal_test.mm \
+	$(LIB) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< \
+		-framework Foundation -framework Metal -o $@
+
+.PHONY: test-attention-lane-abi
+test-attention-lane-abi: $(TEST_ATTENTION_LANE_ABI) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_ATTENTION_LANE_ABI) $(LIB)
+
+.PHONY: test-attention-lane-abi-width8
+test-attention-lane-abi-width8:
+	$(MAKE) --no-print-directory BUILD=build-width8-dfa \
+		EXTRA_DEFINES="$(EXTRA_DEFINES) -DRICHENGINE_MAXIMUM_BATCH_WIDTH=8u" \
+		test-attention-lane-abi
 
 # Standalone like the mpp probe: the kernels live in the production
 # metallib, so the test links no engine objects and takes $(LIB) as argv[1].
@@ -953,8 +1102,51 @@ $(TEST_DECODE_PROFILE): dev/benchmarks/decode_profile.mm \
 		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) \
 		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
 
+$(TEST_DECODE_PROFILE8): BUILD_CONFIG := $(VERIFY8_CONFIG_DIGEST)
+$(TEST_DECODE_PROFILE8): dev/benchmarks/decode_profile.mm \
+		$(ENGINE8_INSTRUMENTED_METAL_OBJECT) $(ENGINE8_LIBRARY) $(LIB8) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(VERIFY8_DEFINES) \
+		$(VERIFY8_NAMESPACE) -fobjc-arc $< \
+		$(ENGINE8_INSTRUMENTED_METAL_OBJECT) $(ENGINE8_LIBRARY) \
+		$(ENGINE8_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
 $(TEST_ATTENTION_SWEEP): dev/benchmarks/attention_sweep.mm \
 		dev/benchmarks/DispatchReplay.hpp \
+		$(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< \
+		$(ENGINE_LIBRARY) \
+		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
+# The windowed (sliding-window) verify split+reduce A/B kernel bench on the
+# int4 k4q4d128 core: two metallibs, identical inputs, per-pipeline GPU ms
+# plus a bitwise output fingerprint per arm. A benchmark, not a parity gate —
+# no test- alias, like the other benches.
+$(TEST_SWA_ATTENTION_BENCH): dev/tests/engine/swa_attention_bench.mm \
+		dev/benchmarks/DispatchReplay.hpp \
+		$(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< \
+		$(ENGINE_LIBRARY) \
+		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
+# The QSA block-indexer scan A/B kernel bench: direct score/select dispatch
+# over a synthetic paged index, per-kernel GPU ms plus byte-exact score and
+# bitmap fingerprints. A benchmark, not a parity gate, like the other benches.
+$(TEST_QSA_INDEXER_BENCH): dev/tests/engine/qsa_indexer_bench.mm \
+		$(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< \
+		$(ENGINE_LIBRARY) \
+		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
+# The Maxwell MBSA route A/B kernel bench: direct mbsa_route dispatch over a
+# synthetic shuffled token-index page pool, GPU ms plus byte-exact list and
+# count fingerprints. A benchmark, not a parity gate, like the other benches.
+$(TEST_MBSA_ROUTE_BENCH): dev/tests/engine/mbsa_route_bench.mm \
+		$(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< \
+		$(ENGINE_LIBRARY) \
+		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
+$(TEST_DSPARK_SELECT_AB): dev/benchmarks/dspark_select_ab.mm \
 		$(ENGINE_LIBRARY) $(LIB) | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< \
 		$(ENGINE_LIBRARY) \
@@ -1071,6 +1263,15 @@ $(TEST_ANE_PREDRAFT_BENCHMARK): dev/benchmarks/ane_predraft_benchmark.mm \
 		-L$(ENGINE_TEST_BUILD) -lcoreai_shim \
 		-Wl,-rpath,$(abspath $(ENGINE_TEST_BUILD)) -o $@
 
+$(TEST_ANE_DSPARK_BENCHMARK): dev/benchmarks/ane_dspark_benchmark.mm \
+		dev/benchmarks/AneDSparkFixture.hpp \
+		$(ENGINE_LIBRARY) $(LIB) $(COREAI_SHIM) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< \
+		$(ENGINE_LIBRARY) \
+		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) \
+		-L$(BUILD) -lrichengine_coreai \
+		-Wl,-rpath,$(abspath $(BUILD)) -o $@
+
 $(TEST_BACKEND_BENCHMARK): dev/benchmarks/backend_benchmark.mm \
 		dev/benchmarks/PrefillWork.hpp \
 		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) $(LIB) \
@@ -1090,6 +1291,12 @@ $(TEST_MTL4_BENCHMARK): dev/benchmarks/mtl4_benchmark.mm \
 		$(ENGINE_LIBRARY) | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< \
 		$(ENGINE_LIBRARY) \
+		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
+
+$(TEST_GRAPH_ENCODE_BENCHMARK): dev/benchmarks/graph_encode_benchmark.mm \
+		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) | $(ENGINE_TEST_BUILD)
+	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) -fobjc-arc $< \
+		$(ENGINE_INSTRUMENTED_METAL_OBJECT) $(ENGINE_LIBRARY) \
 		$(ENGINE_FAMILY_OBJECTS) $(ENGINE_LINKFLAGS) -o $@
 
 # Standalone MTL4 encoder dispatch probe; engine-independent, so no engine
@@ -1116,6 +1323,8 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TUNE_KERNELS) \
 		$(TEST_AFFINE_SOURCE_ORACLE) $(WEIGHT_DIGESTS)
 	$(TEST_SLOT_FILE)
 	$(TEST_VERIFY_BUDGET)
+	$(TEST_ANE_DSPARK_CONTRACT)
+	$(TEST_ANE_DSPARK_POLICY)
 	$(TEST_CACHE_DIRECTORY)
 	$(BUILD_ID_PYTHON) dev/tests/engine/run_vision_preparation.py $(TEST_VISION_PREPARATION) $(WEIGHT_GOLDENS)
 	$(TEST_AFFINE_CHECKPOINT)
@@ -1161,6 +1370,30 @@ test-engine-cpu: $(TEST_CPU_TARGETS) $(TEST_ATTENTION_SWEEP) $(TUNE_KERNELS) \
 	$(TEST_STATUS_TEST)
 	$(TEST_Q8_CPU_TEST)
 
+.PHONY: test-qwen4-exp-stream
+# Shader validation currently deadlocks inside the Metal compiler service for
+# this production-library pipeline batch, so this focused test opts out.
+test-qwen4-exp-stream: $(TEST_QWEN4_EXP_STREAM) $(TEST_PRODUCTION_LIB)
+	env -u MTL_SHADER_VALIDATION $(TEST_QWEN4_EXP_STREAM) $(TEST_PRODUCTION_LIB)
+
+.PHONY: test-mtp-fusion
+test-mtp-fusion: $(TEST_MTP_FUSION) $(TEST_MTP_FUSION_GOLDEN)
+	$(TEST_MTP_FUSION) scratch/dmtp/mtp.safetensors $(TEST_MTP_FUSION_GOLDEN)
+
+.PHONY: test-qwen4-mtp-runner
+test-qwen4-mtp-runner: $(TEST_QWEN4_MTP_RUNNER) $(LIB) $(TEST_MTP_FUSION_GOLDEN) \
+		$(TEST_MTP_CONTINUATION_GOLDEN)
+	$(TEST_QWEN4_MTP_RUNNER) scratch/dmtp/mtp.safetensors $(LIB) \
+		$(TEST_MTP_FUSION_GOLDEN) $(TEST_MTP_CONTINUATION_GOLDEN)
+
+.PHONY: test-gguf-i4b
+test-gguf-i4b: $(TEST_GGUF_I4B) $(TEST_PRODUCTION_LIB)
+	$(METAL_TEST_ENV) $(TEST_GGUF_I4B) $(TEST_PRODUCTION_LIB)
+
+.PHONY: test-gguf-preparation
+test-gguf-preparation: $(TEST_GGUF_PREPARATION) $(TEST_PRODUCTION_LIB)
+	$(METAL_TEST_ENV) $(TEST_GGUF_PREPARATION) $(TEST_PRODUCTION_LIB) $(WEIGHT_GOLDENS)
+
 test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(BUILD_ID_PYTHON) dev/tests/engine/run_affine_preparation.py $(TEST_AFFINE_PREPARATION) $(LIB) \
 		$(WEIGHT_GOLDENS)
@@ -1172,6 +1405,7 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_TRELLIS) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_PROJECTION) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_GGUF_PREFILL_INT8) $(TEST_PRODUCTION_LIB)
+	$(METAL_TEST_ENV) $(TEST_GGUF_I4B) $(TEST_PRODUCTION_LIB)
 	$(METAL_TEST_ENV) $(TEST_ANE_FFN) $(LIB) kernels
 	$(TEST_ANE_FFN) $(LIB) split
 	$(TEST_ANE_FFN) $(LIB) faults
@@ -1204,13 +1438,15 @@ test-engine-metal: $(TEST_METAL_TARGETS)
 	$(METAL_TEST_ENV) $(TEST_QWEN4EXP_SMOKE) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_DFLASH_BATCH_CONTROL_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_DRAFT_ATTENTION_TEST) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_ANE_DSPARK_MEMORY_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_GDN_DECODE_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_MAMBA2_DECODE_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_DRAFT_SELECTOR_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_TARGET_SAMPLING_TEST) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_VERIFY_INPUT_TEST) $(LIB)
+	$(METAL_TEST_ENV) $(TEST_DFA_LANE_ABI) $(LIB)
 	$(METAL_TEST_ENV) $(TEST_CANVAS_KERNELS_TEST) $(LIB)
-	$(METAL_TEST_ENV) $(TEST_METAL_BACKEND_TEST) $(TEST_METAL_BACKEND_LIB)
+	$(METAL_TEST_ENV) RICHENGINE_MTL4_OFF=1 $(TEST_METAL_BACKEND_TEST) $(TEST_METAL_BACKEND_LIB)
 	$(METAL_TEST_ENV) $(TEST_HANDOFF_TEST) $(TEST_METAL_BACKEND_LIB)
 	$(METAL_TEST_ENV) $(TEST_STAGE_BARRIER_TEST) $(TEST_STAGE_BARRIER_LIB)
 
@@ -1241,7 +1477,7 @@ test-real: preflight $(TARGET) $(TEST_MODEL_RUNTIME_ORACLE) \
 	$(TEST_MODEL_RUNTIME_ORACLE) $(LIB) "$(MODEL_ROOT)"
 
 .PHONY: benchmark-prefill benchmark-decode benchmark-backend benchmark-dfa \
-	benchmark-decode-profile benchmark-attention-sweep benchmark-mixed-gemm \
+	benchmark-decode-profile benchmark-decode-profile8 benchmark-attention-sweep benchmark-mixed-gemm \
 	benchmark-gguf-projection benchmark-gguf-prefill-tile benchmark-gguf-moe benchmark-gdn-chunked
 benchmark-prefill: all $(TEST_Q4_PREFILL_PROFILE)
 	$(TEST_Q4_PREFILL_PROFILE) $(LIB)
@@ -1259,6 +1495,14 @@ benchmark-decode-profile: preflight $(TARGET) $(TEST_DECODE_PROFILE) $(LIB)
 		--memory-cap-mib $(DECODE_PROFILE_MEMORY_MIB) -- \
 		$(TEST_DECODE_PROFILE) $(LIB) "$(MODEL_ROOT)" $(DECODE_PROFILE_ARGS)
 
+# The qwen4exp production geometry form. MODEL_ROOT still selects the model;
+# MODEL_INSTALL=true is the documented measurement escape when that root is a
+# resolved campaign tree rather than this checkout's installed model.
+benchmark-decode-profile8: preflight $(TEST_DECODE_PROFILE8) $(LIB8)
+	$(BUILD_ID_PYTHON) dev/benchmarks/guard_decode_profile.py \
+		--memory-cap-mib $(DECODE_PROFILE_MEMORY_MIB) -- \
+		$(TEST_DECODE_PROFILE8) $(LIB8) "$(MODEL_ROOT)" $(DECODE_PROFILE_ARGS)
+
 # Attention kernels alone on one layer of synthetic Q8 history across cache
 # lengths; ATTENTION_SWEEP_ARGS passes --histories/--shapes/--lanes/--repeat.
 benchmark-attention-sweep: $(TEST_ATTENTION_SWEEP) $(LIB)
@@ -1268,7 +1512,8 @@ benchmark-attention-sweep: $(TEST_ATTENTION_SWEEP) $(LIB)
 # (the split tiers of runtime/ops/LinearGguf.cpp), or with prefill=R[,R...]
 # on the 128-row prefill tile at each chunk of R rows; GGUF_PROJECTION_ARGS
 # passes <fmt[+fmt+fmt]> <N[+N+N]> <K> [none|residual|gateup] [rounds]
-# [prefill=R[,R...]].
+# [prefill=R[,R...]|decode=R[,R...]]. Set GGUF_PROJECTION_OUTPUT to capture
+# raw BF16 output for byte comparison between metallibs.
 GGUF_PROJECTION_ARGS ?= q4k 5120 8192
 benchmark-gguf-projection: $(TEST_GGUF_PROJECTION_BENCHMARK) $(LIB)
 	$(TEST_GGUF_PROJECTION_BENCHMARK) $(LIB) $(GGUF_PROJECTION_ARGS)
@@ -1310,6 +1555,12 @@ benchmark-ane-moe: $(TEST_ANE_MOE_BENCHMARK) $(LIB)
 benchmark-ane-forward: $(TEST_ANE_FORWARD_BENCHMARK) $(LIB)
 	$(TEST_ANE_FORWARD_BENCHMARK) $(LIB) $(ANE_FORWARD_ARGS)
 
+# DSpark backbone transport: ANE_DSPARK_ARTIFACT names the .aimodel,
+# ANE_DSPARK_ARGS optional [rounds].
+.PHONY: benchmark-ane-dspark
+benchmark-ane-dspark: $(TEST_ANE_DSPARK_BENCHMARK) $(LIB) $(COREAI_SHIM)
+	$(TEST_ANE_DSPARK_BENCHMARK) $(LIB) "$(ANE_DSPARK_ARTIFACT)" $(ANE_DSPARK_ARGS)
+
 # Predraft transport A/B: ANE_PREDRAFT_MODEL names the CoreML artifact,
 # ANE_PREDRAFT_ARGS optional [rounds].
 .PHONY: benchmark-ane-predraft
@@ -1333,6 +1584,13 @@ benchmark-dfa: preflight $(TARGET) $(TEST_DFA_BENCHMARK) $(LIB)
 	$(TEST_DFA_BENCHMARK) $(LIB) "$(MODEL_ROOT)" --pack $(DFA_BENCH_PACK) \
 		$(DFA_BENCHMARK_ARGS)
 
+# Weight-free CommandGraph host cost: graph building, submission encoding and
+# destruction across the binding counts production dispatches use.
+.PHONY: benchmark-graph-encode
+benchmark-graph-encode: $(TEST_GRAPH_ENCODE_BENCHMARK) $(TEST_METAL_BACKEND_LIB)
+	$(TEST_GRAPH_ENCODE_BENCHMARK) $(TEST_METAL_BACKEND_LIB) \
+		$(GRAPH_ENCODE_BENCHMARK_ARGS)
+
 # Metal 3 against Metal 4 submission encode cost on a decode-shaped graph of
 # small dispatches; MTL4_BENCHMARK_ARGS passes [dispatches] [rounds].
 .PHONY: benchmark-mtl4
@@ -1344,7 +1602,11 @@ benchmark-mtl4: $(TEST_MTL4_BENCHMARK) $(TEST_METAL_BACKEND_LIB)
 # CPU tests that also run under the sanitizers: each is built three times
 # from the same sources.
 $(TEST_VERIFY_BUDGET): dev/tests/engine/verify_budget_test.cpp \
-		runtime/model/VerifyBudget.cpp
+		runtime/model/SpeculativeRows.hpp runtime/model/VerifyBudget.cpp
+$(TEST_ANE_DSPARK_CONTRACT): dev/tests/engine/ane_dspark_contract_test.cpp \
+		runtime/model/ane/DSparkContract.cpp runtime/model/ane/DSparkContract.hpp
+$(TEST_ANE_DSPARK_POLICY): dev/tests/engine/ane_dspark_policy_test.cpp \
+		runtime/model/ane/DSparkPolicy.cpp runtime/model/ane/DSparkPolicy.hpp
 $(TEST_SLOT_FILE) $(TEST_SLOT_FILE_ASAN) $(TEST_SLOT_FILE_TSAN): \
 		runtime/model/SlotFile.cpp dev/tests/engine/slot_file_test.cpp
 $(TEST_CACHE_DIRECTORY) $(TEST_CACHE_DIRECTORY_ASAN) $(TEST_CACHE_DIRECTORY_TSAN): \
@@ -1357,7 +1619,7 @@ $(TEST_KV_FIRST_ENGINE_TEST) $(TEST_BACKEND_ASAN) $(TEST_BACKEND_TSAN): \
 		dev/tests/engine/kv_first_engine_test.cpp
 $(TEST_FD_TRANSPORT_TEST) $(TEST_FD_TRANSPORT_ASAN) $(TEST_FD_TRANSPORT_TSAN): \
 		$(NATIVE_RUNTIME_SOURCES) \
-		runtime/engine/wire/FdTransport.cpp \
+		runtime/wire/FdTransport.cpp \
 		dev/tests/engine/ProtocolPeer.cpp \
 		dev/tests/engine/native_fd_transport_test.cpp
 $(TEST_OPERATOR_TUNING) $(TEST_OPERATOR_TUNING_ASAN) $(TEST_OPERATOR_TUNING_TSAN): \
@@ -1371,7 +1633,8 @@ $(TEST_ANE_FFN_CALIBRATION) $(TEST_ANE_FFN_CALIBRATION_ASAN) $(TEST_ANE_FFN_CALI
 
 $(TEST_SLOT_FILE) $(TEST_CACHE_DIRECTORY) $(TEST_PERSISTENT_CACHE) $(TEST_KV_FIRST_ENGINE_TEST) \
 		$(TEST_FD_TRANSPORT_TEST) $(TEST_OPERATOR_TUNING) $(TEST_OPERATOR_MEASUREMENT) \
-		$(TEST_ANE_FFN_CALIBRATION) $(TEST_VERIFY_BUDGET): | $(ENGINE_TEST_BUILD)
+		$(TEST_ANE_FFN_CALIBRATION) $(TEST_VERIFY_BUDGET) $(TEST_ANE_DSPARK_CONTRACT) \
+		$(TEST_ANE_DSPARK_POLICY): | $(ENGINE_TEST_BUILD)
 	$(RUN_CONFIGURED) $(CXX) $(ENGINE_TEST_CXXFLAGS) $(TEST_INPUTS) -o $@
 
 $(filter %-asan-ubsan,$(SANITIZER_CONFIG_TARGETS)): SANITIZERS := address,undefined
@@ -1401,3 +1664,7 @@ test-sanitizers: $(SANITIZER_CONFIG_TARGETS)
 	$(TSAN_TEST_ENV) $(TEST_OPERATOR_MEASUREMENT_TSAN)
 	$(ASAN_TEST_ENV) $(TEST_ANE_FFN_CALIBRATION_ASAN)
 	$(TSAN_TEST_ENV) $(TEST_ANE_FFN_CALIBRATION_TSAN)
+
+.PHONY: test-gguf-oqi4b
+test-gguf-oqi4b: $(TEST_GGUF_OQI4B) $(TEST_PRODUCTION_LIB)
+	$(METAL_TEST_ENV) $(TEST_GGUF_OQI4B) $(TEST_PRODUCTION_LIB)

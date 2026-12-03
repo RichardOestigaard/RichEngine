@@ -149,6 +149,19 @@ SafetensorsCheckpoint::SafetensorsCheckpoint(const std::filesystem::path &direct
     }
   }
 }
+
+SafetensorsCheckpoint::SafetensorsCheckpoint(
+    const std::filesystem::path &path, bool singleFile)
+    : impl_(std::make_unique<Impl>()) {
+  if (!singleFile)
+    throw WeightStoreError("single-file safetensors constructor requires its tag");
+  @autoreleasepool {
+    uint64_t metadataBytes = 0;
+    auto file = std::make_unique<WeightSource>(path);
+    indexShard(*file, impl_->tensors, metadataBytes);
+    impl_->files.push_back(std::move(file));
+  }
+}
 SafetensorsCheckpoint::~SafetensorsCheckpoint() = default;
 
 const SourceTensor *SafetensorsCheckpoint::find(std::string_view name) const noexcept {

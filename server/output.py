@@ -3,6 +3,7 @@ validation."""
 
 import ast
 import re
+import threading
 from dataclasses import dataclass
 
 from jsonschema.exceptions import ValidationError
@@ -158,6 +159,13 @@ def _json_value(text):
     return value
 
 
+def _arguments_object(text):
+    """Whether `text`, a closed call's arguments, is the JSON object every
+    dialect returns a call's arguments as, within the bounds _json_value
+    reads a value by."""
+    return isinstance(_json_value(text), dict)
+
+
 def convert_value(text, types):
     """A parameter's text as the JSON types its schema declares read it, any
     type where `types` is None: a string as the text, and another value as
@@ -216,6 +224,28 @@ class _ProjectorBase:
     def __init__(self, policy, request_id, structured, dialect):
         self.policy = policy
         self.dialect = dialect
+        # The tools a call may name: those the request declares. A name the
+        # model writes matches one whatever its case, and the call is
+        # returned under the declared capitalization (declared_name).
+        schemas = getattr(policy, "schemas", None) or {}
+        self.declared = frozenset(schemas)
+        by_case = {}
+        for tool in self.declared:
+            by_case.setdefault(tool.casefold(), []).append(tool)
+        self._declared_cases = by_case
+        # The output from the open call on (put), and where in it the call's
+        # opening begins: a call that is not returned is the text the model
+        # wrote.
+        self.text = ""
+        self.call_start = None
+        # Where a closed call that was not returned began, until the text
+        # after its close shows where the call ends; and why each call that
+        # was not returned whole was not (REJECTED_CALL_REASONS).
+        self.rejected_call = None
+        self.rejections = []
+        # Whether the open call names no declared tool: nothing of it
+        # streams, and once it closes it is its text.
+        self.call_rejected = False
         # The text that opens a call and begins its name: the call's open
         # marker and the prefix its name follows.
         self.call_marker = dialect.call_open + dialect.name_prefix
@@ -305,11 +335,41 @@ class _ProjectorBase:
                 )
             )
 
+    def _declared_name(self, name):
+        """The declared tool a call's `name` names: that tool, or the one
+        declared tool it matches whatever its case, as a model may write a
+        name (Flint writes Bash as bash); None where it matches none, or
+        several."""
+        if name in self.declared:
+            return name
+        matches = self._declared_cases.get(name.casefold(), ())
+        return matches[0] if len(matches) == 1 else None
+
+    def _ingest(self, text):
+        """Take `text` into the output put() reads, keeping the output from
+        the open call on for the text a rejected call is returned as."""
+        if self.call_start is None and self.rejected_call is None:
+            # Outside a call only the text not yet read is kept.
+            self.text = self.pending
+        self.pending += text
+        self.text += text
+
+    def _consumed(self):
+        """Where in the output the text put() has read ends."""
+        return len(self.text) - len(self.pending)
+
+    def _settle_rejected(self, events):
+        """The text of the call _finish_call did not return, as content, once
+        put() has read past the call's close."""
+        start, self.rejected_call, self.call_start = self.rejected_call, None, None
+        self._emit_content(self.text[start : self._consumed()], events)
+
     def _begin_call(self, name, events):
         if not name.strip(NAME_SPACE):
             # Nothing of a call has streamed yet: the opening, and the text
             # after it, are content.
             self.state = "content"
+            self.call_start = None
             self._emit_content(self.name_open + name, events)
             return
         # The name's close, which _name kept for the text a nameless
@@ -320,12 +380,24 @@ class _ProjectorBase:
         self.parameter_count = 0
         self.parameter_names = set()
         name = name.strip(NAME_SPACE)
+        declared = self._declared_name(name)
+        if declared is None:
+            # A call of a tool the request does not declare is not a call:
+            # nothing of it streams, and once it closes it is the text the
+            # model wrote (_finish_call, _settle_rejected).
+            self.call_rejected = True
+            self.function_name = name
+            self.parameter_types, self.other_types = {}, None
+            return
         if not self.streamed_count:
             # Whitespace before the first text only framed the calls.
             self.content_fragments.clear()
-        self.function_name = name
+        # A declared call is returned as sent however it ends, so the output
+        # it was written as is never read back, and put() drops it.
+        self.call_start = None
+        self.function_name = declared
         self.call_id = f"call_{self.request_id}_{self.call_index}"
-        self.parameter_types, self.other_types = self.policy.parameter_types(name)
+        self.parameter_types, self.other_types = self.policy.parameter_types(declared)
         events.append(
             (
                 "tool",
@@ -333,7 +405,7 @@ class _ProjectorBase:
                     "index": self.call_index,
                     "id": self.call_id,
                     "type": "function",
-                    "function": {"name": name},
+                    "function": {"name": declared},
                 },
             )
         )
@@ -395,23 +467,39 @@ class _ProjectorBase:
         self.state = "arguments"
 
     def _finish_call(self, events):
+        """Close the open call. A declared call, whose header and arguments
+        streamed as it read, ends as sent and is returned; arguments that
+        turned out not to be a JSON object are counted. A call of a tool the
+        request does not declare, of which nothing streamed, is the text the
+        model wrote once the text after it shows where the call ends
+        (_settle_rejected)."""
         self._emit_argument("}", events)
         if self.call_id is not None:
+            arguments = "".join(self.argument_fragments)
+            if not _arguments_object(arguments):
+                # The call streamed as it read, so it is returned as sent;
+                # the rejection is counted.
+                self.rejections.append("invalid_arguments")
             self.closed_calls.append(
                 {
                     "id": self.call_id,
                     "type": "function",
                     "function": {
                         "name": self.function_name,
-                        "arguments": "".join(self.argument_fragments),
+                        "arguments": arguments,
                     },
                 }
             )
             self.call_index += 1
+            self.text_visible = False
+            self.call_start = None
+        elif self.call_rejected:
+            self.rejections.append("undeclared")
+            self.rejected_call = self.call_start
         self.call_id = None
         self.function_name = None
+        self.call_rejected = False
         self.argument_fragments = []
-        self.text_visible = False
         self.state = self._after_call
 
     def _next_tag(self, *tags):
@@ -466,24 +554,42 @@ class _ProjectorBase:
             # when it names no function.
             self.name_open = tag
             self.state = self._after_open
+            # Where the call's opening begins in the output, for the text a
+            # call that is not returned is read back as.
+            self.call_start = self._consumed() - len(tag)
         return True
 
     def _drain(self, events):
         """Close whatever complete output ended inside."""
 
+    @property
+    def in_call(self):
+        """Whether the output so far ends inside a call, past its opening."""
+        return self.state not in ("content", "output", "json", "closing", "call_sep")
+
     def finish(self, incomplete):
         """The content and calls of the output, and the events the stream
         still owes for what put() held back.
 
-        Output cut at the token limit keeps an open call with the arguments
-        it has, and no call whose name it cut; other output that ends inside
-        a call closes the call, and what it held back after a value could
-        only begin the value's close. Cut output with a call has the content
-        the stream published, which leaves out whitespace that no visible
-        text has followed since the start or the last call. Otherwise the
-        content is the text outside calls without whitespace that only frames
-        them and, when cut, a trailing partial tag."""
+        Output cut at the token limit drops the call it cut where nothing of
+        it streamed — one whose name it cut, or one of a tool the request
+        does not declare: a call that did not close is not a call. A call
+        that was streaming, as every declared call here does once its name
+        reads, ends incomplete with the arguments it streamed, and the
+        projector keeps its id for the response to tell it by. Other output
+        that ends inside a call closes the call, and what it held back after
+        a value could only begin the value's close. Cut output with a call,
+        made or cut, has the content the stream published, which leaves out
+        whitespace that no visible text has followed since the start or the
+        last call. Otherwise the content is the text outside calls without
+        whitespace that only frames them and, when cut, a trailing partial
+        tag."""
         events = []
+        cut_call = incomplete and self.in_call
+        if cut_call:
+            # A call the output cut before it closed is counted, returned or
+            # not; what it held back is nothing the client may read as text.
+            self.rejections.append("cut")
         if not incomplete:
             self._drain(events)
         if self.state in ("closing", "call_sep"):
@@ -492,6 +598,8 @@ class _ProjectorBase:
         separator = self.dialect.call_separator
         if separator and self.pending == separator:
             self.pending = ""
+        if self.rejected_call is not None:
+            self._settle_rejected(events)
         if (
             self.state in ("content", "output", "json")
             and self.pending
@@ -504,7 +612,7 @@ class _ProjectorBase:
             )
         ):
             self.content_fragments.append(self.pending)
-        elif self.closed_calls:
+        elif self.closed_calls or cut_call:
             # Whitespace held after the last text only framed the calls.
             del self.content_fragments[self.streamed_count :]
         self.pending = ""
@@ -521,7 +629,11 @@ class _ProjectorBase:
                 }
             )
         streamed = self._streamed_content()
-        content = streamed if calls and incomplete else "".join(self.content_fragments)
+        content = (
+            streamed
+            if (calls or cut_call) and incomplete
+            else "".join(self.content_fragments)
+        )
         if unsent := content[len(streamed) :]:
             events.append(("content", unsent))
         return content, calls, events
@@ -565,9 +677,11 @@ class _XmlToolCallProjector(_ProjectorBase):
             self._finish_call(events)
 
     def put(self, text):
-        self.pending += text
+        self._ingest(text)
         events = []
         while self.pending:
+            if self.rejected_call is not None and self.state == "content":
+                self._settle_rejected(events)
             handled = self._output_state(events)
             if handled is not None:
                 if not handled:
@@ -659,6 +773,8 @@ class _XmlToolCallProjector(_ProjectorBase):
                 elif self.dialect.block_close.startswith(rest):
                     break
                 self.state = "content"
+        if self.rejected_call is not None and self.state == "content":
+            self._settle_rejected(events)
         return events
 
 
@@ -793,13 +909,15 @@ class _PythonCallProjector(_ProjectorBase):
         elif self.state == "argument_value":
             token, self.pending = self.pending.strip(), ""
             self._end_parameter_value(_python_call_value(token), events, raw=token)
-        if self.state in ("argument_head", "argument_sep") and self.call_id is not None:
+        if self.state in ("argument_head", "argument_sep"):
             self._finish_call(events)
 
     def put(self, text):
-        self.pending += text
+        self._ingest(text)
         events = []
         while self.pending:
+            if self.rejected_call is not None and self.state == "content":
+                self._settle_rejected(events)
             handled = self._output_state(events)
             if handled is not None:
                 if not handled:
@@ -856,16 +974,22 @@ class _PythonCallProjector(_ProjectorBase):
                 break
             if self.state == "call_sep":
                 if self.pending.startswith(","):
+                    if self.rejected_call is not None:
+                        # The calls' join ends the rejected call's text.
+                        self._settle_rejected(events)
                     self.pending = self.pending[1:]
                     # What opens a name here is the calls' join, not the
                     # list's open a first name's text carries.
                     self.name_open = ","
                     self.state = "call_started"
+                    self.call_start = self._consumed() - 1
                     continue
                 if self._literal(self.dialect.call_close):
                     self.state = "content"
                     continue
                 break
+        if self.rejected_call is not None and self.state == "content":
+            self._settle_rejected(events)
         return events
 
 
@@ -931,7 +1055,7 @@ class _Gemma4CallProjector(_ProjectorBase):
         elif self.state == "scalar":
             token, self.pending = self.pending.strip(), ""
             self._end_parameter_value(_gemma4_value(token), events, raw=token)
-        if self.state in ("arguments", "key") and self.call_id is not None:
+        if self.state in ("arguments", "key"):
             self.pending = ""
             self._finish_call(events)
         if self.state == "closing":
@@ -1003,9 +1127,11 @@ class _Gemma4CallProjector(_ProjectorBase):
         return True
 
     def put(self, text):
-        self.pending += text
+        self._ingest(text)
         events = []
         while self.pending:
+            if self.rejected_call is not None and self.state == "content":
+                self._settle_rejected(events)
             handled = self._output_state(events)
             if handled is not None:
                 if not handled:
@@ -1073,6 +1199,8 @@ class _Gemma4CallProjector(_ProjectorBase):
                 if close.startswith(rest):
                     break
                 self._malformed()
+        if self.rejected_call is not None and self.state == "content":
+            self._settle_rejected(events)
         return events
 
 
@@ -1187,6 +1315,47 @@ def _jsonable(value):
     if isinstance(value, dict):
         return {_jsonable(key): _jsonable(item) for key, item in value.items()}
     raise TypeError("no JSON form")
+
+
+# Why a call the model wrote was not returned whole: it named a tool the
+# request does not declare (returned as text), its arguments are not a JSON
+# object (returned as sent, having streamed), or the output ended before it
+# closed (dropped where nothing of it streamed, ended incomplete where it
+# had).
+REJECTED_CALL_REASONS = ("undeclared", "invalid_arguments", "cut")
+_REJECTED_CALL_WORDS = {
+    "undeclared": "undeclared tool",
+    "invalid_arguments": "arguments not a JSON object",
+    "cut": "cut before its close",
+}
+
+
+class RejectedCalls:
+    """How many calls the server has not returned, by reason, for /status
+    and Prometheus."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._counts = dict.fromkeys(REJECTED_CALL_REASONS, 0)
+
+    def add(self, reasons):
+        with self._lock:
+            for reason in reasons:
+                self._counts[reason] += 1
+
+    def stats(self):
+        with self._lock:
+            return dict(self._counts)
+
+
+def rejected_calls_line(reasons):
+    """The part of a log line that says which calls were not returned."""
+    counts = {reason: reasons.count(reason) for reason in REJECTED_CALL_REASONS}
+    return " · ".join(
+        f"{count} {_REJECTED_CALL_WORDS[reason]}"
+        for reason, count in counts.items()
+        if count
+    )
 
 
 def argument_deltas(arguments):

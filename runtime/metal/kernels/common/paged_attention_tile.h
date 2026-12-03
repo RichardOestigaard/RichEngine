@@ -430,6 +430,30 @@ inline void richengine_paged_attention_tile(
       duo_streaming ? duo.window_tokens : window_tokens,
       duo_streaming ? duo.sink_tokens : 0);
 
+  // Row zero's causal end is the tile's lowest in chain, prefill and tree
+  // verify alike: a tree mask selects scratch ancestors, but the window
+  // still uses the same clamped row causal end and every committed token
+  // precedes it. Pages below row zero's window are therefore dead for every
+  // fused row. A wholly dead split leaves exactly the statistics its skipped
+  // page loop would leave; the reduce detects the -inf prefix and never
+  // reads this slot's partials.
+  uint tile_dead_pages = 0;
+  if (!duo_streaming && window_tokens != 0) {
+    const uint causal_min = committed_tokens + 1;
+    if (causal_min > window_tokens)
+      tile_dead_pages = (causal_min - window_tokens) / N;
+  }
+  if (page_end <= tile_dead_pages) {
+    for (uint pass = pass_begin; pass < pass_end; ++pass) {
+      const uint row_offset = uint(pass) * MP;
+      if (thread_index < MP) {
+        statistics[(slot * M + row_offset + thread_index) * 2] = -INFINITY;
+        statistics[(slot * M + row_offset + thread_index) * 2 + 1] = 0.0f;
+      }
+    }
+    return;
+  }
+
   threadgroup Score *score_tile =
       reinterpret_cast<threadgroup Score *>(scores);
   auto st = tensor(score_tile, dextents<int, 2>{N, MP}, array<int, 2>{1, N});
@@ -529,9 +553,7 @@ inline void richengine_paged_attention_tile(
       if (causal_min > window_tokens)
         dead_pages = (causal_min - window_tokens) / N;
     }
-    for (uint vpage = page_begin; vpage < page_end; ++vpage) {
-      if (vpage < dead_pages)
-        continue;
+    for (uint vpage = max(page_begin, dead_pages); vpage < page_end; ++vpage) {
       // A streaming head's virtual page maps onto the sink's leading pages,
       // then the window's trailing ones; the mask trims tokens per row.
       const uint page = richengine_duo_page(duo_range, vpage);
@@ -665,10 +687,22 @@ inline bfloat richengine_attention_reduce_value(
   const uint per_split = richengine_attention_pages_per_split(pages, splits);
   const uint written = (pages + per_split - 1) / per_split;
   const uint lane = thread_index % 32, sg = thread_index / 32;
-  // Threads cover the written splits strided, so a head dimension below the
-  // maximum split count still reduces every split.
+  // A windowed row's dead splits are a leading prefix: pages ascend and its
+  // window start is fixed. Their maximum stays exactly -inf; merging one is
+  // an exact no-op, and its zero terms lead the ordered sums, so dropping
+  // the prefix leaves every nonzero addition in the same order. Full
+  // attention's first written split is always live, making this scan a
+  // no-op there. Every thread repeats it in registers — written is at most
+  // 128 — rather than paying another threadgroup broadcast barrier.
+  uint first_live = 0;
+  while (first_live < written &&
+         statistics[((head_slot + first_live) * M + fused_row) * 2] ==
+             -INFINITY)
+    ++first_live;
+  // Threads cover the remaining written splits strided, so a head dimension
+  // below the maximum split count still reduces every split.
   float maximum = -INFINITY;
-  for (uint split = thread_index; split < written; split += D)
+  for (uint split = first_live + thread_index; split < written; split += D)
     maximum = max(maximum,
                   statistics[((head_slot + split) * M + fused_row) * 2]);
   const float group_maximum = simd_max(maximum);
@@ -676,7 +710,7 @@ inline bfloat richengine_attention_reduce_value(
   threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
   const float row_maximum =
       simd_max(lane < Groups ? group_values[lane] : -INFINITY);
-  for (uint split = thread_index; split < written; split += D)
+  for (uint split = first_live + thread_index; split < written; split += D)
     weights[split] = fast::exp(
         statistics[((head_slot + split) * M + fused_row) * 2] - row_maximum);
   threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
@@ -687,7 +721,7 @@ inline bfloat richengine_attention_reduce_value(
   // barrier, so slot 0 is free.
   if (thread_index == 0) {
     float sum = 0.0f;
-    for (uint split = 0; split < written; ++split)
+    for (uint split = first_live; split < written; ++split)
       sum += weights[split] *
           statistics[((head_slot + split) * M + fused_row) * 2 + 1];
     group_values[0] = sum;
@@ -695,7 +729,7 @@ inline bfloat richengine_attention_reduce_value(
   threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
   const float denominator = group_values[0];
   float numerator = 0.0f;
-  for (uint split = 0; split < written; ++split)
+  for (uint split = first_live; split < written; ++split)
     numerator += weights[split] *
         float(partials[((head_slot + split) * M + fused_row) * D + thread_index]);
   return bfloat(denominator > 0.0f ? numerator / denominator : 0.0f);

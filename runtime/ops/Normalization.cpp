@@ -12,7 +12,11 @@ namespace richengine::ops {
 
 std::string normKernel(std::string_view name, const NormWeights &weights, uint32_t width) {
   if (!weights.buffer || weights.buffer.sizeBytes() < weights.bytes(width))
-    throw std::invalid_argument("norm weights are below the width");
+    throw std::invalid_argument(
+        "norm weights are below the width (width=" + std::to_string(width) +
+        " bytes=" + std::to_string(weights.buffer ? weights.buffer.sizeBytes() : 0) +
+        " need=" + std::to_string(weights.bytes(width)) +
+        " f32=" + std::to_string(weights.float32) + ")");
   std::string result(name);
   if (weights.rmsEpsilon != 1e-6F) result += "_e5";
   if (weights.float32) result += "_f32";

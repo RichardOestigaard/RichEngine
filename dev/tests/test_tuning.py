@@ -87,6 +87,17 @@ class TestKnobTables(unittest.TestCase):
                 with self.subTest(knob.env):
                     self.assertNotIn(knob.env, compile_time)
 
+    def test_batch_width_cap_is_a_registered_ordered_knob(self):
+        registry = json.loads(
+            (
+                Path(__file__).resolve().parents[2] / "install/families/_knobs.json"
+            ).read_text()
+        )
+        knob = registry["MAX_BATCH_WIDTH"]
+        self.assertEqual(knob["env"], "RICHENGINE_MAX_BATCH_WIDTH")
+        self.assertEqual(knob["values"], ["3", "2", "1"])
+        self.assertTrue(knob["ordered"])
+
     def test_draft_geometry_knobs_present_and_perf_only(self):
         # Qwen3.8-27B's table carries the env-readable performance knobs;
         # none trades output quality, so the Quick sweep keeps them.
@@ -127,9 +138,22 @@ class TestKnobTables(unittest.TestCase):
 
     def test_batch_width_matches_the_engine(self):
         # measure() submits autotune.BATCH_WIDTH concurrent lanes for the
-        # batched number; it must equal ExecutionLimits::maximumBatchWidth.
+        # batched number; it must equal ExecutionLimits::maximumBatchWidth,
+        # which the engine derives from the RICHENGINE_MAXIMUM_BATCH_WIDTH
+        # geometry define.
         model_hpp = (TUNING_HPP.parent / "model/Model.hpp").read_text()
-        width = int(re.search(r"maximumBatchWidth = (\d+)", model_hpp).group(1))
+        literal = re.search(r"maximumBatchWidth = (\d+)", model_hpp)
+        if literal:
+            width = int(literal.group(1))
+        else:
+            macro = re.search(r"maximumBatchWidth = (RICHENGINE_[A-Z_0-9]+)", model_hpp)
+            self.assertIsNotNone(macro, "maximumBatchWidth in runtime/model/Model.hpp")
+            geometry = (TUNING_HPP.parent / "metal/abi/ExecutionGeometry.h").read_text()
+            define = re.search(
+                r"^#define {} (\d+)u?\b".format(macro.group(1)), geometry, re.M
+            )
+            self.assertIsNotNone(define, macro.group(1) + " in ExecutionGeometry.h")
+            width = int(define.group(1))
         self.assertEqual(autotune.BATCH_WIDTH, width)
 
 

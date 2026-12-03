@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 PATCH = 16
 MERGE = 2
 FACTOR = PATCH * MERGE
+RESIZE_QWEN2VL = "qwen2vl"
+RESIZE_NEMOTRON_OMNI = "nemotron_omni"
 # Qwen3-VL's shortest_edge floor; the serving cap below is far below the model's.
 MIN_PIXELS = 65_536
 # Serving default and largest cap: 16,384 patches, the protocol's per-image ceiling.
@@ -34,12 +36,14 @@ IMAGE_FORMATS = ("JPEG", "PNG", "WEBP", "GIF")
 @dataclass(frozen=True, slots=True)
 class ImageGeometry:
     """The patch geometry the served model's vision tower consumes: patch
-    side, merge factor and the shortest-edge pixel floor. One model's tower
-    cannot resize to another's grid, so the contract carries it."""
+    side, merge factor, shortest-edge pixel floor and resize algorithm. One
+    model's tower cannot resize to another's grid, so the contract carries
+    it."""
 
     patch: int = PATCH
     merge: int = MERGE
     min_pixels: int = MIN_PIXELS
+    resize_algorithm: str = RESIZE_QWEN2VL
 
     @property
     def factor(self) -> int:
@@ -100,14 +104,71 @@ def max_patches(max_pixels: int, geometry: ImageGeometry = DEFAULT_GEOMETRY) -> 
     return max_pixels // patch_area // merge_area * merge_area
 
 
+def _merge_align(value: int, other: int, budget: int, merge: int) -> int:
+    """Nemotron's one-sided merge alignment: grow when the pair still fits
+    the patch budget, otherwise shrink but never below one merge unit."""
+    remainder = value % merge
+    if not remainder:
+        return value
+    increment = merge - remainder
+    if (value + increment) * other <= budget:
+        return value + increment
+    return max(merge, value - remainder)
+
+
+def _nemotron_omni_resize(
+    height: int,
+    width: int,
+    max_pixels: int,
+    geometry: ImageGeometry,
+) -> tuple[int, int]:
+    """Nemotron Omni's patch-grid resize, matching NVIDIA's HF processor.
+
+    This is not Qwen's nearest-factor smart resize. The HF implementation
+    first forms a patch grid with ``round(side / patch + 0.5)``, scales that
+    grid into the patch budget, and only then aligns each grid side to the
+    spatial merge factor. The initial expression is deliberately ceil-ish;
+    Python's round-half-even is part of the exact upstream behavior.
+    """
+    patch = geometry.patch
+    patch_area = patch * patch
+    budget = max_patches(max_pixels, geometry)
+    minimum = math.ceil(geometry.min_pixels / patch_area)
+    grid_height = round(height / patch + 0.5)
+    grid_width = round(width / patch + 0.5)
+    patches = grid_height * grid_width
+
+    scale = min(math.sqrt(budget / patches), 1.0)
+    grid_height = math.floor(scale * grid_height)
+    grid_width = math.floor(scale * grid_width)
+
+    if budget > minimum and grid_height * grid_width < minimum:
+        scale = math.sqrt(minimum / (grid_height * grid_width))
+        grid_height = math.ceil(scale * grid_height)
+        grid_width = math.ceil(scale * grid_width)
+
+    merge = geometry.merge
+    grid_height = _merge_align(grid_height, grid_width, budget, merge)
+    grid_width = _merge_align(grid_width, grid_height, budget, merge)
+    # HF treats the minimum as a soft target and can overshoot the budget for
+    # extreme aspects after upscale. Splash's serving cap is a hard scratch
+    # bound, so it keeps the pre-existing hard-cap precedence in that case.
+    while grid_height * grid_width > budget:
+        if grid_height >= grid_width and grid_height > merge:
+            grid_height -= merge
+        else:
+            grid_width -= merge
+    return grid_height * patch, grid_width * patch
+
+
 def smart_resize(
     height: int,
     width: int,
     max_pixels: int,
     geometry: ImageGeometry = DEFAULT_GEOMETRY,
 ) -> tuple[int, int]:
-    """Patch/merge-aligned sides inside the pixel budget with the aspect
-    ratio preserved as closely as possible (Qwen2VL's smart resize)."""
+    """Patch/merge-aligned sides inside the pixel budget, using the serving
+    geometry's model-specific resize algorithm."""
     factor = geometry.factor
     if height <= 0 or width <= 0:
         raise ImageError("image dimensions must be positive")
@@ -115,6 +176,10 @@ def smart_resize(
         raise ImageError("invalid image pixel budget")
     if max(height, width) / min(height, width) > 200:
         raise ImageError("absolute aspect ratio must be smaller than 200")
+    if geometry.resize_algorithm == RESIZE_NEMOTRON_OMNI:
+        return _nemotron_omni_resize(height, width, max_pixels, geometry)
+    if geometry.resize_algorithm != RESIZE_QWEN2VL:
+        raise ImageError("unknown image resize algorithm")
     h_bar = round(height / factor) * factor
     w_bar = round(width / factor) * factor
     if h_bar * w_bar > max_pixels:

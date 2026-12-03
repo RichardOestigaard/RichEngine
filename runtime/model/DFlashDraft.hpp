@@ -292,6 +292,11 @@ struct DFlashDecodeBuffers final {
   std::array<metal::MetalBuffer,
              ExecutionLimits::maximumBatchWidth> mtpAnchors{};
   MtpDecodeScratch mtp{};
+  // Optional qwen4exp DMTP row-1 inputs: persistent fp32 hmtp rows indexed
+  // by state lane, plus the dispatch lane -> state lane map. hmtp empty keeps
+  // every non-DMTP draft bit-identical.
+  metal::MetalBuffer dmtpHmtp;
+  std::array<uint32_t, ExecutionLimits::maximumBatchWidth> dmtpStateLanes{};
 };
 
 struct DFlashContextBuffers final {

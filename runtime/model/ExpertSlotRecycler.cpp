@@ -164,11 +164,63 @@ void ExpertSlotRecycler::evict(uint32_t slot, bool ghost) {
   scan_[slot] = 0;
 }
 
-uint32_t ExpertSlotRecycler::replace(uint64_t load, bool frequentGhost) {
+uint32_t ExpertSlotRecycler::selectScoredVictim(
+    uint64_t load, bool preferRecent, uint32_t victimScan,
+    VictimScoreFn victimScore, const void *scoreContext) const {
+  // Scored replacement scans a merged cold prefix of both residency lists.
+  // Each list is already coldest at its head; the monotonic touch order only
+  // resolves their relative age. Skipping a pinned slot does not allocate,
+  // and ties deliberately keep the first (oldest) zero-scored victim.
+  const auto unpinned = [&](uint32_t slot) {
+    while (slot != kNone && lastLoad_[slot] == load) slot = links_.next[slot];
+    return slot;
+  };
+  uint32_t recentSlot = unpinned(recent_.head);
+  uint32_t frequentSlot = unpinned(frequent_.head);
+  uint32_t best = kNone;
+  float bestScore = 0.0F;
+  for (uint32_t scanned = 0;
+       scanned < victimScan && (recentSlot != kNone || frequentSlot != kNone);
+       ++scanned) {
+    bool takeRecent;
+    if (recentSlot == kNone) {
+      takeRecent = false;
+    } else if (frequentSlot == kNone) {
+      takeRecent = true;
+    } else if (touchOrder_[recentSlot] == touchOrder_[frequentSlot]) {
+      takeRecent = preferRecent;
+    } else {
+      takeRecent = touchOrder_[recentSlot] < touchOrder_[frequentSlot];
+    }
+    const uint32_t slot = takeRecent ? recentSlot : frequentSlot;
+    const float score = victimScore(key_[slot], scoreContext);
+    if (best == kNone || score < bestScore) {
+      best = slot;
+      bestScore = score;
+    }
+    if (takeRecent) {
+      recentSlot = unpinned(links_.next[recentSlot]);
+    } else {
+      frequentSlot = unpinned(links_.next[frequentSlot]);
+    }
+  }
+  return best;
+}
+
+uint32_t ExpertSlotRecycler::replace(uint64_t load, bool frequentGhost,
+                                     uint32_t victimScan,
+                                     VictimScoreFn victimScore,
+                                     const void *scoreContext) {
   const bool fromRecent =
       recent_.count && (recent_.count > target_ || (frequentGhost && recent_.count == target_));
-  uint32_t slot = oldest(fromRecent ? Recent : Frequent, load);
-  if (slot == kNone) slot = oldest(fromRecent ? Frequent : Recent, load);
+  uint32_t slot = kNone;
+  if (victimScore && victimScan > 1) {
+    slot = selectScoredVictim(load, fromRecent, victimScan, victimScore,
+                              scoreContext);
+  } else {
+    slot = oldest(fromRecent ? Recent : Frequent, load);
+    if (slot == kNone) slot = oldest(fromRecent ? Frequent : Recent, load);
+  }
   if (slot == kNone) throw std::runtime_error("a slot recycler holds fewer slots than one load's keys");
   evict(slot, true);
   return slot;
@@ -182,6 +234,7 @@ std::optional<uint32_t> ExpertSlotRecycler::find(uint64_t key) const noexcept {
 
 void ExpertSlotRecycler::touch(uint32_t slot, uint64_t load, bool chunk) {
   lastLoad_[slot] = load;
+  touchOrder_[slot] = ++touchClock_;
   // A scan moves nothing; another use makes a key of T1 frequent.
   if (chunk) return;
   unlink(slot);
@@ -189,12 +242,35 @@ void ExpertSlotRecycler::touch(uint32_t slot, uint64_t load, bool chunk) {
   append(slot, Frequent);
 }
 
-uint32_t ExpertSlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
+uint32_t ExpertSlotRecycler::claimFree(uint64_t key, uint64_t load, bool chunk) {
+  if (free_.empty())
+    throw std::runtime_error("a slot recycler has no free slot");
+  const uint32_t ghost = ghostOf_.find(key);
+  if (ghost != KeyIndex::kAbsent) dropGhost(ghost);
+  const uint32_t slot = free_.back();
+  free_.pop_back();
+  key_[slot] = key;
+  lastLoad_[slot] = load;
+  touchOrder_[slot] = ++touchClock_;
+  scan_[slot] = chunk;
+  slotOf_.insert(key, slot);
+  if (chunk) prepend(slot, Recent);
+  else append(slot, Recent);
+  return slot;
+}
+
+uint32_t ExpertSlotRecycler::claimImpl(uint64_t key, uint64_t load, bool chunk,
+                                       uint32_t victimScan,
+                                       VictimScoreFn victimScore,
+                                       const void *scoreContext) {
   const uint64_t slots = size();
   const uint32_t ghost = ghostOf_.find(key);
   const List gaveUp = ghost == KeyIndex::kAbsent ? Free : List(ghostList_[ghost]);
+  const auto freeAvailable = [&] { return !free_.empty(); };
   const auto take = [&](bool frequentGhost) {
-    if (free_.empty()) return replace(load, frequentGhost);
+    if (!freeAvailable())
+      return replace(load, frequentGhost, victimScan, victimScore,
+                     scoreContext);
     const uint32_t slot = free_.back();
     free_.pop_back();
     return slot;
@@ -213,22 +289,26 @@ uint32_t ExpertSlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
     frequent = true;
   } else {
     if (gaveUp != Free) dropGhost(ghost);
-    if (free_.empty()) {
+    if (!freeAvailable()) {
       const uint64_t recent = recent_.count + recentGhosts_.count;
       const uint64_t all = recent + frequent_.count + frequentGhosts_.count;
       if (recent >= slots) {
         if (recent_.count < slots && recentGhosts_.count) {
           dropGhost(recentGhosts_.head);
-          slot = replace(load, false);
+          slot = replace(load, false, victimScan, victimScore, scoreContext);
         } else {
-          // T1 holds every slot: its oldest goes without a ghost.
-          slot = oldest(Recent, load);
+          // T1 holds every slot: its victim leaves no ghost. Scored
+          // replacement still applies; only the ghost accounting differs.
+          slot = victimScore && victimScan > 1
+                     ? selectScoredVictim(load, true, victimScan, victimScore,
+                                          scoreContext)
+                     : oldest(Recent, load);
           if (slot == kNone) throw std::runtime_error("a slot recycler holds fewer slots than one load's keys");
           evict(slot, false);
         }
       } else {
         if (all >= 2 * slots && frequentGhosts_.count) dropGhost(frequentGhosts_.head);
-        slot = replace(load, false);
+        slot = replace(load, false, victimScan, victimScore, scoreContext);
       }
     } else {
       slot = take(false);
@@ -236,12 +316,24 @@ uint32_t ExpertSlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
   }
   key_[slot] = key;
   lastLoad_[slot] = load;
+  touchOrder_[slot] = ++touchClock_;
   scan_[slot] = chunk;
   slotOf_.insert(key, slot);
   if (frequent) append(slot, Frequent);
   else if (chunk) prepend(slot, Recent);
   else append(slot, Recent);
   return slot;
+}
+
+uint32_t ExpertSlotRecycler::claim(uint64_t key, uint64_t load, bool chunk) {
+  return claimImpl(key, load, chunk);
+}
+
+uint32_t ExpertSlotRecycler::claimScored(uint64_t key, uint64_t load,
+                                         bool chunk, uint32_t victimScan,
+                                         VictimScoreFn victimScore,
+                                         const void *scoreContext) {
+  return claimImpl(key, load, chunk, victimScan, victimScore, scoreContext);
 }
 
 void ExpertSlotRecycler::free(uint32_t slot) {
@@ -252,6 +344,7 @@ void ExpertSlotRecycler::free(uint32_t slot) {
   }
   scan_[slot] = 0;
   lastLoad_[slot] = 0;
+  touchOrder_[slot] = 0;
 }
 
 void ExpertSlotRecycler::reset() {
@@ -264,6 +357,8 @@ void ExpertSlotRecycler::reset() {
   std::ranges::fill(list_, uint8_t{Free});
   std::ranges::fill(scan_, uint8_t{0});
   std::ranges::fill(lastLoad_, 0);
+  std::ranges::fill(touchOrder_, uint64_t{0});
+  touchClock_ = 0;
 }
 
 void ExpertSlotRecycler::resize(uint32_t slots) {
@@ -282,6 +377,7 @@ void ExpertSlotRecycler::resize(uint32_t slots) {
   links_.next.resize(slots);
   key_.resize(slots);
   lastLoad_.resize(slots, 0);
+  touchOrder_.resize(slots, 0);
   for (uint32_t slot = slots; slot-- > held;) free_.push_back(slot);
   slotOf_.reserve(slots);
   // As many ghosts as slots: more add free ones.
@@ -326,6 +422,7 @@ void ExpertSlotRecycler::compact(uint32_t slots, const std::function<void(uint32
     list_[from] = Free;
     key_[to] = key_[from];
     lastLoad_[to] = lastLoad_[from];
+    touchOrder_[to] = touchOrder_[from];
     scan_[to] = scan_[from];
     scan_[from] = 0;
     slotOf_.erase(key_[to]);

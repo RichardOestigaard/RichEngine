@@ -162,12 +162,26 @@ class ArchitectureTests(unittest.TestCase):
                             source.write_text(f"auto size = ops::{symbol};")
                             errors = check_architecture.check()
                             layer = relative.split("/")[1]
-                            self.assertEqual(
-                                errors,
-                                [
-                                    f"{relative}: {layer} owns an operator workspace policy"
-                                ],
+                            expected = [
+                                f"{relative}: {layer} owns an operator workspace policy"
+                            ]
+                            # Engine policy may not name a model mechanism
+                            # either, so a symbol holding one's words (the
+                            # MoE expert tiles) draws that error too. Engine
+                            # assembly is exempt from the naming check.
+                            names = (
+                                relative.startswith("runtime/engine/")
+                                and relative not in check_architecture.ENGINE_ASSEMBLY
+                                and check_architecture.names_mechanism(
+                                    check_architecture.identifier_parts(symbol)
+                                )
                             )
+                            if names:
+                                expected.append(
+                                    f"{relative}: engine policy names a model "
+                                    f"mechanism ({symbol})"
+                                )
+                            self.assertEqual(errors, expected)
                     source.unlink()
 
     def test_workspace_policy_names_exist_in_operators(self):
@@ -196,7 +210,7 @@ class ArchitectureTests(unittest.TestCase):
             with mock.patch.object(check_architecture, "ROOT", root):
                 self.assertEqual(check_architecture.check(), [])
                 for relative in (
-                    "runtime/engine/wire/FdTransport.cpp",
+                    "runtime/wire/FdTransport.cpp",
                     "runtime/metal/MetalBackend.mm",
                     "runtime/main.mm",
                 ):
@@ -287,11 +301,13 @@ class ArchitectureTests(unittest.TestCase):
                 )
             policy = root / "runtime/engine/Scheduler.cpp"
             startup = root / "runtime/main.mm"
-            generic = (
+            # The descriptor is the model layer's: engine policy may not
+            # include it, startup reads it past assembly (LAYER_EXCEPTIONS).
+            policy.write_text('#include "model/Model.hpp"\n')
+            startup.write_text(
                 '#include "model/Model.hpp"\n#include "model/ModelDescriptor.hpp"\n'
+                "model::ModelDescriptor model;\n"
             )
-            policy.write_text(generic)
-            startup.write_text(generic + "model::ModelDescriptor model;\n")
             with mock.patch.object(check_architecture, "ROOT", root):
                 self.assertEqual(check_architecture.check(), [])
                 for header in headers:
@@ -300,28 +316,43 @@ class ArchitectureTests(unittest.TestCase):
                         self.assertEqual(
                             check_architecture.check(),
                             [
-                                "runtime/engine/Scheduler.cpp: engine policy "
-                                f"depends on concrete model {header}"
+                                "runtime/engine/Scheduler.cpp: engine depends "
+                                f"on model ({header})"
                             ],
                         )
-                policy.write_text(generic)
+                policy.write_text('#include "model/Model.hpp"\n')
                 for header in headers:
                     with self.subTest(source="startup", header=header):
                         startup.write_text(f'#include "{header}"\n')
                         self.assertEqual(
                             check_architecture.check(),
                             [
-                                "runtime/main.mm: startup depends on concrete "
-                                f"model {header}"
+                                "runtime/main.mm: startup depends on model "
+                                f"({header})"
                             ],
                         )
-                for name in ("TargetModel", "DFlashDraft", "Runtime"):
+                # A type whose name holds a model family's words is reported
+                # as the family it names; the others as concrete model types.
+                for name, error in (
+                    (
+                        "TargetModel",
+                        "runtime/main.mm: startup names a concrete "
+                        "model type (TargetModel)",
+                    ),
+                    (
+                        "DFlashDraft",
+                        "runtime/main.mm: startup names a model family "
+                        "(DFlashDraft)",
+                    ),
+                    (
+                        "Runtime",
+                        "runtime/main.mm: startup names a concrete "
+                        "model type (Runtime)",
+                    ),
+                ):
                     with self.subTest(source="startup", symbol=name):
                         startup.write_text(f"auto instance = model::{name}{{}};\n")
-                        self.assertEqual(
-                            check_architecture.check(),
-                            ["runtime/main.mm: startup names a concrete model type"],
-                        )
+                        self.assertEqual(check_architecture.check(), [error])
 
     def test_metal_depends_on_no_upper_production_layer(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -331,19 +362,25 @@ class ArchitectureTests(unittest.TestCase):
             kernel = root / "runtime/metal/kernels/shared/rope.metal"
             kernel.parent.mkdir(parents=True)
             with mock.patch.object(check_architecture, "ROOT", root):
-                for include, header in (
-                    ('#include "engine/Engine.hpp"', "engine/Engine.hpp"),
-                    ('#include "model/Model.hpp"', "model/Model.hpp"),
-                    ('#include "ops/Linear.hpp"', "ops/Linear.hpp"),
-                    ('#include "../../../model/Model.hpp"', "model/Model.hpp"),
+                # model/Model.hpp sits in the model-interface layer, which a
+                # Metal kernel may not reach either.
+                for include, header, target in (
+                    ('#include "engine/Engine.hpp"', "engine/Engine.hpp", "engine"),
+                    ('#include "model/Model.hpp"', "model/Model.hpp", "model interface"),
+                    ('#include "ops/Linear.hpp"', "ops/Linear.hpp", "ops"),
+                    (
+                        '#include "../../../model/Model.hpp"',
+                        "model/Model.hpp",
+                        "model interface",
+                    ),
                 ):
                     with self.subTest(include=include):
                         kernel.write_text(include + "\n")
                         self.assertEqual(
                             check_architecture.check(),
                             [
-                                "runtime/metal/kernels/shared/rope.metal: Metal "
-                                f"depends on production layer {header}"
+                                "runtime/metal/kernels/shared/rope.metal: kernels "
+                                f"depends on {target} ({header})"
                             ],
                         )
 
@@ -367,8 +404,8 @@ class ArchitectureTests(unittest.TestCase):
                         self.assertEqual(
                             check_architecture.check(),
                             [
-                                "runtime/engine/Scheduler.cpp: engine policy "
-                                "depends on concrete model model/TargetModel.hpp"
+                                "runtime/engine/Scheduler.cpp: engine depends "
+                                "on model (model/TargetModel.hpp)"
                             ],
                         )
 
@@ -383,7 +420,7 @@ class ArchitectureTests(unittest.TestCase):
                     check_architecture.check(),
                     [
                         "runtime/ops/Linear.cpp: production depends on "
-                        "offline tuning tuning/Measurement.hpp"
+                        "offline code tuning/Measurement.hpp"
                     ],
                 )
 

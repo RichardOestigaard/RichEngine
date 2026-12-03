@@ -67,6 +67,8 @@ void KvPageTier::label(const std::shared_ptr<KvDiskSlot> &slot, std::vector<std:
 }
 
 std::shared_ptr<KvDiskSlot> KvPageTier::adopt(const model::SlotRecord &record) {
+  if (record.payloadBytes != pages_.bytesPerPage())
+    throw std::invalid_argument("adopted KV slot does not hold exactly one page");
   return std::make_shared<DiskSlot>(file_->adopt(record));
 }
 

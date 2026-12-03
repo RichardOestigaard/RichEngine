@@ -32,6 +32,8 @@ Plan nemotronPlan(const ops::NemotronVisionLayout &l) {
   const uint32_t positions = l.positionGridSide * l.positionGridSide;
   add("v.patch_embd.weight", l.hiddenSize, l.patchDimension);
   sections.back().patch = true;
+  add("v.patch_embd.weight.1", l.hiddenSize, l.videoPatchDimension);
+  sections.back().patch = true;
   add("v.position_embd.weight", positions, l.hiddenSize);
   add("v.class_embd", l.registers, l.hiddenSize);
   for (uint32_t i = 0; i < l.depth; ++i) {
@@ -122,7 +124,7 @@ void bindNemotronMmproj(const GgufFile &gguf, const ops::NemotronVisionLayout &l
     const GgufTensor &t = gguf.require(s.gguf);
     std::vector<uint64_t> shape;
     if (s.patch)
-      shape = {p, p, 3, s.rows};
+      shape = {p, p, s.columns / (p * p), s.rows};
     else if (s.gguf == "v.position_embd.weight" || s.gguf == "v.class_embd")
       shape = {s.columns, s.rows};
     else if (s.columns == 1)
@@ -249,13 +251,15 @@ uint64_t nemotronVisionImageBytes(const ops::NemotronVisionLayout &layout) {
 }
 
 void requireNemotronVisionLayout(const ops::NemotronVisionLayout &layout) {
-  if (!layout.depth || !layout.hiddenSize || !layout.patchDimension || !layout.intermediateSize ||
+  if (!layout.depth || !layout.hiddenSize || !layout.patchDimension || !layout.videoPatchDimension ||
+      !layout.intermediateSize ||
       !layout.mergedHiddenSize || !layout.projectorHiddenSize || !layout.outputHiddenSize ||
       !layout.heads || !layout.headDimension || !layout.positionGridSide || !layout.patchSize ||
       !layout.spatialMerge || !layout.registers ||
       layout.heads * layout.headDimension != layout.hiddenSize ||
       layout.mergedHiddenSize != layout.hiddenSize * layout.spatialMerge * layout.spatialMerge ||
-      layout.patchDimension != 3 * layout.patchSize * layout.patchSize)
+      layout.patchDimension != 3 * layout.patchSize * layout.patchSize ||
+      layout.videoPatchDimension != 6 * layout.patchSize * layout.patchSize)
     throw WeightStoreError("Nemotron vision layout is inconsistent");
 }
 

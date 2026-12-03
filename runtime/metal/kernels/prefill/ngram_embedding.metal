@@ -186,3 +186,53 @@ kernel void ngram_embedding_history(device const bfloat *input [[buffer(0)]],
                                     uint tid [[thread_index_in_threadgroup]]) {
   ngram_history_rows(input, history_in, history_out, p, p.rows, group, tid);
 }
+
+
+// Depth `depth`'s row on a tree node's ancestor path, or UINT_MAX when the
+// depth precedes the lane anchor. Nodes are at most one 32-bit mask.
+inline uint ngram_tree_row_at_depth(device const uint *nodes, uint path,
+                                    uint depth) {
+  for (uint rest = path; rest; rest &= rest - 1) {
+    const uint row = ctz(rest);
+    if (((nodes[row] >> 8) & 0xffu) == depth) return row;
+  }
+  return UINT_MAX;
+}
+
+// Tree verify's dilated convolution. A row's logical depth is its distance
+// from the lane anchor; dependencies at depth - k*dilation follow the row's
+// ancestor path rather than the physical DFS row order. Negative depths read
+// the persistent PLE history, whose rows are ordered exactly as the chain
+// convolution's tail window.
+kernel void ngram_embedding_conv_tree(device const bfloat *input [[buffer(0)]],
+                                      device const bfloat *history_in [[buffer(1)]],
+                                      device const float *taps [[buffer(2)]],
+                                      device const float *gated [[buffer(3)]],
+                                      device float *streams [[buffer(4)]],
+                                      device const uint *tree_nodes [[buffer(5)]],
+                                      device const uint *tree_masks [[buffer(6)]],
+                                      constant NgramEmbeddingParams &p [[buffer(7)]],
+                                      uint2 group [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+  const uint width = p.streams * p.hidden;
+  const uint c = group.y * kNgramRowThreads + tid, row = group.x;
+  if (c >= width || row >= p.rows) return;
+  const uint depth = (tree_nodes[row] >> 8) & 0xffu;
+  const uint path = tree_masks[row];
+  const int history = int((p.taps - 1) * p.dilation);
+  float sum = 0.0f;
+  for (uint k = 0; k < p.taps; ++k) {
+    const uint back = (p.taps - 1 - k) * p.dilation;
+    float value = 0.0f;
+    if (back <= depth) {
+      const uint source = ngram_tree_row_at_depth(tree_nodes, path, depth - back);
+      if (source != UINT_MAX) value = float(input[ulong(source) * width + c]);
+    } else {
+      const int before = int(depth) - int(back);
+      value = float(history_in[ulong(history + before) * width + c]);
+    }
+    sum += taps[ulong(c) * p.taps + k] * value;
+  }
+  const ulong i = ulong(row) * width + c;
+  streams[i] += gated[i] + richengine_silu(sum);
+}

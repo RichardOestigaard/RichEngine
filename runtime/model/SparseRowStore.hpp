@@ -67,6 +67,16 @@ public:
   // Reads bytes.size() bytes at `offset` of the file; throws on failure.
   // Called from several threads at once.
   virtual void read(uint64_t offset, std::span<uint8_t> bytes) = 0;
+  // A batch of independent reads the caller already knows it needs. Readers
+  // whose physical layout lets them coalesce adjacent ranges may do so; the
+  // default issues every read on its own. Same threading contract as read().
+  struct ReadSpan final {
+    uint64_t offset = 0;
+    std::span<uint8_t> bytes;
+  };
+  virtual void readSpans(std::span<const ReadSpan> spans) {
+    for (const ReadSpan &span : spans) read(span.offset, span.bytes);
+  }
   // Throws SparseRowError once the file was written since it was opened.
   virtual void checkUnchanged() = 0;
   // The file's size when it was opened.

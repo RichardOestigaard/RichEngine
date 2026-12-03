@@ -77,6 +77,22 @@ inline constexpr std::string_view kPrefillDraftContextKv = "prefill_draft_contex
 inline constexpr std::string_view kPrefillDraftContextKvQ16k2 = "prefill_draft_context_kv_q16k2";
 inline constexpr std::string_view kPrefillDraftContextKvQ32k8d64i = "prefill_draft_context_kv_q32k8d64i";
 inline constexpr std::string_view kPrefillDraftContextKvQ8k2d256 = "prefill_draft_context_kv_q8k2d256";
+inline constexpr std::string_view kDraftAneShadowCommit = "draft_ane_shadow_commit";
+inline constexpr std::string_view kDraftAneShadowCommitQ16k2 = "draft_ane_shadow_commit_q16k2";
+inline constexpr std::string_view kDraftAneShadowCommitQ32k8d64i = "draft_ane_shadow_commit_q32k8d64i";
+inline constexpr std::string_view kDraftAneShadowCommitQ8k2d256 = "draft_ane_shadow_commit_q8k2d256";
+inline constexpr std::string_view kDraftAneShadowCommitQ32k2 = "draft_ane_shadow_commit_q32k2";
+inline constexpr std::string_view kPrefillDraftAneShadow = "prefill_draft_ane_shadow";
+inline constexpr std::string_view kPrefillDraftAneShadowQ16k2 = "prefill_draft_ane_shadow_q16k2";
+inline constexpr std::string_view kPrefillDraftAneShadowQ32k8d64i = "prefill_draft_ane_shadow_q32k8d64i";
+inline constexpr std::string_view kPrefillDraftAneShadowQ8k2d256 = "prefill_draft_ane_shadow_q8k2d256";
+inline constexpr std::string_view kPrefillDraftAneShadowQ32k2 = "prefill_draft_ane_shadow_q32k2";
+inline constexpr std::string_view kDraftAneShadowRebuild = "draft_ane_shadow_rebuild";
+inline constexpr std::string_view kDraftAneEmbeddedFp16 = "draft_ane_embedded_fp16";
+inline constexpr std::string_view kDraftAneRopeFp16 = "draft_ane_rope_fp16";
+inline constexpr std::string_view kDraftAneZeroFp16 = "draft_ane_zero_fp16";
+inline constexpr std::string_view kDraftAneContextMask = "draft_ane_context_mask";
+inline constexpr std::string_view kDraftAneFinalBf16 = "draft_ane_final_bf16";
 
 // Draft candidate selection.
 inline constexpr std::string_view kDraftSelectTop16Sharded = "draft_select_top16_sharded";
@@ -93,6 +109,14 @@ inline constexpr std::string_view kDraftVerifyRows = "draft_verify_rows";
 inline constexpr std::string_view kDraftConfScore = "draft_conf_score";
 inline constexpr std::string_view kDsparkSelectTop16Sharded = "dspark_select_top16_sharded";
 inline constexpr std::string_view kDflashSelectPoolEdges = "dflash_select_pool_edges";
+// The predecessor-only fused selectors (kernels/decode/
+// draft_select_dflash.metal): the walk scores the chosen predecessor's edge
+// row inline instead of the table pass scoring every predecessor — bit
+// identical outputs, one dispatch fewer.
+inline constexpr std::string_view kDraftSelectDflashFused = "draft_select_dflash_fused";
+inline constexpr std::string_view kDraftSelectTreeFused = "draft_select_tree_fused";
+inline constexpr std::string_view kDflashSelectPoolFused = "dflash_select_pool_fused";
+inline constexpr std::string_view kDflashSelectPoolTreeFused = "dflash_select_pool_tree_fused";
 
 // Row movement and tables.
 inline constexpr std::string_view kCopyRowsBf16 = "copy_rows_bf16";
@@ -423,6 +447,8 @@ inline constexpr std::string_view kMoeRouteScoresQ8M16 = "moe_route_scores_q8_m1
 inline constexpr std::string_view kMoeRouteScoresQ8M32 = "moe_route_scores_q8_m32";
 inline constexpr std::string_view kMoeRouteSelectQ8 = "moe_route_select_q8";
 inline constexpr std::string_view kMoeRouteCap = "moe_route_cap";
+inline constexpr std::string_view kMoeRouteCacheSkip = "moe_route_cache_skip";
+inline constexpr std::string_view kMoeHiddenDeltaPredict = "moe_hidden_delta_predict";
 inline constexpr std::string_view kMoeRouteGroupSigmoid = "moe_route_group_sigmoid";
 inline constexpr std::string_view kMoeGroupRoutes = "moe_group_routes";
 inline constexpr std::string_view kMoeGroupRoutesVerified = "moe_group_routes_verified";

@@ -40,3 +40,20 @@ struct GgufRepackStoredParams {
 };
 static_assert(sizeof(GgufRepackStoredParams) == 36,
               "GGUF stored-planes repack parameters are 36 bytes on both sides");
+
+// Native Q4_0 rows -> the direct packed-int4 layout (gguf_repack_q40_i4b):
+// plane0 holds signed nibbles in K-major order, two adjacent output rows per
+// byte, and meta holds each 32-input group's fp16 scale in the same [group,
+// output-row] order. `output_rows` is the whole tensor's padded row count —
+// the planes' row pitch — while `first_row` locates this chunk within it.
+struct GgufRepackI4bParams {
+  uint32_t rows;          // rows of the chunk (a multiple of QUANT_TILE_ROWS)
+  uint32_t input_size;    // K of the chunk
+  uint32_t first_row;     // image row of the chunk's row 0
+  uint32_t first_column;  // input column of the chunk's column 0
+  uint32_t output_rows;   // padded rows of the whole tensor
+  uint32_t src_row_bytes; // bytes per staged native row
+  uint32_t dst_meta;      // byte offset of the meta plane in dst (plane0 at 0)
+};
+static_assert(sizeof(GgufRepackI4bParams) == 28,
+              "GGUF i4b repack parameters are 28 bytes on both sides");

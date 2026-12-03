@@ -2,15 +2,20 @@
 #include "model/WeightSource.hpp"
 #include "AwakeClock.hpp"
 
+#include <sys/uio.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <exception>
 #include <limits>
 #include <mutex>
+#include <system_error>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -35,6 +40,63 @@ namespace {
 using Clock = AwakeClock;
 constexpr uint32_t kNoSlot = std::numeric_limits<uint32_t>::max();
 
+// Positional scattered reads of one contiguous file run. The input spans are
+// adjacent and ascending; short reads resume at the exact vector and byte they
+// reached. Keeping the vectors thread-local avoids one allocation per expert.
+void readContiguousWeightSpans(int descriptor,
+                               std::span<const RowReader::ReadSpan> spans) {
+  if (spans.empty()) return;
+  thread_local std::vector<iovec> vectors;
+  constexpr size_t kVectorLimit = 64;
+  if (vectors.capacity() < kVectorLimit) vectors.reserve(kVectorLimit);
+  size_t first = 0;
+  uint64_t firstSkip = 0;
+  while (first < spans.size()) {
+    vectors.clear();
+    size_t index = first;
+    uint64_t skip = firstSkip;
+    uint64_t chunkBytes = 0;
+    while (index < spans.size() && vectors.size() < kVectorLimit) {
+      const RowReader::ReadSpan &span = spans[index];
+      if (span.bytes.size() > std::numeric_limits<uint64_t>::max() ||
+          span.bytes.size() <= skip)
+        throw std::invalid_argument("invalid contiguous weight read span");
+      const uint64_t length = uint64_t(span.bytes.size()) - skip;
+      vectors.push_back({span.bytes.data() + skip, static_cast<size_t>(length)});
+      chunkBytes += length;
+      ++index;
+      skip = 0;
+    }
+    if (spans[first].offset >
+        std::numeric_limits<uint64_t>::max() - firstSkip - chunkBytes)
+      throw std::overflow_error("scattered weight read offset overflow");
+    const uint64_t at = spans[first].offset + firstSkip;
+    if (at > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) ||
+        chunkBytes > static_cast<uint64_t>(std::numeric_limits<off_t>::max()) - at)
+      throw std::overflow_error("scattered weight read offset overflow");
+    ssize_t count;
+    do {
+      count = preadv(descriptor, vectors.data(), static_cast<int>(vectors.size()),
+                     static_cast<off_t>(at));
+    } while (count < 0 && errno == EINTR);
+    if (count < 0)
+      throw std::system_error(errno, std::generic_category(), "scatter-read weight bytes");
+    if (!count) throw std::runtime_error("truncated weight file");
+    uint64_t consumed = static_cast<uint64_t>(count);
+    if (consumed > chunkBytes) throw std::runtime_error("weight scatter-read overflow");
+    while (consumed) {
+      const uint64_t length = uint64_t(spans[first].bytes.size()) - firstSkip;
+      if (consumed < length) {
+        firstSkip += consumed;
+        break;
+      }
+      consumed -= length;
+      ++first;
+      firstSkip = 0;
+    }
+  }
+}
+
 // Reads the source a table's metadata was parsed from, as it was opened
 // (WeightSource): a new file at its path changes nothing, and a write to it
 // is a change.
@@ -43,6 +105,30 @@ public:
   explicit SourceRowReader(std::shared_ptr<const WeightSource> source) : source_(std::move(source)) {}
   void read(uint64_t offset, std::span<uint8_t> bytes) override {
     readWeightBytes(source_->descriptor(), offset, bytes);
+  }
+  void readSpans(std::span<const ReadSpan> spans) override {
+    size_t first = 0;
+    while (first < spans.size()) {
+      size_t end = first + 1;
+      const uint64_t bytes = uint64_t(spans[first].bytes.size());
+      if (spans[first].offset > std::numeric_limits<uint64_t>::max() - bytes)
+        throw std::overflow_error("weight read span offset overflow");
+      uint64_t next = spans[first].offset + bytes;
+      while (end < spans.size() && spans[end].offset == next) {
+        const uint64_t endBytes = uint64_t(spans[end].bytes.size());
+        if (next > std::numeric_limits<uint64_t>::max() - endBytes)
+          throw std::overflow_error("weight read span offset overflow");
+        next += endBytes;
+        ++end;
+      }
+      if (end == first + 1)
+        readWeightBytes(source_->descriptor(), spans[first].offset,
+                        spans[first].bytes);
+      else
+        readContiguousWeightSpans(
+            source_->descriptor(), spans.subspan(first, end - first));
+      first = end;
+    }
   }
   void checkUnchanged() override { source_->checkUnchanged(); }
   [[nodiscard]] uint64_t size() const override { return source_->bytes(); }

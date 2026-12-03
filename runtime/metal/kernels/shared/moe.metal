@@ -795,6 +795,83 @@ kernel void moe_route_cap_e512(
                              keep, thread_index, threads);
 }
 
+// Cache-conditional expert skipping. A routed expert that is absent from the
+// arena slot table and whose normalized routed share is below the threshold
+// is dead-marked before grouping. Survivors are rescaled to the shape's
+// weight scale, absorbing the skipped mass without changing their relative
+// weights. The row's strongest route is never skipped: a row whose nine
+// winners are all low-weight misses still has one authoritative expert.
+// Only the first top_k routes are candidates; a trailing shared-expert route
+// is outside the routed mass and always remains live.
+kernel void moe_route_cache_skip(
+    device uint *selected [[buffer(0)]],
+    device float *weights [[buffer(1)]],
+    device const uint *slot_table [[buffer(2)]],
+    constant MoeCacheSkipParams &params [[buffer(3)]],
+    uint row [[thread_position_in_grid]]) {
+  if (row >= params.rows || !params.top_k || params.weight_scale <= 0.0f)
+    return;
+  const uint base = row * params.routes_per_row;
+  uint best_rank = 0;
+  float best_weight = -numeric_limits<float>::infinity();
+  for (uint rank = 0; rank < params.top_k; ++rank) {
+    const float weight = weights[base + rank];
+    if (weight > best_weight) {
+      best_weight = weight;
+      best_rank = rank;
+    }
+  }
+  bool skipped = false;
+  float kept = 0.0f;
+  for (uint rank = 0; rank < params.top_k; ++rank) {
+    const uint at = base + rank;
+    const uint expert = selected[at];
+    const float weight = weights[at];
+    const bool missing = expert < params.experts && slot_table[expert] == ~0u;
+    const bool low = weight / params.weight_scale < params.threshold;
+    if (missing && low && rank != best_rank) {
+      selected[at] = ~0u;
+      weights[at] = 0.0f;
+      skipped = true;
+    } else {
+      kept += weight;
+    }
+  }
+  if (!skipped || kept <= 0.0f)
+    return;
+  const float scale = params.weight_scale / kept;
+  for (uint rank = 0; rank < params.top_k; ++rank) {
+    const uint at = base + rank;
+    if (selected[at] != ~0u)
+      weights[at] *= scale;
+  }
+}
+
+// Token-lead hidden-state extrapolation. Row zero of every verify lane is
+// carried forward at each MoE block; the next-token router hint reads a
+// first-order extrapolation of that carrier. This is a hint-only path: exact
+// routing always recomputes from the authoritative hidden state.
+kernel void moe_hidden_delta_predict(
+    device const bfloat *current [[buffer(0)]],
+    device bfloat *previous [[buffer(1)]],
+    device uint *valid [[buffer(2)]],
+    device bfloat *predicted [[buffer(3)]],
+    constant MoeHiddenDeltaParams &params [[buffer(4)]],
+    uint position [[thread_position_in_grid]]) {
+  if (!params.width || position >= params.lanes * params.width)
+    return;
+  const uint lane = position / params.width;
+  const uint column = position - lane * params.width;
+  const uint source = (lane * params.lane_rows) * params.width + column;
+  const uint compact = lane * params.width + column;
+  const float now = float(current[source]);
+  const float before = valid[lane] ? float(previous[compact]) : now;
+  const float next = now + params.delta * (now - before);
+  previous[compact] = bfloat(now);
+  predicted[compact] = bfloat(next);
+  valid[lane] = 1u;
+}
+
 // Sorts one command's routes by expert. Tile t covers grouped rows
 // [t * tile_rows, (t + 1) * tile_rows) of a single expert; the rows past
 // that expert's last route that its last tile's matmul reads
@@ -892,14 +969,41 @@ inline void moe_group_routes_run(
       // A dead row's routes stay out of every tile; moe_combine skips the
       // ~0u route row.
       route_rows[route] = ~0u;
-      continue;
     }
-    uint expert = selected[route];
-    uint slot =
-        atomic_fetch_add_explicit(&cursors[expert], 1u, memory_order_relaxed);
-    uint row = tile_offsets[expert] * params.tile_rows + slot;
-    grouped_routes[row] = route;
-    route_rows[route] = row;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
+  // Scatter each expert in route order. The atomic-cursor form had the same
+  // grouping invariant but not a stable permutation: replaying one command
+  // could place a row in a different tile lane, which changes bitwise tile
+  // numerics and makes serial greedy requests diverge. One thread per
+  // expert scans the route list; routes are few beside the expert matmuls,
+  // and the scan is fully parallel across experts.
+  if (thread_index < Experts) {
+    uint cursor = 0;
+    // Row-major scan of the same ascending route order: the row's verify
+    // deadness, its division and its verify_rows load hoist out of the
+    // per-route iterations, and selected[route] loads once — the scatter's
+    // own stores keep the compiler from reusing the dead() check's read.
+    for (uint row = 0; row < params.rows; ++row) {
+      bool row_dead = false;
+      if (verify_rows) {
+        const uint lane = row / params.lane_rows;
+        row_dead =
+            row % params.lane_rows >= min(verify_rows[lane], params.lane_rows);
+      }
+      for (uint slot = 0; slot < routes_per_row; ++slot) {
+        if (params.shared && slot == params.top_k)
+          continue;
+        const uint route = row * routes_per_row + slot;
+        const uint expert = selected[route];
+        if (expert == ~0u || row_dead || expert != thread_index)
+          continue;
+        const uint grouped =
+            tile_offsets[thread_index] * params.tile_rows + cursor++;
+        grouped_routes[grouped] = route;
+        route_rows[route] = grouped;
+      }
+    }
   }
 
   // The shared expert's tiles hold every row in order — dead rows included,
@@ -1706,6 +1810,37 @@ kernel void moe_prepare_table16(device const bfloat *rows [[buffer(0)]],
       table, sums, width, group, simd_lane, simd_group);
 }
 
+// Compact hit/miss form of the down input's Table16 conversion. Unlike the
+// resident prepare above, group.x is one exact 64-input span and group.y the
+// compact launch row; tile_indices maps it back to the grouping tile whose
+// rows and output table keep their original positions. Converting only the
+// repetition's tiles is required, not just cheaper: groupedInput still holds
+// the bf16 gate/up input of tiles a later miss repetition has not run yet.
+// `width` must be a multiple of 64, which the host checks before selecting
+// the register-matrix down pass. Grid (width / 64, maximum tiles), 256
+// threads; threadgroups past the compact count exit.
+kernel void moe_prepare_table16_indexed(device const bfloat *rows [[buffer(0)]],
+                                        device const uint *tile_count [[buffer(1)]],
+                                        device const uint *tile_indices [[buffer(2)]],
+                                        device bfloat *table [[buffer(3)]],
+                                        device float *sums [[buffer(4)]],
+                                        constant uint &width [[buffer(5)]],
+                                        uint2 group [[threadgroup_position_in_grid]],
+                                        uint simd_lane [[thread_index_in_simdgroup]],
+                                        uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  if (group.y >= *tile_count)
+    return;
+  const uint tile_row = tile_indices[group.y];
+  const uint span = group.x;
+  const uint row = simd_group;
+  const uint k = span * 64 + 2 * simd_lane;
+  const bfloat2 values = *reinterpret_cast<device const bfloat2 *>(
+      rows + (ulong(tile_row) * 8 + row) * width + k);
+  gguf_sg::write_input(table + ulong(tile_row) * width * 8,
+                       sums + ulong(tile_row) * table16_sums_per_tile(width),
+                       width, span, row, simd_lane, values.x, values.y);
+}
+
 // One expert tile: 8 grouped rows times TileN output columns, read through
 // the same Q4 tile as the dense projections. The expert's weights stream once
 // per tile instead of once per route. Decode plans run this fused gate/up
@@ -1980,7 +2115,7 @@ inline void moe_shared_tile(device bfloat *input, device const uint *tile_count,
       uint2 group [[threadgroup_position_in_grid]],                         \
       uint simd_lane [[thread_index_in_simdgroup]],                         \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                 \
-    threadgroup float input_sums[64];                                       \
+    threadgroup float input_sums[Rows * 8];                                 \
     moe_shared_tile<true, Rows, TileNGateUp, Simdgroups>(                   \
         input, tile_count, shared_gate, shared_up, output, params, group,   \
         input_sums, simd_lane, simd_group);                                 \
@@ -1995,7 +2130,7 @@ inline void moe_shared_tile(device bfloat *input, device const uint *tile_count,
       uint2 group [[threadgroup_position_in_grid]],                         \
       uint simd_lane [[thread_index_in_simdgroup]],                         \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                 \
-    threadgroup float input_sums[64];                                       \
+    threadgroup float input_sums[Rows * 8];                                 \
     moe_shared_tile<false, Rows, TileNDown, Simdgroups>(                    \
         input, tile_count, shared_down, shared_down, output, params, group, \
         input_sums, simd_lane, simd_group);                                 \

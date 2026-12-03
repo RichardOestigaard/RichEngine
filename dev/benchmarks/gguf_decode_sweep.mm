@@ -61,12 +61,13 @@ Image allocateImage(MetalBackend &backend, const Shape &shape,
   const QuantFormat &f = kQuantFormats[shape.formatId];
   const uint64_t tiles = shape.outputSize / QUANT_TILE_ROWS;
   const uint64_t groups = shape.inputSize / 32;
+  const uint64_t metaBytes = shape.kernel && std::string_view(shape.kernel) == "nvfp4u" ? 4 : f.meta_bytes;
   Image image{
       backend.allocateBuffer(tiles * groups * QUANT_TILE_ROWS * f.plane0_bytes,
                              BufferStorage::Shared, label + " plane0"),
       MetalBuffer{},
       backend.allocateBuffer(tiles * (groups / f.meta_groups) * QUANT_TILE_ROWS *
-                                 f.meta_bytes,
+                                 metaBytes,
                              BufferStorage::Shared, label + " meta"),
   };
   if (f.plane1_bytes)
@@ -82,9 +83,62 @@ Image allocateImage(MetalBackend &backend, const Shape &shape,
   return image;
 }
 
+void runNvfp4LayoutAb(MetalBackend &backend) {
+  const Shape standard{"standard", 18'688, 4'096, GGUF_FMT_NVFP4};
+  const Shape compact{"compact", 18'688, 4'096, GGUF_FMT_NVFP4, "nvfp4u"};
+  const Image a = allocateImage(backend, standard, "standard");
+  const Image b = allocateImage(backend, compact, "compact");
+  for (uint64_t i = 0; i < a.meta.sizeBytes() / 8; ++i) {
+    std::memset(static_cast<uint8_t *>(a.meta.contents()) + i * 8, 0x3c, 4);
+    const float one = 1.0f;
+    std::memcpy(static_cast<uint8_t *>(a.meta.contents()) + i * 8 + 4, &one, 4);
+  }
+  for (uint64_t i = 0; i < b.meta.sizeBytes() / 4; ++i)
+    std::memset(static_cast<uint8_t *>(b.meta.contents()) + i * 4, 0x3c, 4);
+  MetalBuffer input = backend.allocateBuffer(uint64_t{8} * standard.inputSize * sizeof(__bf16),
+                                             BufferStorage::Shared, "input");
+  const uint16_t oneBf16 = 0x3f80;
+  for (uint32_t i = 0; i < 8 * standard.inputSize; ++i)
+    std::memcpy(static_cast<uint8_t *>(input.contents()) + i * 2, &oneBf16, 2);
+  MetalBuffer outputA = backend.allocateBuffer(uint64_t{8} * standard.outputSize * sizeof(__bf16),
+                                               BufferStorage::Shared, "output a");
+  MetalBuffer outputB = backend.allocateBuffer(uint64_t{8} * standard.outputSize * sizeof(__bf16),
+                                               BufferStorage::Shared, "output b");
+  MetalBuffer partials = backend.allocateBuffer(uint64_t{16} * 8 * standard.outputSize * sizeof(float),
+                                                BufferStorage::Shared, "partials");
+  MetalBuffer counters = backend.allocateBuffer(uint64_t{standard.outputSize / GGUF_TILE_COLUMNS} * sizeof(uint32_t),
+                                                BufferStorage::Shared, "counters");
+  GgufDecodeParams params{standard.inputSize, 1, standard.outputSize, 0, 1};
+  auto dispatchFor = [&](const Image &image, const char *kernel, const MetalBuffer &output) {
+    ComputeDispatch dispatch;
+    dispatch.pipelineName = kernel;
+    dispatch.buffers = {{0, input}, {1, image.plane0}, {2, image.meta}, {3, image.meta},
+                        {4, output}, {5, partials}, {6, counters}, {7, output}};
+    dispatch.bytes = {{8, &params, sizeof(params)}};
+    dispatch.threadgroups = {standard.outputSize / GGUF_TILE_COLUMNS, 1, 1};
+    dispatch.threadsPerThreadgroup = {GGUF_STAGED_THREADS, 1, 1};
+    return dispatch;
+  };
+  ComputeDispatch da = dispatchFor(a, "gguf_decode_nvfp4_m8_a", outputA);
+  ComputeDispatch db = dispatchFor(b, "gguf_decode_nvfp4u_m8_a", outputB);
+  std::vector<double> ta, tb;
+  for (uint32_t round = 0; round < 15; ++round) {
+    ta.push_back(backend.submit(da).gpuSeconds);
+    tb.push_back(backend.submit(db).gpuSeconds);
+  }
+  const bool exact = std::memcmp(outputA.contents(), outputB.contents(), outputA.sizeBytes()) == 0;
+  std::cout << "standard ms=" << median(ta) << " compact ms=" << median(tb)
+            << " ratio=" << median(tb) / median(ta) << " exact=" << exact
+            << " bytes=" << a.bytes << " compact-bytes=" << b.bytes << '\n';
+}
+
 void run(const std::string &metallibPath, const std::string &filter) {
   MetalBackend backend(metallibPath);
   const auto &capabilities = backend.capabilities();
+  if (filter == "nvfp4-layout-ab") {
+    runNvfp4LayoutAb(backend);
+    return;
+  }
   std::cout << "device=\"" << capabilities.deviceName
             << "\" apple_gpu_family=" << capabilities.appleGpuFamily << '\n';
   const Shape shapes[] = {
@@ -174,6 +228,12 @@ void run(const std::string &metallibPath, const std::string &filter) {
       {"g8_q5k_packed", 4'096, 4'096, GGUF_FMT_Q5K, "q5km"},
       {"g8_down_q5k", 4'096, 12'800, GGUF_FMT_Q5K},
       {"g8_down_q5k_packed", 4'096, 12'800, GGUF_FMT_Q5K, "q5km"},
+      // Qwen3.8-Flash-Next / Qwen4Exp decode shapes (2560-wide hidden,
+      // 10240-wide hyper streams): mixer input/out and the vocabulary head.
+      {"q4exp_mixer_in", 10'240, 2'560, GGUF_FMT_IQ4XS},
+      {"q4exp_mixer_gate", 6'144, 2'560, GGUF_FMT_IQ3S},
+      {"q4exp_mixer_out", 2'560, 6'144, GGUF_FMT_IQ4XS},
+      {"q4exp_head", 248'320, 2'560, GGUF_FMT_IQ4XS},
       // MLX Q4 dense targets under --weight-layout block (the 27B shapes):
       // the AF4 repack rides the staged tile; these rows read its decode
       // beside the same shapes' affine kernels.
@@ -205,6 +265,8 @@ void run(const std::string &metallibPath, const std::string &filter) {
       {"lfm_qkv_mx", {2'048, 512, 512}, 2'048, GGUF_FMT_MXFP4},
       {"lfm_gateup", {10'752, 10'752}, 2'048, GGUF_FMT_Q4K},
       {"lfm_gateup_mx", {10'752, 10'752}, 2'048, GGUF_FMT_MXFP4},
+      // Qwen4Exp: mixer projection + gate, as production fuses them.
+      {"q4exp_mixer", {10'240, 6'144}, 2'560, GGUF_FMT_IQ4XS},
       // Granite-4.2-3B: q + k + v (8 KV heads of 64) and gate + up; its V is
       // Q6_K while the sweep's segments share one format, so the QKV numbers
       // read slightly slow against the mixed projection.
@@ -278,19 +340,22 @@ void run(const std::string &metallibPath, const std::string &filter) {
             {0, input},  {1, image.plane0}, {2, packedInput ? exponents : plane1},
             {3, image.meta}, {4, output}, {5, partials}, {6, counters},
             {7, output}};
-        GgufDecodeParams params{shape.inputSize, splits, shape.outputSize, 0, 1};
-        dispatch.bytes = {{8, &params, sizeof(params)}};
-        dispatch.threadgroups = {columnTiles, splits, 1};
-        dispatch.threadsPerThreadgroup = {GGUF_STAGED_THREADS, 1, 1};
-        for (uint32_t warmup = 0; warmup < 2; ++warmup)
-          static_cast<void>(backend.submit(dispatch));
-        std::vector<double> samples;
-        for (uint32_t repeat = 0; repeat < 9; ++repeat)
-          samples.push_back(backend.submit(dispatch).gpuSeconds);
-        const double seconds = median(samples);
-        std::cout << shape.label << ' ' << name << " splits=" << splits
-                  << " ms=" << seconds * 1e3
-                  << " GB/s=" << double(image.bytes) / seconds / 1e9 << '\n';
+        for (uint32_t spread = 0; spread <= 1; ++spread) {
+          GgufDecodeParams params{shape.inputSize, splits, shape.outputSize, 0, spread};
+          dispatch.bytes = {{8, &params, sizeof(params)}};
+          dispatch.threadgroups = {columnTiles, splits, 1};
+          dispatch.threadsPerThreadgroup = {GGUF_STAGED_THREADS, 1, 1};
+          for (uint32_t warmup = 0; warmup < 2; ++warmup)
+            static_cast<void>(backend.submit(dispatch));
+          std::vector<double> samples;
+          for (uint32_t repeat = 0; repeat < 9; ++repeat)
+            samples.push_back(backend.submit(dispatch).gpuSeconds);
+          const double seconds = median(samples);
+          std::cout << shape.label << ' ' << name << " splits=" << splits
+                    << " spread=" << spread
+                    << " ms=" << seconds * 1e3
+                    << " GB/s=" << double(image.bytes) / seconds / 1e9 << '\n';
+        }
       }
     }
   }

@@ -1,4 +1,5 @@
 #include "metal/kernels/common/paged_attention_fp8_tile.h"
+#include "metal/kernels/common/lane_bindings.h"
 
 // FP8 E4M3 verify splits: the shared page loop over native fp8 pages, with
 // fp16-staged queries and probabilities. Re-verified on toolchain 32023 /
@@ -13,11 +14,9 @@
       device bfloat *queries [[buffer(0)]],                                    \
       device bfloat *partials [[buffer(1)]],                                    \
       device float *statistics [[buffer(2)]],                                  \
-      device const RichKvPage *page_table0 [[buffer(3)]],                    \
-      device const RichKvPage *page_table1 [[buffer(4)]],                    \
-      device const RichKvPage *page_table2 [[buffer(5)]],                    \
-      device const RichKvPage *page_table3 [[buffer(6)]],                    \
-      constant RichVerifyAttentionParams *params [[buffer(7)]],              \
+      RICHENGINE_LANE_BUFFER_ARGS(device const RichKvPage *, page_table, 3), \
+      constant RichVerifyAttentionParams *params                             \
+          [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                    \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     constexpr uint M = Group * VRows;                      \
@@ -41,9 +40,7 @@
         kv_head >= Heads || split >= lane_params.split_count)                  \
       return;                                                                  \
     device const RichKvPage *page_table =                                    \
-        batch == 0 ? page_table0                                               \
-                   : (batch == 1 ? page_table1                                 \
-                                 : (batch == 2 ? page_table2 : page_table3));  \
+        RICHENGINE_LANE_SELECT(batch, page_table);  \
     richengine_paged_attention_tile_fp8<Heads, Group, VRows,   \
                                     HeadDim>(                                  \
         queries + (ulong(batch) * Heads + kv_head) * group_stride,             \
@@ -72,18 +69,17 @@ PAGED_VERIFY_FP8_SPLIT_BOTH(verify_attention_fp8_split_k4q4d128, verify_attentio
 
 // LFM3's sliding layers on fp8 pages: the windowed variants of the k4q4d128
 // splits, the per-dispatch window in tokens riding after the lane parameters
-// exactly as the INT8 _swa kernels' buffer(8).
+// exactly as the INT8 _swa kernels' trailing window slot.
 #define PAGED_VERIFY_FP8_SPLIT_SWA(Name, Heads, Group, HeadDim, VRows)     \
   kernel void Name(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
       device bfloat *partials [[buffer(1)]],                                    \
       device float *statistics [[buffer(2)]],                                  \
-      device const RichKvPage *page_table0 [[buffer(3)]],                    \
-      device const RichKvPage *page_table1 [[buffer(4)]],                    \
-      device const RichKvPage *page_table2 [[buffer(5)]],                    \
-      device const RichKvPage *page_table3 [[buffer(6)]],                    \
-      constant RichVerifyAttentionParams *params [[buffer(7)]],              \
-      constant uint &window_tokens [[buffer(8)]],                            \
+      RICHENGINE_LANE_BUFFER_ARGS(device const RichKvPage *, page_table, 3), \
+      constant RichVerifyAttentionParams *params                             \
+          [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                    \
+      constant uint &window_tokens                                           \
+          [[buffer(4 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                    \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     constexpr uint M = Group * VRows;                      \
@@ -107,9 +103,7 @@ PAGED_VERIFY_FP8_SPLIT_BOTH(verify_attention_fp8_split_k4q4d128, verify_attentio
         kv_head >= Heads || split >= lane_params.split_count)                  \
       return;                                                                  \
     device const RichKvPage *page_table =                                    \
-        batch == 0 ? page_table0                                               \
-                   : (batch == 1 ? page_table1                                 \
-                                 : (batch == 2 ? page_table2 : page_table3));  \
+        RICHENGINE_LANE_SELECT(batch, page_table);  \
     richengine_paged_attention_tile_fp8<Heads, Group, VRows,   \
                                     HeadDim>(                                  \
         queries + (ulong(batch) * Heads + kv_head) * group_stride,             \
@@ -130,19 +124,18 @@ PAGED_VERIFY_FP8_SPLIT_SWA_BOTH(verify_attention_fp8_split_swa_k4q4d128, verify_
 #undef PAGED_VERIFY_FP8_SPLIT_SWA
 
 // The windowed split's _r2 pair: group.x packs KV head and the tile's row
-// pass as the INT8 _swa_r2 kernels' does; the window constant stays at
-// buffer(8).
+// pass as the INT8 _swa_r2 kernels' does; the window constant stays
+// after the width-native lane tables and parameters.
 #define PAGED_VERIFY_FP8_SPLIT_SWA_R2(Name, Heads, Group, HeadDim, VRows)  \
   kernel void Name(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
       device bfloat *partials [[buffer(1)]],                                    \
       device float *statistics [[buffer(2)]],                                  \
-      device const RichKvPage *page_table0 [[buffer(3)]],                    \
-      device const RichKvPage *page_table1 [[buffer(4)]],                    \
-      device const RichKvPage *page_table2 [[buffer(5)]],                    \
-      device const RichKvPage *page_table3 [[buffer(6)]],                    \
-      constant RichVerifyAttentionParams *params [[buffer(7)]],              \
-      constant uint &window_tokens [[buffer(8)]],                            \
+      RICHENGINE_LANE_BUFFER_ARGS(device const RichKvPage *, page_table, 3), \
+      constant RichVerifyAttentionParams *params                             \
+          [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                    \
+      constant uint &window_tokens                                           \
+          [[buffer(4 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                    \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     constexpr uint M = Group * VRows;                      \
@@ -166,9 +159,7 @@ PAGED_VERIFY_FP8_SPLIT_SWA_BOTH(verify_attention_fp8_split_swa_k4q4d128, verify_
         kv_head >= Heads || split >= lane_params.split_count)                  \
       return;                                                                  \
     device const RichKvPage *page_table =                                    \
-        batch == 0 ? page_table0                                               \
-                   : (batch == 1 ? page_table1                                 \
-                                 : (batch == 2 ? page_table2 : page_table3));  \
+        RICHENGINE_LANE_SELECT(batch, page_table);  \
     richengine_paged_attention_tile_fp8<Heads, Group, VRows,   \
                                     HeadDim>(                                  \
         queries + (ulong(batch) * Heads + kv_head) * group_stride,             \
@@ -192,11 +183,9 @@ PAGED_VERIFY_FP8_SPLIT_SWA_R2(verify_attention_fp8_split_swa_k4q4d128_r2, 4, 4, 
       device bfloat *queries [[buffer(0)]],                                    \
       device bfloat *partials [[buffer(1)]],                                    \
       device float *statistics [[buffer(2)]],                                  \
-      device const RichKvPage *page_table0 [[buffer(3)]],                    \
-      device const RichKvPage *page_table1 [[buffer(4)]],                    \
-      device const RichKvPage *page_table2 [[buffer(5)]],                    \
-      device const RichKvPage *page_table3 [[buffer(6)]],                    \
-      constant RichVerifyAttentionParams *params [[buffer(7)]],              \
+      RICHENGINE_LANE_BUFFER_ARGS(device const RichKvPage *, page_table, 3), \
+      constant RichVerifyAttentionParams *params                             \
+          [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                    \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     constexpr uint M = Group * VRows;                      \
@@ -220,9 +209,7 @@ PAGED_VERIFY_FP8_SPLIT_SWA_R2(verify_attention_fp8_split_swa_k4q4d128_r2, 4, 4, 
         kv_head >= Heads || split >= lane_params.split_count)                  \
       return;                                                                  \
     device const RichKvPage *page_table =                                    \
-        batch == 0 ? page_table0                                               \
-                   : (batch == 1 ? page_table1                                 \
-                                 : (batch == 2 ? page_table2 : page_table3));  \
+        RICHENGINE_LANE_SELECT(batch, page_table);  \
     richengine_paged_attention_tile_fp8<Heads, Group, VRows,   \
                                     HeadDim>(                                  \
         queries + (ulong(batch) * Heads + kv_head) * group_stride,             \
@@ -255,11 +242,9 @@ PAGED_VERIFY_FP8_SPLIT_R2_BOTH(verify_attention_fp8_split_k4q4d128_r2, verify_at
       device bfloat *queries [[buffer(0)]],                                  \
       device bfloat *partials [[buffer(1)]],                                 \
       device float *statistics [[buffer(2)]],                                \
-      device const RichKvPage *page_table0 [[buffer(3)]],                    \
-      device const RichKvPage *page_table1 [[buffer(4)]],                    \
-      device const RichKvPage *page_table2 [[buffer(5)]],                    \
-      device const RichKvPage *page_table3 [[buffer(6)]],                    \
-      constant RichVerifyAttentionParams *params [[buffer(7)]],              \
+      RICHENGINE_LANE_BUFFER_ARGS(device const RichKvPage *, page_table, 3), \
+      constant RichVerifyAttentionParams *params                             \
+          [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                    \
       uint3 group [[threadgroup_position_in_grid]],                          \
       uint thread_index [[thread_index_in_threadgroup]]) {                   \
     constexpr uint M = Group * VRows;                                        \
@@ -283,9 +268,7 @@ PAGED_VERIFY_FP8_SPLIT_R2_BOTH(verify_attention_fp8_split_k4q4d128_r2, verify_at
         kv_head >= Heads || split >= lane_params.split_count)                \
       return;                                                                \
     device const RichKvPage *page_table =                                    \
-        batch == 0 ? page_table0                                             \
-                   : (batch == 1 ? page_table1                               \
-                                 : (batch == 2 ? page_table2 : page_table3)); \
+        RICHENGINE_LANE_SELECT(batch, page_table); \
     richengine_paged_attention_tile_fp8<Heads, Group, VRows,                 \
                                     HeadDim, Passes>(                        \
         queries + (ulong(batch) * Heads + kv_head) * group_stride,           \
@@ -303,11 +286,9 @@ PAGED_VERIFY_FP8_SPLIT_R2_BOTH(verify_attention_fp8_split_k4q4d128_r2, verify_at
       device bfloat *queries [[buffer(0)]],                                  \
       device bfloat *partials [[buffer(1)]],                                 \
       device float *statistics [[buffer(2)]],                                \
-      device const RichKvPage *page_table0 [[buffer(3)]],                    \
-      device const RichKvPage *page_table1 [[buffer(4)]],                    \
-      device const RichKvPage *page_table2 [[buffer(5)]],                    \
-      device const RichKvPage *page_table3 [[buffer(6)]],                    \
-      constant RichVerifyAttentionParams *params [[buffer(7)]],              \
+      RICHENGINE_LANE_BUFFER_ARGS(device const RichKvPage *, page_table, 3), \
+      constant RichVerifyAttentionParams *params                             \
+          [[buffer(3 + RICHENGINE_MAXIMUM_BATCH_WIDTH)]],                    \
       uint3 group [[threadgroup_position_in_grid]],                          \
       uint thread_index [[thread_index_in_threadgroup]]) {                   \
     constexpr uint M = Group * RICHENGINE_TARGET_VERIFY_ROWS;                \
@@ -331,9 +312,7 @@ PAGED_VERIFY_FP8_SPLIT_R2_BOTH(verify_attention_fp8_split_k4q4d128_r2, verify_at
         kv_head >= Heads || split >= lane_params.split_count)                \
       return;                                                                \
     device const RichKvPage *page_table =                                    \
-        batch == 0 ? page_table0                                             \
-                   : (batch == 1 ? page_table1                               \
-                                 : (batch == 2 ? page_table2 : page_table3)); \
+        RICHENGINE_LANE_SELECT(batch, page_table); \
     const uint pass = group.x % Passes;                                      \
     richengine_paged_attention_tile_fp8<Heads, Group,                        \
         RICHENGINE_TARGET_VERIFY_ROWS, HeadDim, Passes>(                     \

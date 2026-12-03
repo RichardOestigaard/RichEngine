@@ -128,6 +128,17 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
       }
 #pragma unroll
       for (int hf = 0; hf < kInt8RowFrags; ++hf) {
+        // A fragment fully past the row count computes only clamped
+        // duplicates of the last row, and the store loop drops every one
+        // of them — skip the dead fragment's loads and MMAs outright.
+        // The test is the fragment's first row, uniform across the
+        // simdgroup: a lane-dependent skip would drop lanes out of the
+        // cooperative MMA while their neighbours still run it, and the
+        // simdgroup reduction reads every lane's fragment — live rows of a
+        // partial fragment came out corrupted whenever the lane count's
+        // live rows covered only part of the fragment's first row half
+        // (rows % 16 in 1..7).
+        if (row_base + hf * kInt8FragM >= M) break;
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
           const int m = min(m_base + hf * kInt8FragM + r * 8, M - 1);

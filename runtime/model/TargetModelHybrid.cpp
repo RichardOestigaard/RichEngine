@@ -357,6 +357,14 @@ metal::MetalBuffer TargetModel::addVerifyMixer(VerifyStep &step, const LfmConvWe
   return b.gdnOutput;
 }
 
+void TargetModel::addAuxiliaryStateCommit(
+    metal::CommandGraph &graph, const TargetModelCommitBuffers &buffers,
+    uint32_t lanes, uint32_t verifyStride) const {
+  if (!lanes || lanes > ExecutionLimits::maximumBatchWidth || !verifyStride)
+    throw std::invalid_argument("invalid auxiliary state commit batch");
+  encoder_->commitState(graph, buffers, lanes, verifyStride);
+}
+
 void TargetModel::addStateCommit(metal::CommandGraph &graph,
                                 TargetModelCommitBuffers buffers,
                                 uint32_t lanes, uint32_t verifyStride) const {
@@ -458,16 +466,18 @@ void TargetModel::addStateCommitTree(metal::CommandGraph &graph,
         geometry_.convLayers, layerBytes, /*tapsMajor*/ false);
     return;
   }
+  const TargetModelCommitBuffers commit = buffers;
   ops::GDN::addCommitTree(
       graph,
       {std::move(buffers.packed), std::move(buffers.mixed),
        std::move(buffers.decay), std::move(buffers.beta), buffers.currentStates,
        buffers.nextStates, std::move(buffers.retainedCounts)},
-      std::move(retainedPath), geometry_.gdnShape(),
+      retainedPath, geometry_.gdnShape(),
       geometry_.stateLayout.layers, lanes,
       {geometry_.stateLayout.convolutionLayerBytes(),
        geometry_.stateLayout.recurrentLayerBytes(),
        geometry_.stateLayout.convolutionBytes()});
+  encoder_->commitStateTree(graph, commit, std::move(retainedPath), lanes);
 }
 
 } // namespace richengine::model

@@ -49,10 +49,29 @@ class VisionSpec:
     # The tower's own resize cap where it states one narrower than the
     # server's default; the frontend prepares under the tighter bound.
     max_pixels: int | None = None
+    # Image-resize algorithm: qwen2vl or nemotron_omni. Auto recognizes
+    # Nemotron Omni contracts already in installed assemblies; new family
+    # descriptors should state the algorithm explicitly.
+    resize_algorithm: str = "auto"
 
     def __post_init__(self):
         if (self.start_token is None) != (self.end_token is None):
             raise ValueError("vision start_token and end_token must be set together")
+        if self.resize_algorithm not in ("auto", "qwen2vl", "nemotron_omni"):
+            raise ValueError("unknown vision resize_algorithm")
+
+    def resolved_resize_algorithm(self) -> str:
+        """The image resize algorithm, including legacy Nemotron contracts
+        written before the field existed."""
+        if self.resize_algorithm != "auto":
+            return self.resize_algorithm
+        if (
+            self.start_token == "<img>"
+            and self.end_token == "</img>"
+            and self.temporal_patch_size == 1
+        ):
+            return "nemotron_omni"
+        return "qwen2vl"
 
 
 @dataclass(frozen=True)
@@ -65,10 +84,27 @@ class VideoSpec:
     pad_token: str = "<|video|>"
     vision_start_token: str = "<|vision_start|>"
     vision_end_token: str = "<|vision_end|>"
+    # The literal text the chat template emits per clip where it differs
+    # from the pad token (Nemotron: the template spells "<video>", absent
+    # from the vocabulary, and the embedding placeholder reuses "<image>").
+    # None means the pad token itself is what the template emits.
+    template_marker: str | None = None
+    # The prompt expansion style: "lfm" interleaves <x.x seconds> timestamp
+    # text with vision-start/end spans per pair; "nemotron" labels each
+    # temporal pair "Frame N sampled at T.TT seconds ..." inside
+    # <img>...</img>, per processing_nemotron_h_omni.py.
+    expansion: str = "lfm"
     # The sampler's target rate and the clip's frame-count bounds.
     fps: float = 2.0
+    # Sources at or above this many pixels per frame drop to hd_fps
+    # (NVIDIA's guidance: 1 FPS at 1080p class, 2 FPS below). None or zero
+    # keeps one rate for every source.
+    hd_threshold_pixels: int = 0
+    hd_fps: float = 1.0
     min_frames: int = 4
     max_frames: int = 384
+    # At most this many videos per request; vLLM's Nemotron limit is one.
+    max_videos: int = 8
     # The temporal conv's pair depth: frames are consumed two at a time and
     # the last odd frame pairs with itself.
     temporal_patch_size: int = 2
@@ -76,6 +112,10 @@ class VideoSpec:
     # processor resizes inside; the budget is shared by every sampled frame.
     min_pixels: int = 4_096
     max_pixels: int = 25_165_824
+    # Nemotron video sizing: aspect-preserving patch count each frame
+    # targets before the spatial merge, replacing the frame-volume resize.
+    # Zero keeps the frame-volume rule.
+    target_patches: int = 0
 
 
 @dataclass(frozen=True)
@@ -174,6 +214,7 @@ class ServingContract:
                         if vision.get("max_pixels") is None
                         else int(vision["max_pixels"])
                     ),
+                    resize_algorithm=vision.get("resize_algorithm", "auto"),
                 )
                 if isinstance(vision, dict)
                 else None
@@ -200,12 +241,18 @@ class ServingContract:
                     vision_end_token=video.get(
                         "vision_end_token", '<|vision_end|>'
                     ),
+                    template_marker=video.get("template_marker"),
+                    expansion=video.get("expansion", "lfm"),
                     fps=float(video.get("fps", 2.0)),
+                    hd_threshold_pixels=int(video.get("hd_threshold_pixels", 0)),
+                    hd_fps=float(video.get("hd_fps", 1.0)),
                     min_frames=int(video.get("min_frames", 4)),
                     max_frames=int(video.get("max_frames", 384)),
+                    max_videos=int(video.get("max_videos", 8)),
                     temporal_patch_size=int(video.get("temporal_patch_size", 2)),
                     min_pixels=int(video.get("min_pixels", 4_096)),
                     max_pixels=int(video.get("max_pixels", 25_165_824)),
+                    target_patches=int(video.get("target_patches", 0)),
                 )
                 if isinstance(video, dict)
                 else None

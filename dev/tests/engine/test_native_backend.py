@@ -222,7 +222,7 @@ class FakeRuntime:
                 call.complete(error=runtime.RuntimeClosed("runtime is closed"))
 
 
-def make_job(request_id=101, *, constraint=None, temperature=0.0):
+def make_job(request_id=101, *, constraint=None, temperature=0.0, sparse_positions=()):
     return backend_api.Job(
         request_id=request_id,
         prompt_tokens=[11, 12, 13, 14],
@@ -240,12 +240,13 @@ def make_job(request_id=101, *, constraint=None, temperature=0.0):
         deadline=time.monotonic() + 10.0,
         priority=wire.RequestPriority.FOREGROUND,
         constraint=constraint,
+        sparse_positions=sparse_positions,
     )
 
 
 def success_result(call, *, reason=wire.FinishReason.STOP, tokens=()):
     return wire.DoneEvent(
-        call.request_id, reason, 4, len(tokens), 1_250, 2_500, 4_000, ()
+        call.request_id, reason, 4, len(tokens), 1_250, 2_500, 4_000, 0, 0, ()
     )
 
 
@@ -280,6 +281,7 @@ class NativeBackendContractTests(unittest.TestCase):
         request = runtime.calls[0].request
         frame = request.frame
         self.assertEqual(frame.prompt_tokens, (11, 12, 13, 14))
+        self.assertEqual(frame.sparse_positions, ())
         self.assertEqual(frame.logical_max_output_tokens, 37)
         self.assertEqual(frame.priority, wire.RequestPriority.FOREGROUND)
         self.assertEqual(frame.sampling, job.sampling)
@@ -292,6 +294,118 @@ class NativeBackendContractTests(unittest.TestCase):
             request.mask_provider(event), array.array("I", (1, 2, 3, 4, 5, 6)).tobytes()
         )
         self.assertEqual(constraint.mask_calls, [(5, 6)])
+
+
+    def test_sparse_positions_reach_native_generation_request(self):
+        transport, runtime = self.make_transport()
+        job = make_job(sparse_positions=(0, 3, 7, 9))
+        transport.submit(job)
+        frame = runtime.calls[0].request.frame
+        self.assertEqual(frame.sparse_positions, (0, 3, 7, 9))
+
+    def test_pack_prompt_tokens_matches_legacy_valid_and_invalid_streams(self):
+        for prefix, prompt in (
+            ((1, 2), [3, 4]),
+            ((), []),
+            ((-1,), [3, 4]),
+            ((1, 2), [2**32]),
+        ):
+            with self.subTest(prefix=prefix, prompt=prompt):
+                self.assertEqual(
+                    backend_api._pack_prompt_tokens(prefix, prompt),
+                    backend_api._pack_tokens(prefix) + backend_api._pack_tokens(prompt),
+                )
+
+    def test_ngram_hint_finds_prompt_prefix_evidence(self):
+        transport, _runtime = self.make_transport()
+        transport.recent_prompts.append(array.array("I", (11, 12)).tobytes())
+        self.assertTrue(transport._ngram_hint(make_job()))
+
+    def test_ngram_prompt_packs_once_and_completion_reuses_it(self):
+        transport, runtime = self.make_transport()
+        job = make_job()
+        job.prefix_tokens = (1, 2)
+        job.prompt_tokens = list(range(3, 15))
+
+        with mock.patch.object(backend_api, "NGRAM_HINT", True):
+            transport.submit(job)
+        packed = job.ngram_prompt_bytes
+        self.assertIsNotNone(packed)
+        self.assertEqual(
+            packed,
+            array.array("I", job.prefix_tokens + tuple(job.prompt_tokens)).tobytes(),
+        )
+
+        call = runtime.calls[0]
+        call.emit(wire.TokensEvent(call.request_id, 0, (7, 8)))
+        call.complete(result=success_result(call, tokens=(7, 8)))
+        self.assertEqual(self.terminal(job)[0], "done")
+        self.assertIs(transport.recent_prompts[-1], packed)
+        self.assertIs(job.ngram_prompt_bytes, packed)
+
+    def test_recent_output_count_eviction_updates_byte_total(self):
+        transport, _runtime = self.make_transport()
+        for token in range(backend_api._NGRAM_HINT_RING + 1):
+            transport._remember_output(array.array("I", (token,)).tobytes())
+
+        self.assertEqual(len(transport.recent_outputs), backend_api._NGRAM_HINT_RING)
+        self.assertEqual(
+            transport.recent_output_bytes, backend_api._NGRAM_HINT_RING * 4
+        )
+        self.assertEqual(transport.recent_outputs[0], array.array("I", (1,)).tobytes())
+
+    def test_recent_output_larger_than_byte_cap_is_not_retained(self):
+        transport, _runtime = self.make_transport()
+        small = array.array("I", (1,)).tobytes()
+        with mock.patch.object(backend_api, "_NGRAM_HINT_OUTPUT_BYTES", 8):
+            transport._remember_output(small)
+            transport._remember_output(array.array("I", (1, 2, 3)).tobytes())
+
+        self.assertEqual(list(transport.recent_outputs), [small])
+        self.assertEqual(transport.recent_output_bytes, len(small))
+
+    def test_oversized_recent_output_is_not_packed(self):
+        with mock.patch.object(backend_api, "_NGRAM_HINT_OUTPUT_BYTES", 8):
+            transport, runtime = self.make_transport()
+            job = make_job()
+            with mock.patch.object(backend_api, "NGRAM_HINT", True):
+                transport.submit(job)
+            call = runtime.calls[0]
+            output = (1, 2, 3)
+            call.emit(wire.TokensEvent(call.request_id, 0, output))
+
+            pack_tokens = mock.Mock(return_value=b"")
+            with mock.patch.object(backend_api, "_pack_tokens", pack_tokens):
+                call.complete(result=success_result(call, tokens=output))
+                self.assertEqual(self.terminal(job)[0], "done")
+            pack_tokens.assert_not_called()
+            self.assertFalse(transport.recent_outputs)
+            self.assertEqual(transport.recent_output_bytes, 0)
+
+    def test_recent_outputs_are_byte_bounded_and_keep_newest_evidence(self):
+        with mock.patch.object(backend_api, "_NGRAM_HINT_OUTPUT_BYTES", 128):
+            transport, runtime = self.make_transport()
+            outputs = [(token,) * 16 for token in (1, 2, 3)]
+            for index, output in enumerate(outputs):
+                job = make_job(200 + index)
+                transport.submit(job)
+                call = runtime.calls[-1]
+                call.emit(wire.TokensEvent(call.request_id, 0, output))
+                call.complete(result=success_result(call, tokens=output))
+                self.assertEqual(self.terminal(job)[0], "done")
+
+            self.assertEqual(len(transport.recent_outputs), 2)
+            self.assertEqual(transport.recent_output_bytes, 128)
+            self.assertEqual(
+                sum(len(output) for output in transport.recent_outputs), 128
+            )
+
+            evicted = make_job(300)
+            evicted.prompt_tokens = list(outputs[0])
+            self.assertFalse(transport._ngram_hint(evicted))
+            retained = make_job(301)
+            retained.prompt_tokens = list(outputs[-1])
+            self.assertTrue(transport._ngram_hint(retained))
 
     def test_mask_simulation_empty_and_eight_tokens_produce_one_and_nine_rows(self):
         constraint = FakeConstraint(words_per_mask=2)
@@ -383,7 +497,7 @@ class NativeBackendContractTests(unittest.TestCase):
         process.send(wire.TokensEvent(frame.request_id, 0, (7,)))
         process.send(
             wire.DoneEvent(
-                frame.request_id, wire.FinishReason.STOP, 4, 1, 100, 200, 350, ()
+                frame.request_id, wire.FinishReason.STOP, 4, 1, 100, 200, 350, 0, 0, ()
             )
         )
         self.assertEqual(self.terminal(job)[0], "done")
@@ -441,9 +555,8 @@ class NativeBackendContractTests(unittest.TestCase):
                 0,
                 100,
                 0,
-                350,
-                (1.5, -2.25, 0.5),
-            )
+                350, 0, 0,
+                (1.5, -2.25, 0.5))
         )
         kind, result = self.terminal(job)
         self.assertEqual(kind, "done")
@@ -482,7 +595,7 @@ class NativeBackendContractTests(unittest.TestCase):
 
         process.send(
             wire.DoneEvent(
-                request.request_id, wire.FinishReason.STOP, 4, 0, 100, 0, 150, ()
+                request.request_id, wire.FinishReason.STOP, 4, 0, 100, 0, 150, 0, 0, ()
             )
         )
         self.assertEqual(self.terminal(job)[0], "done")
@@ -534,7 +647,7 @@ class NativeBackendContractTests(unittest.TestCase):
         process.send(wire.StartEvent(frame.request_id, 0, 0))
         process.send(
             wire.DoneEvent(
-                frame.request_id, wire.FinishReason.STOP, 4, 0, 100, 200, 350, ()
+                frame.request_id, wire.FinishReason.STOP, 4, 0, 100, 200, 350, 0, 0, ()
             )
         )
         self.assertEqual(self.terminal(job)[0], "done")

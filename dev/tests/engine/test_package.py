@@ -27,7 +27,14 @@ class PackageTests(unittest.TestCase):
                 ("install/tuning", package.TUNING_FILES),
                 ("install/completions", package.COMPLETION_FILES),
                 ("server", package.SERVER_FILES),
-                ("build", ("richengine", "richengine.metallib", "richengine8.metallib")),
+                (
+                    "build",
+                    ("richengine", "richengine.metallib", "richengine8.metallib"),
+                ),
+                (
+                    "build-w8",
+                    ("richengine", "richengine.metallib", "richengine8.metallib"),
+                ),
             ):
                 (root / folder).mkdir(parents=True)
                 for name in names:
@@ -94,7 +101,14 @@ class PackageTests(unittest.TestCase):
                 ("install", package.INSTALL_FILES),
                 ("install/tuning", package.TUNING_FILES),
                 ("server", package.SERVER_FILES),
-                ("build", ("richengine", "richengine.metallib", "richengine8.metallib")),
+                (
+                    "build",
+                    ("richengine", "richengine.metallib", "richengine8.metallib"),
+                ),
+                (
+                    "build-w8",
+                    ("richengine", "richengine.metallib", "richengine8.metallib"),
+                ),
             ):
                 (root / folder).mkdir(parents=True)
                 for name in names:
@@ -151,6 +165,13 @@ class PackageTests(unittest.TestCase):
                 {p.name for p in (stage / "server").iterdir()},
                 set(package.SERVER_FILES),
             )
+            engine_files = {"richengine", "richengine.metallib", "richengine8.metallib"}
+            self.assertEqual(
+                {p.name for p in (stage / "engine").iterdir()}, engine_files | {"w8"}
+            )
+            self.assertEqual(
+                {p.name for p in (stage / "engine/w8").iterdir()}, engine_files
+            )
             self.assertNotIn(
                 "hf_testdistributiontoken", (stage / "release.json").read_text()
             )
@@ -178,6 +199,9 @@ class PackageTests(unittest.TestCase):
                     exec(compile(source, "paths.py", "exec"), namespace)
                     self.assertTrue(namespace["PACKAGED"])
                     self.assertEqual(namespace["BINARY"], prefix / "engine/richengine")
+                    self.assertEqual(
+                        namespace["WIDTH8_BINARY"], prefix / "engine/w8/richengine"
+                    )
                     self.assertEqual(namespace["PYTHON"], prefix / "python/bin/python3")
                     results.append((namespace["MODELS"], namespace["RUNTIME"]))
                 self.assertEqual(results[0], results[1])

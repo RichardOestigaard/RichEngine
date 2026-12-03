@@ -1,6 +1,7 @@
 #include "WeightStore.hpp"
 
 #include "Checked.hpp"
+#include "DecodeI4b.hpp"
 #include "metal/abi/Gguf.h"
 #include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
@@ -8,6 +9,7 @@
 #include <CommonCrypto/CommonDigest.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <sstream>
 #include <tuple>
@@ -37,7 +39,8 @@ void validateQ4Layout(uint32_t outputSize, uint32_t inputSize) {
     static_cast<void>(q4Elements(outputSize, inputSize));
     if (outputSize % kQ4StorageN) {
         throw WeightStoreError(
-            "Q4 output dimension is incompatible with StorageN=256");
+            "Q4 output dimension is incompatible with StorageN=256 (" +
+            std::to_string(outputSize) + "x" + std::to_string(inputSize) + ")");
     }
 }
 
@@ -271,7 +274,8 @@ ops::NormWeights readNorm(WeightFile &file, uint32_t width, bool float32,
 
 namespace {
 GgufTensorDescriptor readGgufDescriptor(WeightFile &file, std::string_view label,
-                                        bool tiled = true) {
+                                        bool tiled = true,
+                                        metal::MetalBuffer *descriptorSection = nullptr) {
     metal::MetalBuffer section = file.section(sizeof(GgufTensorDescriptor), std::string(label) + "-desc");
     const uint8_t *bytes = static_cast<const uint8_t *>(section.contents());
     if (!bytes) throw WeightStoreError("GGUF descriptor is not host visible");
@@ -301,6 +305,7 @@ GgufTensorDescriptor readGgufDescriptor(WeightFile &file, std::string_view label
                                " (type=" + std::to_string(d.type) +
                                " rows=" + std::to_string(d.outputSize) +
                                " cols=" + std::to_string(d.inputSize) + ")");
+    if (descriptorSection) *descriptorSection = section;
     return d;
 }
 
@@ -308,7 +313,8 @@ GgufTensorDescriptor readGgufDescriptor(WeightFile &file, std::string_view label
 // the plane0/plane1/meta planes of its declared format.
 ops::QuantizedSegment segmentFromDescriptor(WeightFile &file,
                                             const GgufTensorDescriptor &d,
-                                            std::string_view label) {
+                                            std::string_view label,
+                                            const metal::MetalBuffer &descriptorSection) {
     if (ggmlTrellisBits(d.type)) {
         metal::MetalBuffer section = file.section(sizeof(GgufTrellisDescriptor), std::string(label) + "-trellis-desc");
         const uint8_t *bytes = static_cast<const uint8_t *>(section.contents());
@@ -351,6 +357,25 @@ ops::QuantizedSegment segmentFromDescriptor(WeightFile &file,
     // planes()); the descriptor declares the tensor's logical rows.
     const uint64_t storedRows =
         (d.outputSize + QUANT_TILE_ROWS - 1) / QUANT_TILE_ROWS * QUANT_TILE_ROWS;
+    const bool oqi4b = format == GGUF_FMT_AF4 && (d.reserved & kGgufDescriptorOqI4b);
+    if (oqi4b) {
+        if (!d.inputSize || d.inputSize % 64)
+            throw WeightStoreError("RICHENGINE_OQ_I4B tensor inputs do not fill K64 groups: " +
+                                   std::string(label));
+        const uint64_t plane0Bytes = uint64_t(d.inputSize) * storedRows / 2;
+        const uint64_t metaBytes = uint64_t(d.inputSize / 64) * storedRows * 4;
+        if (d.p0 != layout.plane0_bytes || d.p1 != layout.plane1_bytes ||
+            d.metaBytes != layout.meta_bytes || d.metaGroups != layout.meta_groups ||
+            d.plane0Bytes != plane0Bytes || d.plane1Bytes || d.metaTotalBytes != metaBytes)
+            throw WeightStoreError("RICHENGINE_OQ_I4B section sizes are inconsistent: " + std::string(label));
+        metal::MetalBuffer plane0 = file.section(d.plane0Bytes, std::string(label) + "-plane0");
+        metal::MetalBuffer meta = file.section(d.metaTotalBytes, std::string(label) + "-meta");
+        ops::QuantizedSegment segment =
+            ops::QuantizedSegment::planes(format, d.outputSize, d.inputSize, std::move(plane0),
+                                          {}, std::move(meta));
+        segment.oqi4b = true;
+        return segment;
+    }
     const GgufPlaneBytes planes = ggufPlaneBytes(layout, storedRows, d.inputSize);
     if (d.p0 != layout.plane0_bytes || d.p1 != layout.plane1_bytes ||
         d.metaBytes != layout.meta_bytes || d.metaGroups != layout.meta_groups ||
@@ -359,14 +384,63 @@ ops::QuantizedSegment segmentFromDescriptor(WeightFile &file,
     metal::MetalBuffer plane0 = file.section(d.plane0Bytes, std::string(label) + "-plane0");
     metal::MetalBuffer plane1 =
         d.plane1Bytes ? file.section(d.plane1Bytes, std::string(label) + "-plane1") : metal::MetalBuffer{};
+    if (format == GGUF_FMT_NVFP4) {
+        if (!d.reserved)
+            throw WeightStoreError("NVFP4 tensor is missing its global scale: " + std::string(label));
+        plane1 = descriptorSection.subview(offsetof(GgufTensorDescriptor, reserved), sizeof(float));
+    }
     metal::MetalBuffer meta = file.section(d.metaTotalBytes, std::string(label) + "-meta");
-    return ops::QuantizedSegment::planes(format, d.outputSize, d.inputSize, std::move(plane0),
-                                         std::move(plane1), std::move(meta));
+    ops::QuantizedSegment segment =
+        ops::QuantizedSegment::planes(format, d.outputSize, d.inputSize, std::move(plane0),
+                                      std::move(plane1), std::move(meta));
+    segment.i4b = format == GGUF_FMT_Q40 && (d.reserved & kGgufDescriptorI4b);
+    return segment;
 }
 } // namespace
 
 ops::QuantizedSegment readQuantizedSegment(WeightFile &file, std::string_view label) {
-    return segmentFromDescriptor(file, readGgufDescriptor(file, label), label);
+    metal::MetalBuffer descriptorSection;
+    const GgufTensorDescriptor d = readGgufDescriptor(file, label, true, &descriptorSection);
+    return segmentFromDescriptor(file, d, label, descriptorSection);
+}
+
+ops::QuantizedSegment readStreamedQuantizedSegment(WeightFile &file,
+                                                   std::string_view label) {
+    const GgufTensorDescriptor d = readGgufDescriptor(file, label);
+    const uint32_t format = gguf_format_of(d.type);
+    if (format == GGUF_FMT_COUNT)
+        throw WeightStoreError("unsupported streamed GGUF tensor type " + std::to_string(d.type));
+    const QuantFormat &layout = kQuantFormats[format];
+    const uint64_t storedRows =
+        (d.outputSize + QUANT_TILE_ROWS - 1) / QUANT_TILE_ROWS * QUANT_TILE_ROWS;
+    const bool oqi4b = format == GGUF_FMT_AF4 && (d.reserved & kGgufDescriptorOqI4b);
+    if (oqi4b) {
+        if (!d.inputSize || d.inputSize % 64)
+            throw WeightStoreError("RICHENGINE_OQ_I4B tensor inputs do not fill K64 groups: " +
+                                   std::string(label));
+        const uint64_t plane0Bytes = uint64_t(d.inputSize) * storedRows / 2;
+        const uint64_t metaBytes = uint64_t(d.inputSize / 64) * storedRows * 4;
+        if (d.p0 != layout.plane0_bytes || d.p1 != layout.plane1_bytes ||
+            d.metaBytes != layout.meta_bytes || d.metaGroups != layout.meta_groups ||
+            d.plane0Bytes != plane0Bytes || d.plane1Bytes || d.metaTotalBytes != metaBytes)
+            throw WeightStoreError("RICHENGINE_OQ_I4B section sizes are inconsistent: " + std::string(label));
+        ops::QuantizedSegment segment =
+            ops::QuantizedSegment::planes(format, d.outputSize, d.inputSize, {}, {}, {});
+        segment.oqi4b = true;
+        return segment;
+    }
+    const GgufPlaneBytes planes = ggufPlaneBytes(layout, storedRows, d.inputSize);
+    if (d.p0 != layout.plane0_bytes || d.p1 != layout.plane1_bytes ||
+        d.metaBytes != layout.meta_bytes || d.metaGroups != layout.meta_groups ||
+        d.plane0Bytes != planes.plane0 || d.plane1Bytes != planes.plane1 ||
+        d.metaTotalBytes != planes.meta)
+        throw WeightStoreError("streamed GGUF section sizes are inconsistent: " +
+                               std::string(label));
+    // The descriptor section was consumed above; its payload sections do not
+    // exist in a streamExperts image. Keeping the shape and format while
+    // leaving every plane empty is the explicit metadata-only representation.
+    return ops::QuantizedSegment::planes(format, d.outputSize, d.inputSize,
+                                         {}, {}, {});
 }
 
 ops::Projection readBlockProjection(WeightFile &file, uint32_t outputSize, uint32_t inputSize,
@@ -409,14 +483,15 @@ ops::Projection readProjection(WeightFile &file, uint32_t outputSize, uint32_t i
 
 ops::EmbeddingWeights readBlockEmbedding(WeightFile &file, uint32_t outputSize, uint32_t inputSize,
                                          std::string_view label) {
-    const GgufTensorDescriptor d = readGgufDescriptor(file, label, /*tiled=*/false);
+    metal::MetalBuffer descriptorSection;
+    const GgufTensorDescriptor d = readGgufDescriptor(file, label, /*tiled=*/false, &descriptorSection);
     if (d.outputSize != outputSize || d.inputSize != inputSize)
         throw WeightStoreError("GGUF embedding does not match the layout: " + std::string(label));
     if (ggmlTrellisBits(d.type)) {
         // Re-read the extended payload through the segment path, then move it
         // into the token table. Its coded rows are tile-coded, not independent
         // native rows, but Embedding dispatches the trellis gather by this flag.
-        ops::QuantizedSegment segment = segmentFromDescriptor(file, d, label);
+        ops::QuantizedSegment segment = segmentFromDescriptor(file, d, label, descriptorSection);
         ops::NativeRows rows(segment.trellisData->codes, ops::QuantizedSegment::kTrellisBase + segment.trellisData->bits);
         rows.trellis = std::move(segment.trellisData);
         return {outputSize, inputSize, std::move(rows)};
@@ -454,7 +529,8 @@ ops::Projection readOqFused(WeightFile &file, uint32_t outputSize, uint32_t inpu
     ops::BlockWeights weights;
     uint32_t covered = 0;
     while (covered < outputSize) {
-        const GgufTensorDescriptor d = readGgufDescriptor(file, label);
+        metal::MetalBuffer descriptorSection;
+        const GgufTensorDescriptor d = readGgufDescriptor(file, label, true, &descriptorSection);
         if (d.type == ggml::kAffineQ4) {
             if (covered || d.outputSize != outputSize || d.inputSize != inputSize)
                 throw WeightStoreError("oQ affine sections lead a whole projection: " +
@@ -466,7 +542,7 @@ ops::Projection readOqFused(WeightFile &file, uint32_t outputSize, uint32_t inpu
             return {outputSize, inputSize,
                     ops::AffineWeights{planes[0], planes[1], planes[2]}};
         }
-        ops::QuantizedSegment segment = segmentFromDescriptor(file, d, label);
+        ops::QuantizedSegment segment = segmentFromDescriptor(file, d, label, descriptorSection);
         if (segment.outputSize > outputSize - covered)
             throw WeightStoreError("oQ segments overshoot the projection: " + std::string(label));
         segment.columnOffset = covered;
@@ -480,7 +556,8 @@ ops::Projection readOqFused(WeightFile &file, uint32_t outputSize, uint32_t inpu
 // ggml::kAffineQ4 section, or the single block segment any other covers.
 ops::Projection readOqProjection(WeightFile &file, uint32_t outputSize, uint32_t inputSize,
                                  std::string_view label) {
-    const GgufTensorDescriptor d = readGgufDescriptor(file, label);
+    metal::MetalBuffer descriptorSection;
+    const GgufTensorDescriptor d = readGgufDescriptor(file, label, true, &descriptorSection);
     if (d.type == ggml::kAffineQ4) {
         if (d.outputSize != outputSize || d.inputSize != inputSize)
             throw WeightStoreError("oQ affine tensor does not match the layout: " +
@@ -492,7 +569,7 @@ ops::Projection readOqProjection(WeightFile &file, uint32_t outputSize, uint32_t
         return {outputSize, inputSize,
                 ops::AffineWeights{planes[0], planes[1], planes[2]}};
     }
-    const ops::QuantizedSegment segment = segmentFromDescriptor(file, d, label);
+    const ops::QuantizedSegment segment = segmentFromDescriptor(file, d, label, descriptorSection);
     if (segment.outputSize != outputSize || segment.inputSize != inputSize)
         throw WeightStoreError("oQ tensor does not match the layout: " + std::string(label));
     return {outputSize, inputSize, ops::BlockWeights{{std::move(segment)}}};

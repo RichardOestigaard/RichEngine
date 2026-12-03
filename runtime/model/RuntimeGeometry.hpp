@@ -6,7 +6,7 @@
 #include "model/DFlashDraft.hpp"
 #include "model/Model.hpp"
 #include "model/ModelFactory.hpp"
-#include "model/ModelTuning.hpp"
+#include "ModelTuning.hpp"
 #include "model/TargetModel.hpp"
 #include "model/WeightLayout.hpp"
 
@@ -17,6 +17,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <variant>
 
@@ -50,13 +51,14 @@ struct RuntimeGeometry final {
   // of them, so that a command of one step takes them all.
   uint32_t prefillChunks = 1, prefillChunkRows = kPrefillRows;
 
-  [[nodiscard]] static RuntimeGeometry from(const ModelPackage &package,
-                                            kv::Format format) {
+  [[nodiscard]] static RuntimeGeometry from(
+      const ModelPackage &package, kv::Format format,
+      const std::optional<kv::Layout> &storageKvLayout = std::nullopt) {
     RuntimeGeometry result;
     result.target = std::visit(
         [](const auto &weights) { return targetModelGeometry(weights); },
         package.target);
-    result.target.kvLayout = package.targetKvLayout(format);
+    result.target.kvLayout = storageKvLayout.value_or(package.targetKvLayout(format));
     // The descriptor's layout carries the declared DuoAttention policy
     // only; the resolved one (declared or RICHENGINE_DUO_OVERRIDE) lives on
     // duoAttention — the per-layer plans read it through kvLayout.duo.

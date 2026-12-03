@@ -94,9 +94,20 @@ Image layerImage(const DFlashDraftLayout &layout, uint32_t layer) {
   const std::string attention = prefix + "self_attn.";
   const uint32_t hidden = layout.hiddenSize;
   const uint32_t kv = layout.kvHeads * layout.attentionHeadDimension;
+  // The convolutions' kernel projections are dynamicSize x hidden — 640 x
+  // 2560 at hidden 2560, off the affine StorageN tile quantized() enforces.
+  // Those rows write as exact float segments (the nemotron MTP precedent),
+  // which the draft's readBlockProjection binds as any other segment.
+  bool floatDynamic = false;
   const auto convolution = [&](const std::string &name) {
     copy(result, name + ".base_kernel", {2, 2, hidden});
-    quantized(result, {{name + ".kernel_projection", layout.dynamicSize}}, layout.dynamicSize, hidden);
+    if (layout.dynamicSize % kQ4StorageN) {
+      affine::projection(result, {{name + ".kernel_projection", layout.dynamicSize}},
+                         layout.dynamicSize, hidden, 4, 1, keepFloat(), true);
+      floatDynamic = true;
+    } else {
+      quantized(result, {{name + ".kernel_projection", layout.dynamicSize}}, layout.dynamicSize, hidden);
+    }
   };
   copy(result, prefix + "input_layernorm.weight", {hidden});
   convolution(prefix + "attention_conv");
@@ -110,6 +121,7 @@ Image layerImage(const DFlashDraftLayout &layout, uint32_t layer) {
   quantized(result, {{prefix + "mlp.gate_proj", layout.intermediateSize}}, layout.intermediateSize, hidden);
   quantized(result, {{prefix + "mlp.up_proj", layout.intermediateSize}}, layout.intermediateSize, hidden);
   quantized(result, {{prefix + "mlp.down_proj", hidden}}, hidden, layout.intermediateSize);
+  if (floatDynamic) bfloatParts(result);
   return result;
 }
 
@@ -282,21 +294,6 @@ std::vector<Image> draftCheckpointImages(const DFlashDraftLayout &layout) {
   return result;
 }
 
-DFlash2CheckpointLoader::DFlash2CheckpointLoader(WeightImages &images, const std::filesystem::path &directory,
-                                             const DFlashDraftLayout &layout)
-    : images_(images), planned_(std::make_shared<affine::PlannedCheckpoint>(directory)) {
-  planned_->images = affine::blockImages(draftCheckpointImages(layout));
-  for (Image &image : planned_->images) affine::bind(image, *planned_->source);
-}
-DFlash2CheckpointLoader::~DFlash2CheckpointLoader() = default;
-WeightFile DFlash2CheckpointLoader::layer(uint32_t index) {
-  if (index >= planned_->images.size() - 1) throw WeightStoreError("draft layer is out of range");
-  return images_.load(affine::imagePlan(planned_, index, "draft", &images_.backend()));
-}
-WeightFile DFlash2CheckpointLoader::model() {
-  return images_.load(affine::imagePlan(planned_, planned_->images.size() - 1, "draft", &images_.backend()));
-}
-
 std::vector<Image> dflashV1DraftCheckpointImages(const DFlashDraftLayout &layout) {
   std::vector<Image> result;
   const bool floats = floatProjections(layout);
@@ -304,21 +301,6 @@ std::vector<Image> dflashV1DraftCheckpointImages(const DFlashDraftLayout &layout
     result.push_back(dflashV1LayerImage(layout, layer, floats));
   result.push_back(dflashV1ModelImage(layout, floats));
   return result;
-}
-
-DFlashV1DraftCheckpointLoader::DFlashV1DraftCheckpointLoader(WeightImages &images, const std::filesystem::path &directory,
-                                                     const DFlashDraftLayout &layout)
-    : images_(images), planned_(std::make_shared<affine::PlannedCheckpoint>(directory)) {
-  planned_->images = affine::blockImages(dflashV1DraftCheckpointImages(layout));
-  for (Image &image : planned_->images) affine::bind(image, *planned_->source);
-}
-DFlashV1DraftCheckpointLoader::~DFlashV1DraftCheckpointLoader() = default;
-WeightFile DFlashV1DraftCheckpointLoader::layer(uint32_t index) {
-  if (index >= planned_->images.size() - 1) throw WeightStoreError("draft layer is out of range");
-  return images_.load(affine::imagePlan(planned_, index, "draft", &images_.backend()));
-}
-WeightFile DFlashV1DraftCheckpointLoader::model() {
-  return images_.load(affine::imagePlan(planned_, planned_->images.size() - 1, "draft", &images_.backend()));
 }
 
 std::vector<Image> dsparkDraftCheckpointImages(const DFlashDraftLayout &layout) {
@@ -340,21 +322,6 @@ std::vector<Image> dsparkDraftCheckpointImages(const DFlashDraftLayout &layout) 
   return result;
 }
 
-DSparkCheckpointLoader::DSparkCheckpointLoader(WeightImages &images, const std::filesystem::path &directory,
-                                               const DFlashDraftLayout &layout)
-    : images_(images), planned_(std::make_shared<affine::PlannedCheckpoint>(directory)) {
-  planned_->images = affine::blockImages(dsparkDraftCheckpointImages(layout));
-  for (Image &image : planned_->images) affine::bind(image, *planned_->source);
-}
-DSparkCheckpointLoader::~DSparkCheckpointLoader() = default;
-WeightFile DSparkCheckpointLoader::layer(uint32_t index) {
-  if (index >= planned_->images.size() - 1) throw WeightStoreError("draft layer is out of range");
-  return images_.load(affine::imagePlan(planned_, index, "draft", &images_.backend()));
-}
-WeightFile DSparkCheckpointLoader::model() {
-  return images_.load(affine::imagePlan(planned_, planned_->images.size() - 1, "draft", &images_.backend()));
-}
-
 std::vector<Image> dsplineDraftCheckpointImages(const DFlashDraftLayout &layout) {
   std::vector<Image> result;
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
@@ -366,36 +333,58 @@ std::vector<Image> dsplineDraftCheckpointImages(const DFlashDraftLayout &layout)
   return result;
 }
 
-DSplineCheckpointLoader::DSplineCheckpointLoader(WeightImages &images, const std::filesystem::path &directory,
-                                               const DFlashDraftLayout &layout)
-    : images_(images), planned_(std::make_shared<affine::PlannedCheckpoint>(directory)) {
-  planned_->images = affine::blockImages(dsplineDraftCheckpointImages(layout));
-  for (Image &image : planned_->images) affine::bind(image, *planned_->source);
-}
-DSplineCheckpointLoader::~DSplineCheckpointLoader() = default;
-WeightFile DSplineCheckpointLoader::layer(uint32_t index) {
-  if (index >= planned_->images.size() - 1) throw WeightStoreError("draft layer is out of range");
-  return images_.load(affine::imagePlan(planned_, index, "draft", &images_.backend()));
-}
-WeightFile DSplineCheckpointLoader::model() {
-  return images_.load(affine::imagePlan(planned_, planned_->images.size() - 1, "draft", &images_.backend()));
-}
-
 std::vector<Image> nemotronMtpDraftCheckpointImages(const DFlashDraftLayout &layout) {
   std::vector<Image> result;
   result.push_back(nemotronMtpImage(layout));
   return result;
 }
 
-NemotronMtpCheckpointLoader::NemotronMtpCheckpointLoader(WeightImages &images, const std::filesystem::path &directory,
-                                             const DFlashDraftLayout &layout)
-    : images_(images), planned_(std::make_shared<affine::PlannedCheckpoint>(directory)) {
-  planned_->images = nemotronMtpDraftCheckpointImages(layout);
+namespace {
+
+// The layout kind's image plan and whether the images pass through
+// affine::blockImages: the nemotron MTP plan is the single all-float
+// mtp.bin, which has no block-form sections to rewrite.
+std::pair<std::vector<Image>, bool> checkpointPlan(const DFlashDraftLayout &layout) {
+  switch (layout.kind) {
+  case DraftKind::DFlashV1:
+    return {dflashV1DraftCheckpointImages(layout), true};
+  case DraftKind::DSpark:
+    return {dsparkDraftCheckpointImages(layout), true};
+  case DraftKind::DSpline:
+    return {dsplineDraftCheckpointImages(layout), true};
+  case DraftKind::NemotronMtp:
+    return {nemotronMtpDraftCheckpointImages(layout), false};
+  default:
+    return {draftCheckpointImages(layout), true};
+  }
+}
+
+} // namespace
+
+DraftCheckpointLoader::DraftCheckpointLoader(
+    WeightImages &images, const std::filesystem::path &directory,
+    const DFlashDraftLayout &layout)
+    : images_(images),
+      planned_(std::make_shared<affine::PlannedCheckpoint>(directory)) {
+  auto [plan, blocked] = checkpointPlan(layout);
+  planned_->images = blocked ? affine::blockImages(plan) : std::move(plan);
   for (Image &image : planned_->images) affine::bind(image, *planned_->source);
 }
-NemotronMtpCheckpointLoader::~NemotronMtpCheckpointLoader() = default;
-WeightFile NemotronMtpCheckpointLoader::mtp() {
+DraftCheckpointLoader::~DraftCheckpointLoader() = default;
+WeightFile DraftCheckpointLoader::layer(uint32_t index) {
+  if (index >= planned_->images.size() - 1) throw WeightStoreError("draft layer is out of range");
+  return images_.load(affine::imagePlan(planned_, index, "draft", &images_.backend()));
+}
+WeightFile DraftCheckpointLoader::model() {
+  return images_.load(affine::imagePlan(planned_, planned_->images.size() - 1, "draft", &images_.backend()));
+}
+WeightFile DraftCheckpointLoader::mtp() {
   return images_.load(affine::imagePlan(planned_, 0, "draft", &images_.backend()));
+}
+
+const SourceTensor *DraftCheckpointLoader::findSourceTensor(
+    std::string_view name) const {
+  return planned_->source ? planned_->source->find(name) : nullptr;
 }
 
 } // namespace richengine::model

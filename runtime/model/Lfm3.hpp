@@ -43,6 +43,9 @@ inline constexpr uint64_t kLfm3GlobalMask =
   // the head gate reads its own [row][head] buffer instead.
   layout.attentionQueryStride = 1;
   layout.attentionQkNorm = true;
+  // Uniform MLX Q4/group-64 sources may load as AF4 block images under
+  // preferBlockWeights; the conversion is exact, only the tile order changes.
+  layout.mlxBlockWeights = true;
   // The conv FIFO keeps taps - 1 rows of the convolution's B*x elements.
   layout.convolutionTaps = 7;
   layout.attentionMask = kLfm3AttentionMask;
@@ -100,6 +103,10 @@ inline constexpr uint64_t kLfm3GlobalMask =
   layout.altAttentionCore = kv::Core::Kv4Group4D128;
   return layout;
 }
+
+// The sliding attention ordinals are odd: five sliding layers interleaved
+// with six full-history layers.
+static_assert(lfm3TargetLayout().slidingAttentionOrdinalMask() == 0x2aa);
 
 using Lfm3Weights = TargetModelWeights;
 

@@ -96,3 +96,7 @@ kernel void test_mark_grid_u32(device uint *marks [[buffer(0)]],
         marks[tgid.y * 64u + tgid.x] = 0x5afed00du + tgid.y * 131071u + tgid.x;
     }
 }
+
+// The one kernel of dev/benchmarks/graph_encode_benchmark.mm, whose
+// dispatches time the host side alone.
+kernel void graph_encode_benchmark_noop_dispatch() {}

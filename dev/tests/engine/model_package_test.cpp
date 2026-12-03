@@ -1,11 +1,15 @@
 #include "TestBuffers.hpp"
+#include "model/GgufFile.hpp"
 #include "model/GgufImageLayout.hpp"
 #include "model/ModelFactory.hpp"
+#include "model/ModelRegistry.hpp"
+#include "model/AffineTarget.hpp"
 #include "model/Qwen3_8.hpp"
 #include "model/WeightImages.hpp"
 #include "model/WeightLayout.hpp"
 #include "ops/Embedding.hpp"
 #include "ops/KernelNames.hpp"
+#include "metal/abi/ExecutionGeometry.h"
 
 #include <algorithm>
 #include <array>
@@ -64,9 +68,61 @@ void require(bool condition, const std::string &message) {
     if (!condition) fail(message);
 }
 
+
+void testMiniCpm5MoeRegistration() {
+    using namespace richengine::model;
+    const auto *arch = findTargetArch("minicpm5_moe");
+    require(arch && arch->loadTarget && arch->affineHooks &&
+                arch->affineHooks->planImages &&
+                arch->affineHooks->validateConfiguration,
+            "MiniCPM5-MoE target arch is not registered with oQ hooks");
+    const auto *family = findModelFamily("MiniCPM5-15B-A2.5B");
+    require(family && family->modelType == "minicpm5_moe" &&
+                family->makeDescriptor && family->draftLayout,
+            "MiniCPM5-15B family is not registered");
+    const ModelDescriptor descriptor = family->makeDescriptor(std::string(family->name));
+    const TargetLayout &target = descriptor.target;
+    require(target.layers == 28 && target.hiddenSize == 2048 &&
+                target.vocabularySize == 130560 &&
+                target.packedFullWidth == 8704 &&
+                target.attentionWidth == 4096 &&
+                target.attentionQueryHeads == 32 &&
+                target.attentionKvHeads == 2 &&
+                target.attentionHeadDimension == 128 &&
+                target.attentionQueryStride == 2 &&
+                !target.attentionQkNorm && target.rotaryPairs == 64 &&
+                target.attentionCore == richengine::kv::Core::Kv2Group16D128,
+            "MiniCPM5-MoE attention geometry mismatch");
+    require(target.denseLayers == 1 && !target.isMoeLayer(0) &&
+                target.isMoeLayer(1) && target.isMoeLayer(27) &&
+                target.intermediateSize == 8192 && target.experts == 160 &&
+                target.expertsPerToken == 16 &&
+                target.expertIntermediateSize == 512 &&
+                target.sharedIntermediateSize == 512 &&
+                target.moeSharedExpert && target.moeSharedExpertUnitWeight &&
+                !target.moeUngatedExperts && target.moeRoutedScale == 3.66F,
+            "MiniCPM5-MoE mixed FFN geometry mismatch");
+    const DFlashDraftLayout &draft = descriptor.draft;
+    require(draft.kind == DraftKind::DSpark && draft.layers == 5 &&
+                draft.hiddenSize == 2048 && draft.qkvSize == 4608 &&
+                draft.attentionSize == 4096 &&
+                draft.intermediateSize == 8192 && draft.kvHeads == 2 &&
+                draft.attentionHeadDimension == 128 &&
+                draft.markovRank == 256 && draft.blockSize == 7 &&
+                draft.headCore == richengine::ops::DraftHeadCore::Q32K2D128 &&
+                draft.contextCore == richengine::ops::DraftContextCore::Plain2048,
+            "MiniCPM5-MoE DSpark draft layout mismatch");
+    require(descriptor.valid(), "MiniCPM5-MoE descriptor is invalid");
+}
+
 void testStartupCapabilities() {
     using richengine::model::ExecutionLimits;
-    require(ExecutionLimits::maximumBatchWidth == 4 &&
+#if RICHENGINE_MAXIMUM_BATCH_WIDTH == 8u
+    constexpr uint32_t expectedBatchWidth = 8;
+#else
+    constexpr uint32_t expectedBatchWidth = 4;
+#endif
+    require(ExecutionLimits::maximumBatchWidth == expectedBatchWidth &&
                 ExecutionLimits::prefillTokenBudget == 2048 &&
                 ExecutionLimits::draftQueryRows == 16 &&
                 ExecutionLimits::draftProposalTokens == 15 &&
@@ -176,6 +232,36 @@ uint64_t writeWeightFile(const std::filesystem::path &path,
     return fileBytes;
 }
 
+// The aligned section starts writeWeightFile gives a packed section list.
+std::vector<uint64_t> packedSectionOffsets(std::span<const uint64_t> sections) {
+    constexpr uint64_t headerBytes = 16;
+    uint64_t offset = headerBytes;
+    std::vector<uint64_t> result;
+    result.reserve(sections.size());
+    for (uint64_t bytes : sections) {
+        offset = alignPacked(offset);
+        result.push_back(offset);
+        offset += bytes;
+    }
+    return result;
+}
+
+void writeGgufDescriptor(const std::filesystem::path &path, uint64_t offset,
+                         uint32_t type, uint32_t rows, uint32_t columns,
+                         std::array<uint32_t, 4> planeLayout,
+                         std::array<uint64_t, 3> planes) {
+    std::array<uint8_t, 64> descriptor{};
+    const std::array<uint32_t, 7> words{type, rows, columns, planeLayout[0], planeLayout[1],
+                                        planeLayout[2], planeLayout[3]};
+    std::memcpy(descriptor.data(), words.data(), sizeof(words));
+    std::memcpy(descriptor.data() + 32, planes.data(), sizeof(planes));
+    int file = open(path.c_str(), O_WRONLY | O_CLOEXEC);
+    require(file >= 0 && pwrite(file, descriptor.data(), descriptor.size(),
+                                static_cast<off_t>(offset)) == static_cast<ssize_t>(descriptor.size()),
+            "unable to write a synthetic GGUF descriptor");
+    close(file);
+}
+
 std::vector<uint64_t> targetLayerSections(
     const TargetLayout &layout, bool full) {
     constexpr uint64_t bf16 = 2;
@@ -210,17 +296,21 @@ std::vector<uint64_t> targetLayerSections(
 
 std::vector<uint64_t> draftLayerSections(const DFlashDraftLayout &layout) {
     constexpr uint64_t bf16 = 2;
+    const uint64_t dynamicBytes =
+        checkedProduct(layout.dynamicSize, layout.hiddenSize) * sizeof(float);
     return {
         uint64_t(layout.hiddenSize) * bf16,
         uint64_t(4) * layout.hiddenSize * bf16,
-        q4Bytes(layout.dynamicSize, layout.hiddenSize),
+        64,          // attention-dynamic GGUF descriptor
+        dynamicBytes, // attention-dynamic F32 rows
         q4Bytes(layout.qkvSize, layout.hiddenSize),
         uint64_t(layout.attentionHeadDimension) * bf16,
         uint64_t(layout.attentionHeadDimension) * bf16,
         q4Bytes(layout.hiddenSize, layout.attentionSize),
         uint64_t(layout.hiddenSize) * bf16,
         uint64_t(4) * layout.hiddenSize * bf16,
-        q4Bytes(layout.dynamicSize, layout.hiddenSize),
+        64,          // mlp-dynamic GGUF descriptor
+        dynamicBytes, // mlp-dynamic F32 rows
         q4Bytes(layout.intermediateSize, layout.hiddenSize),
         q4Bytes(layout.intermediateSize, layout.hiddenSize),
         q4Bytes(layout.hiddenSize, layout.intermediateSize),
@@ -293,9 +383,17 @@ SyntheticAccounting writeSyntheticPackage(
 
     for (uint32_t layer = 0; layer < draft.layers; ++layer) {
         auto sections = draftLayerSections(draft);
+        const std::filesystem::path path =
+            root / "draft" / ("layer-" + std::to_string(layer) + ".bin");
         result.draftBytes += writeWeightFile(
-            root / "draft" / ("layer-" + std::to_string(layer) + ".bin"),
-            kDraftLayerMagic, layer, 0, sections);
+            path, kDraftLayerMagic, layer, 0, sections);
+        const std::vector<uint64_t> offsets = packedSectionOffsets(sections);
+        const uint64_t dynamicBytes =
+            checkedProduct(draft.dynamicSize, draft.hiddenSize) * sizeof(float);
+        for (size_t index : {size_t(2), size_t(10)})
+            writeGgufDescriptor(path, offsets[index], richengine::model::ggml::kF32,
+                                draft.dynamicSize, draft.hiddenSize, {},
+                                {dynamicBytes, 0, 0});
     }
     uint64_t codebookBytes =
         uint64_t(draft.vocabularySize) * draft.selectorRank * 2;
@@ -336,12 +434,10 @@ void testWeightImages(MetalBackend &backend, const std::filesystem::path &root) 
     close(descriptor);
     MetalBuffer output = backend.allocateBuffer(
         sizeof(expected), BufferStorage::Shared, "weight-readback");
-    const uint64_t baseline = backend.memoryStats().allocatedBytes;
-    MetalBuffer retained;
-    const auto readBack = [&] {
+    const auto copyBack = [&](const MetalBuffer &input) {
         richengine::metal::ComputeDispatch dispatch;
         dispatch.pipelineName = std::string(richengine::ops::kTestCopyU32);
-        dispatch.buffers = {{0, retained}, {1, output}};
+        dispatch.buffers = {{0, input}, {1, output}};
         dispatch.bytes = {{2, &elementCount, sizeof(elementCount)}};
         dispatch.threadgroups = {(elementCount + 31) / 32, 1, 1};
         dispatch.threadsPerThreadgroup = {32, 1, 1};
@@ -349,6 +445,20 @@ void testWeightImages(MetalBackend &backend, const std::filesystem::path &root) 
         (void)backend.submit(dispatch);
         return std::memcmp(output.contents(), expected.data(), sizeof(expected)) == 0;
     };
+    // Metal 4 keeps one reusable byte-parameter staging allocation in each
+    // submission bank. Warm both banks before measuring the image baseline:
+    // without them, the first copy's lazy cache allocation looks like image
+    // memory that release() failed to return.
+    {
+        MetalBuffer warmup = backend.allocateBuffer(
+            sizeof(expected), BufferStorage::Shared, "weight-readback-warmup");
+        std::memcpy(warmup.contents(), expected.data(), sizeof(expected));
+        require(copyBack(warmup) && copyBack(warmup),
+                "unable to warm the copy submission banks");
+    }
+    const uint64_t baseline = backend.memoryStats().allocatedBytes;
+    MetalBuffer retained;
+    const auto readBack = [&] { return copyBack(retained); };
     bool allowRestore = true;
     {
         richengine::model::WeightImages images(backend);
@@ -471,16 +581,8 @@ std::filesystem::path writeGgufTensor(const std::filesystem::path &path, uint32_
     for (uint64_t bytes : planes)
         if (bytes) sections.push_back(bytes);
     writeWeightFile(path, kGgufImageMagic, 0, 0, sections);
-    std::array<uint8_t, 64> descriptor{};
-    const std::array<uint32_t, 7> words{type, rows, columns, planeLayout[0], planeLayout[1],
-                                        planeLayout[2], planeLayout[3]};
-    std::memcpy(descriptor.data(), words.data(), sizeof(words));
-    std::memcpy(descriptor.data() + 32, planes.data(), sizeof(planes));
-    int file = open(path.c_str(), O_WRONLY | O_CLOEXEC);
-    require(file >= 0 && pwrite(file, descriptor.data(), descriptor.size(),
-                                kWeightFileAlignment) == static_cast<ssize_t>(descriptor.size()),
-            "unable to write a synthetic GGUF descriptor");
-    close(file);
+    writeGgufDescriptor(path, kWeightFileAlignment, type, rows, columns,
+                        planeLayout, planes);
     return path;
 }
 
@@ -571,7 +673,7 @@ void testSyntheticPackage(MetalBackend &backend,
     draft.layers = 2;
     draft.hiddenSize = 256;
     draft.vocabularySize = 256;
-    draft.dynamicSize = 256;
+    draft.dynamicSize = draft.hiddenSize / 4;
     draft.qkvSize = 256;
     draft.attentionSize = 64;
     draft.intermediateSize = 256;
@@ -1177,6 +1279,7 @@ int main(int argc, const char *argv[]) {
         return 2;
     }
     try {
+        testMiniCpm5MoeRegistration();
         testStartupCapabilities();
         MetalBackend backend(argv[1]);
         TempDirectory temporary;

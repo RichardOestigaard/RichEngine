@@ -22,6 +22,10 @@ const char *draftCore32x2x128(std::string_view base) {
     return kDraftContextKvCommitQ16k2.data();
   if (base == kPrefillDraftContextKv)
     return kPrefillDraftContextKvQ16k2.data();
+  if (base == kDraftAneShadowCommit)
+    return kDraftAneShadowCommitQ32k2.data();
+  if (base == kPrefillDraftAneShadow)
+    return kPrefillDraftAneShadowQ32k2.data();
   throw std::invalid_argument("unknown draft attention kernel");
 }
 

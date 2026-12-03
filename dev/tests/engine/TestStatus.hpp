@@ -1,6 +1,6 @@
 #pragma once
 
-#include "engine/wire/Protocol.hpp"
+#include "wire/Protocol.hpp"
 
 #include <string>
 

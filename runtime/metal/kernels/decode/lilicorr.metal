@@ -248,13 +248,12 @@ inline float2 lilicorr_mma_weight2(device const uchar *weight, uint column,
 }
 
 // The wide projections on the GPU's fp32 8x8 MMA. One threadgroup covers
-// eight output columns and all rows of one lane; its eight simdgroups split
-// K. Lane (fm, fn) holds x[row fm][k + fn, k + fn + 1] as A, the matching
+// eight output columns and all rows of one or two lanes; its eight simdgroups
+// split K. Lane (fm, fn) holds x[row fm][k + fn, k + fn + 1] as A, the matching
 // elements of output columns fn and fn + 1 as B, and their destination as
-// C. The weight operand is loaded once per step and reused by all seven
-// eight-row fragments, so the NVFP4 projections decode each weight once per
-// lane rather than once for every one of the lane's 56 rows.
-template <typename W>
+// C. The weight operand is loaded once per step and reused by every row
+// fragment in the threadgroup.
+template <typename W, uint LaneBatch = 1>
 inline void lilicorr_gemm_mma_body(device const uchar *scratch,
                                    device const W *weight,
                                    device const float *bias,
@@ -263,14 +262,17 @@ inline void lilicorr_gemm_mma_body(device const uchar *scratch,
                                    uint2 group, uint simd_group, uint lane_in_simd,
                                    threadgroup float2 *parts) {
   constexpr uint Splits = 8;
-  constexpr uint Fragments = 7;
-  constexpr uint Rows = 8 * Fragments;
+  constexpr uint LaneFragments = 7;
+  constexpr uint Fragments = LaneFragments * LaneBatch;
+  constexpr uint Rows = 8 * LaneFragments;
   const uint live = min(params.rows_per_lane, Rows);
   const uint input_size = params.input_size;
-  device const float *input = lilicorr_section(scratch, group.y, params.lane_stride,
-                                               params.input_stride);
-  device float *output = lilicorr_section(output_scratch, group.y, params.lane_stride,
-                                          params.output_stride);
+  const uint first_lane = group.y * LaneBatch;
+  device const float *inputs[LaneBatch];
+#pragma unroll
+  for (uint lane = 0; lane < LaneBatch; ++lane)
+    inputs[lane] = lilicorr_section(scratch, first_lane + lane,
+                                    params.lane_stride, params.input_stride);
   const sgmatrix::Lane l = sgmatrix::lane_map(lane_in_simd);
   const uint column = group.x * 8 + l.fn;
   const uint steps = input_size / 8;
@@ -287,13 +289,16 @@ inline void lilicorr_gemm_mma_body(device const uchar *scratch,
                                           k + l.fm, params.scale);
 #pragma unroll
     for (uint f = 0; f < Fragments; ++f) {
-      if (f * 8 >= live)
-        break;
-      const uint row = f * 8 + l.fm;
+      const uint lane_fragment = f % LaneFragments;
+      if (lane_fragment * 8 >= live)
+        continue;
+      const uint row = lane_fragment * 8 + l.fm;
       float2 a = float2(0);
-      if (row < live)
+      if (row < live) {
+        device const float *input = inputs[f / LaneFragments];
         a = *reinterpret_cast<device const float2 *>(
             input + ulong(row) * input_size + k + l.fn);
+      }
       sgmatrix::mma_acc<float>(acc[f], a, b);
     }
   }
@@ -301,25 +306,29 @@ inline void lilicorr_gemm_mma_body(device const uchar *scratch,
   for (uint f = 0; f < Fragments; ++f)
     parts[(simd_group * Fragments + f) * 32 + lane_in_simd] = acc[f];
   threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
-  const uint row_fragment = simd_group;
-  if (row_fragment >= Fragments || row_fragment * 8 >= live)
-    return;
-  const uint row = row_fragment * 8 + l.fm;
-  if (row >= live)
-    return;
-  float2 total = float2(0);
+  for (uint row_fragment = simd_group; row_fragment < Fragments;
+       row_fragment += Splits) {
+    const uint lane_fragment = row_fragment % LaneFragments;
+    const uint row = lane_fragment * 8 + l.fm;
+    if (row >= live)
+      continue;
+    float2 total = float2(0);
 #pragma unroll
-  for (uint split = 0; split < Splits; ++split)
-    total += parts[(split * Fragments + row_fragment) * 32 + lane_in_simd];
-  if (bias)
-    total += float2(bias[column], bias[column + 1]);
-  if (params.epilogue == 1) {
-    total.x = lilicorr_silu(total.x);
-    total.y = lilicorr_silu(total.y);
+    for (uint split = 0; split < Splits; ++split)
+      total += parts[(split * Fragments + row_fragment) * 32 + lane_in_simd];
+    if (bias)
+      total += float2(bias[column], bias[column + 1]);
+    if (params.epilogue == 1) {
+      total.x = lilicorr_silu(total.x);
+      total.y = lilicorr_silu(total.y);
+    }
+    device float *output = lilicorr_section(
+        output_scratch, first_lane + row_fragment / LaneFragments,
+        params.lane_stride, params.output_stride);
+    device float *out = output + ulong(row) * params.output_size + column;
+    out[0] = total.x;
+    out[1] = total.y;
   }
-  device float *out = output + ulong(row) * params.output_size + column;
-  out[0] = total.x;
-  out[1] = total.y;
 }
 
 kernel void lilicorr_gemm_f32_mma(
@@ -348,6 +357,20 @@ kernel void lilicorr_gemm_nvfp4_mma(
   threadgroup float2 parts[8 * 7 * 32];
   lilicorr_gemm_mma_body(scratch, weight, bias, output_scratch, params,
                          group, simd_group, lane_in_simd, parts);
+}
+
+kernel void lilicorr_gemm_nvfp4_pair_mma(
+    device const uchar *scratch [[buffer(0)]],
+    device const uchar *weight [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device uchar *output_scratch [[buffer(3)]],
+    constant LiLiCorrGemmParams &params [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint simd_group [[simdgroup_index_in_threadgroup]],
+    uint lane_in_simd [[thread_index_in_simdgroup]]) {
+  threadgroup float2 parts[8 * 14 * 32];
+  lilicorr_gemm_mma_body<uchar, 2>(scratch, weight, bias, output_scratch, params,
+                                   group, simd_group, lane_in_simd, parts);
 }
 
 // ggml_norm over the five candidate features: layer normalization, then the
@@ -601,12 +624,14 @@ kernel void lilicorr_l2norm(
 
 // The Markov walk. Only the predecessor reached by the walk is scored at
 // each slot, which is output-identical to materializing the full lattice.
+// Score candidates in parallel, preserving each dot and the rank-order sum.
 kernel void lilicorr_walk(
     device const uchar *scratch [[buffer(0)]],
     device uint *proposed [[buffer(1)]],
     device float *confidence [[buffer(2)]],
     constant LiLiCorrWalkParams &params [[buffer(3)]],
-    uint batch [[thread_position_in_grid]]) {
+    uint batch [[threadgroup_position_in_grid]],
+    uint rank [[thread_index_in_simdgroup]]) {
   if (batch >= params.lanes)
     return;
   device const float *in = lilicorr_section(scratch, batch, params.lane_stride,
@@ -619,31 +644,37 @@ kernel void lilicorr_walk(
       scratch + ulong(batch) * params.lane_stride + LILICORR_SCRATCH_TOKENS);
   uint predecessor = 0;
   for (uint slot = 0; slot < LILICORR_SLOTS; ++slot) {
-    float scores[LILICORR_TOP_K];
-    float best_score = -INFINITY;
-    uint best = 0;
-    for (uint rank = 0; rank < LILICORR_TOP_K; ++rank) {
-      const uint node = slot * LILICORR_TOP_K + rank;
-      device const float *left = in + node * LILICORR_HIDDEN;
+    float score = -INFINITY;
+    if (rank < LILICORR_TOP_K) {
+      device const float *left =
+          in + (slot * LILICORR_TOP_K + rank) * LILICORR_HIDDEN;
       device const float *right = slot == 0
           ? anchor
           : out + ((slot - 1) * LILICORR_TOP_K + predecessor) * LILICORR_HIDDEN;
       float dot = 0.0f;
       for (uint dim = 0; dim < LILICORR_HIDDEN; ++dim)
         dot += left[dim] * right[dim];
-      scores[rank] = dot * params.logit_scale;
-      if (scores[rank] > best_score) {
-        best_score = scores[rank];
-        best = rank;
+      score = dot * params.logit_scale;
+    }
+    float best_score = -INFINITY;
+    uint best = 0;
+    for (ushort candidate = 0; candidate < LILICORR_TOP_K; ++candidate) {
+      const float value = simd_shuffle(score, candidate);
+      if (value > best_score) {
+        best_score = value;
+        best = candidate;
       }
     }
+    const float weight = exp(score - best_score);
     float sum = 0.0f;
-    for (uint rank = 0; rank < LILICORR_TOP_K; ++rank)
-      sum += exp(scores[rank] - best_score);
+    for (ushort candidate = 0; candidate < LILICORR_TOP_K; ++candidate)
+      sum += simd_shuffle(weight, candidate);
     predecessor = best;
-    const uint node = slot * LILICORR_TOP_K + best;
-    proposed[batch * RICHENGINE_DRAFT_PROPOSAL_TOKENS + slot] = tokens[node];
-    confidence[batch * RICHENGINE_DRAFT_PROPOSAL_TOKENS + slot] = 1.0f / sum;
+    if (rank == 0) {
+      const uint node = slot * LILICORR_TOP_K + best;
+      proposed[batch * RICHENGINE_DRAFT_PROPOSAL_TOKENS + slot] = tokens[node];
+      confidence[batch * RICHENGINE_DRAFT_PROPOSAL_TOKENS + slot] = 1.0f / sum;
+    }
   }
 }
 

@@ -120,6 +120,32 @@ void moe() {
     rejects([&] { return MoE::decodePlan(shape, 0, 8, {MoeExpertTile::M8}); });
     rejects([&] { return MoE::decodePlan(shape, 5, 8, {MoeExpertTile::M8}); });
   }
+
+  // MiniCPM5-MoE: a gated SwiGLU expert block whose shared expert routes at
+  // constant weight 1. It must not take Nemotron's dense shared passes; its
+  // shared rows join the grouped tiles as expert id `experts`.
+  const MoeShape miniCpm5{2048, 160, 16, 512, WeightLayout::Block32,
+                          GGUF_FMT_AF4, true, false, true, 512, 3.66F};
+  require(miniCpm5.valid() && !miniCpm5.usesDenseSharedExpert(),
+          "MiniCPM5-MoE shared-expert semantics changed");
+  checkMoe(MoE::prefillPlan(miniCpm5, 128, {MoeExpertTile::M32}).workspace(),
+           miniCpm5, 128, 32,
+           std::max(miniCpm5.hiddenSize, miniCpm5.expertIntermediateSize));
+  const auto miniDecode =
+      MoE::decodePlan(miniCpm5, 1, 8, {MoeExpertTile::M8}).workspace();
+  checkMoe(miniDecode, miniCpm5, 8, 8, miniCpm5.hiddenSize);
+  require(miniDecode.sharedInputBytes == 0,
+          "grouped shared expert allocated dense-pass input scratch");
+
+  // Nemotron's ungated unit-weight form keeps the dense shared passes.
+  const MoeShape nemotron{2048, 128, 8, 768, WeightLayout::Block32,
+                          GGUF_FMT_Q80, true, true, true, 1024, 2.5F};
+  require(nemotron.valid() && nemotron.usesDenseSharedExpert(),
+          "Nemotron shared-expert semantics regressed");
+  require(MoE::decodePlan(nemotron, 1, 8, {MoeExpertTile::M8})
+                  .workspace()
+                  .sharedInputBytes != 0,
+          "Nemotron dense shared expert lost its input scratch");
   rejects([] { return MoE::prefillPlan({}, 1, {MoeExpertTile::M32}); });
 }
 

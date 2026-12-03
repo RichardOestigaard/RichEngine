@@ -1,4 +1,5 @@
 #include "TestChecks.hpp"
+#include "Tuning.hpp"
 #include "model/ModelFactory.hpp"
 #include "model/TargetLoader.hpp"
 #include "model/MiniCpmV47.hpp"
@@ -195,9 +196,23 @@ void checkDraftStorageLanes() {
   const ops::ExecutionPlans plans(device);
   model::RuntimeGeometry geometry;
   // The default draft layout's Block32 projections pad the three-lane
-  // step's 48 rows to the staged tile's 64-row height on Apple10, so the
-  // storage bound is four 16-row strides, not the logical three.
-  require(model::DecodeArena::draftStorageLanes(geometry, plans, 3) == 4,
+  // step's 48 rows to the staged tile's 64-row height on Apple10 where
+  // that height is policy, so the storage bound is four 16-row strides,
+  // not the logical three. The height is production policy at the
+  // four-lane width only (Tuning.hpp's ggufDecode64): the width-eight
+  // lane experiment keeps it opt-in, so its 48-row step decodes on the
+  // register tile at its logical rows and three strides exactly cover
+  // it. A step of at most 32 rows stages regardless of the knob.
+  const uint32_t stepRows = 3 * geometry.draft.queryRows();
+  const bool stages = stepRows <= 32 || tuning().ggufDecode64;
+  const uint32_t paddedRows = !stages          ? stepRows
+                              : stepRows <= 8  ? 8
+                              : stepRows <= 16 ? 16
+                              : stepRows <= 32 ? 32
+                                               : 64;
+  const uint32_t strides =
+      (paddedRows + model::kDecodeRows - 1) / model::kDecodeRows;
+  require(model::DecodeArena::draftStorageLanes(geometry, plans, 3) == strides,
           "draft storage must cover the staged tile's padded rows");
   geometry.draft = model::denseDraftLayout();
   // The projection the shipped failure threw on (n=2560, k=2048).
@@ -280,7 +295,8 @@ void checkVerifyRows() {
   model::DFlashDraftLayout block9{model::DraftKind::DFlashV1};
   block9.blockSize = 9;
   require(block9.verifyRows() == model::ExecutionLimits::targetVerifyRows &&
-              block9.proposalLimit() == 8,
+              block9.proposalLimit() ==
+                  std::min<uint32_t>(8, model::ExecutionLimits::draftProposalTokens),
           "a nine-row verify depth rounds up to the next eight-row tile");
   model::DFlashDraftLayout block7{model::DraftKind::DFlashTwo};
   block7.blockSize = 7;
@@ -291,7 +307,8 @@ void checkVerifyRows() {
   const auto dspark = model::minicpmV47DraftLayout();
   require(dspark.kind == model::DraftKind::DSpark && dspark.blockSize == 15 &&
               dspark.verifyRows() == model::ExecutionLimits::targetVerifyRows &&
-              dspark.proposalLimit() == 15 &&
+              dspark.proposalLimit() ==
+                  std::min<uint32_t>(15, model::ExecutionLimits::draftProposalTokens) &&
               dspark.queryRows() == model::ExecutionLimits::targetVerifyRows,
           "the MiniCPM DSpark draft must keep the full verify stride");
 }
@@ -437,8 +454,10 @@ void checkQwen4Exp() {
   ops::MoeShape narrow = wide;
   narrow.experts = 256;
   narrow.expertIntermediateSize = 384;
-  require(!affine.valid() && !sigmoid.valid() && !wider.valid() &&
-              !narrow.valid(),
+  require(sigmoid.valid() && sigmoid.wideExperts() &&
+              sigmoid.routerWidth() == 512,
+          "the wide sigmoid GGUF MoE shape stays refused");
+  require(!affine.valid() && !wider.valid() && !narrow.valid(),
           "the MoE shape gate widened past the wide family");
   auto sparse = qwen4ExpPackage();
   const auto geometry = model::RuntimeGeometry::from(sparse, kv::Format::Int8);
@@ -450,7 +469,7 @@ void checkQwen4Exp() {
     const ops::ExecutionPlans plans(device);
     const auto stride =
         plans.moeDecodeWorkspacePerLane(geometry.target.moeShape());
-    for (uint32_t lanes = 1; lanes <= 4; ++lanes)
+    for (uint32_t lanes = 1; lanes <= model::kLaneCount; ++lanes)
       moeCovers(stride, plans.moeDecode(geometry.target.moeShape(), lanes).workspace(),
              lanes);
     const auto bound =

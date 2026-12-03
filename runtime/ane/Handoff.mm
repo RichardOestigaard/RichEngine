@@ -168,6 +168,14 @@ void Handoff::queue(uint64_t ready, uint64_t done, const Start &start) {
 std::optional<Handoff::Ran> Handoff::finish() {
   State &state = *state_;
   std::unique_lock lock(state.mutex);
+  for (auto job = state.jobs.begin(); job != state.jobs.end();) {
+    if (job->second.phase != Phase::Queued) {
+      ++job;
+      continue;
+    }
+    state.outstanding.erase(job->first);
+    job = state.jobs.erase(job);
+  }
   const auto settled = [&] {
     bool succeeded = true;
     for (const auto &[id, job] : state.jobs) {

@@ -21,22 +21,34 @@ constant ushort kNemotronMerge = 2;
 constant float3 kNemotronMean = float3(0.48145466f, 0.4578275f, 0.40821073f);
 constant float3 kNemotronStd = float3(0.26862954f, 0.26130258f, 0.27577711f);
 
+// Patchify: uint8 RGB pixels -> bf16 patch rows in raster order. Feature
+// order (packed channel, row, col): a still image carries 768 features per
+// patch, packed channels 0-2 its RGB. A video pair carries 1536, packed
+// channels 0-2 frame 0's RGB and 3-5 frame 1's — the frame-major six-channel
+// order of the mmproj's video patch projection — and its payload is frame 0's
+// pixels followed by frame 1's, one grid each. CLIP normalization per color
+// channel of the packed channel's own frame.
 kernel void nemotron_vision_patchify(
     device const uchar *pixels [[buffer(0)]],
     device bfloat *patches [[buffer(1)]],
-    constant VisionGridParams &params [[buffer(2)]],
+    constant VisionPatchifyParams &params [[buffer(2)]],
     uint token [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]])
 {
     uint image_width = params.grid_width * kNemotronPatch;
-    device bfloat *row = patches + ulong(token) * kNemotronPatchDim;
-    for (uint feature = thread_index; feature < kNemotronPatchDim;
-         feature += 256) {
-        uint channel = feature / (kNemotronPatch * kNemotronPatch);
+    ulong frame_pixels =
+        ulong(image_width) * params.grid_height * kNemotronPatch;
+    uint features = params.frames * kNemotronPatchDim;
+    device bfloat *row = patches + ulong(token) * features;
+    for (uint feature = thread_index; feature < features; feature += 256) {
+        uint packed = feature / (kNemotronPatch * kNemotronPatch);
+        uint frame = packed / 3;
+        uint channel = packed % 3;
         uint within = feature % (kNemotronPatch * kNemotronPatch);
         uint patch_row = within / kNemotronPatch;
         uint patch_col = within % kNemotronPatch;
         ulong pixel =
+            frame * frame_pixels * 3 +
             (ulong(token / params.grid_width * kNemotronPatch + patch_row) *
                  image_width +
              (token % params.grid_width) * kNemotronPatch + patch_col) * 3 +

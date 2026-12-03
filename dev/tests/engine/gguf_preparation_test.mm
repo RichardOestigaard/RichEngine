@@ -396,6 +396,76 @@ uint32_t widerThanStaging(Fmt f) {
   return uint32_t((model::kGgufRepackStagingBytes / (QUANT_TILE_ROWS * perBlock) + 1) * model::kGgufBlockColumns);
 }
 
+// The direct i4b planes of whole Q4_0 rows: codes [K][rows] as signed
+// nibbles of adjacent output rows, scales [K/32][rows] as copied fp16.
+struct DirectI4b {
+  std::vector<uint8_t> codes, scales;
+};
+DirectI4b directI4bReference(const std::vector<uint8_t> &native, uint32_t rows, uint32_t K) {
+  const uint32_t groups = K / 32, stride = groups * 18;
+  DirectI4b out{std::vector<uint8_t>(uint64_t{K} * rows / 2),
+                std::vector<uint8_t>(uint64_t{groups} * rows * 2)};
+  for (uint32_t n = 0; n < rows; n += 2)
+    for (uint32_t g = 0; g < groups; ++g) {
+      for (uint32_t r = 0; r < 2; ++r) {
+        const uint8_t *block = native.data() + uint64_t{n + r} * stride + g * 18;
+        std::copy(block, block + 2, out.scales.data() + (uint64_t{g} * rows + n + r) * 2);
+      }
+      for (uint32_t e = 0; e < 32; ++e) {
+        uint8_t pair = 0;
+        for (uint32_t r = 0; r < 2; ++r) {
+          const uint8_t *block = native.data() + uint64_t{n + r} * stride + g * 18;
+          const uint8_t q = block[2 + (e & 15)];
+          pair |= uint8_t(((e < 16 ? q & 15 : q >> 4) ^ 8) << (4 * r));
+        }
+        out.codes[(uint64_t{g} * 32 + e) * (rows / 2) + n / 2] = pair;
+      }
+    }
+  return out;
+}
+
+// gguf_repack_q40_i4b over a K wide enough to force column splitting: the
+// kernel's global row/group addressing must compose the chunks exactly.
+void checkI4bRepack(MetalBackend &backend, const std::filesystem::path &directory) {
+  constexpr uint32_t rows = 512, K = 8448;
+  const uint32_t stride = rowBytes(Q40, K);
+  const std::vector<uint8_t> native = fixture(Q40, rows, K, 411);
+  const DirectI4b expected = directI4bReference(native, rows, K);
+  const uint64_t plane0 = model::kWeightFileAlignment;
+  const uint64_t meta = model::alignWeightOffset(plane0 + expected.codes.size());
+  const uint64_t bytes = model::alignWeightOffset(meta + expected.scales.size()) + model::kWeightFileAlignment;
+  const auto inputPath = directory / "repack-i4b-source";
+  const std::string what = "prepared q40 i4b column-split repack";
+  try {
+    std::vector<uint8_t> input(kSourceOffset, 0);
+    input.insert(input.end(), native.begin(), native.end());
+    richengine::test::writeFile(inputPath, input);
+    model::gguf::Repack step;
+    step.format = Q40;
+    step.rows = rows;
+    step.columns = K;
+    step.plane0 = plane0;
+    step.meta = meta;
+    step.i4b = true;
+    step.sources = {{"fixture", kQuantFormats[Q40].ggml_type, 0, rows, stride, {}}};
+    model::gguf::Image plan;
+    plan.bytes = bytes;
+    plan.repacks.push_back(step);
+    const auto image = backend.allocateBuffer(bytes, richengine::metal::BufferStorage::Shared, "repack-i4b-output");
+    std::memset(image.contents(), 0xFF, bytes);
+    model::WeightSource source(inputPath);
+    source.setDataOffset(kSourceOffset);
+    model::writeGgufImage(backend, source, image, plan);
+    const auto actual = model::contentsOf(image);
+    std::vector<uint8_t> reference(bytes, 0);
+    std::copy(expected.codes.begin(), expected.codes.end(), reference.begin() + plane0);
+    std::copy(expected.scales.begin(), expected.scales.end(), reference.begin() + meta);
+    check(std::equal(actual.begin(), actual.end(), reference.begin(), reference.end()), what);
+  } catch (const std::exception &error) {
+    check(false, what + ": " + error.what());
+  }
+}
+
 // One quantized tensor through the production executor, from a file whose
 // data section starts at kSourceOffset, against the CPU reference's planes.
 void checkRepack(MetalBackend &backend, const std::filesystem::path &directory, Fmt f, const Shape &shape,
@@ -452,6 +522,7 @@ void checkExecutor(MetalBackend &backend, const std::filesystem::path &directory
   const Shape shapes[] = {{512, 1024, {}}, {768, 1280, {256, 16, 8, 4}}, {768, 8448, {128, 16, 8, 5}}};
   for (int s = 0; s < 3; ++s)
     for (int f = 0; f < FMT_COUNT; ++f) checkRepack(backend, directory, Fmt(f), shapes[s], 100 + 8 * s + f);
+  checkI4bRepack(backend, directory);
   // Several bounded row batches, and rows wider than one staging step.
   for (Fmt format : {Q3K, Q80}) {
     checkRepack(backend, directory, format, {8704, 2048, {}}, 741);

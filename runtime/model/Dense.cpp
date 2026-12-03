@@ -56,16 +56,11 @@ void requireDenseLayout(const TargetLayout &layout) {
   validateQ4Layout(layout.vocabularySize, layout.hiddenSize);
 }
 
-// The arch registration's entry; the factory's Dense path calls
-// loadDenseWeights directly so its preferBlockWeights flag reaches an MLX
-// source.
-
 } // namespace
 
 TargetModelWeights loadDenseWeights(metal::MetalBackend &backend,
                                     const TargetLayout &layout,
-                                    const TargetFiles &files,
-                                    bool preferBlockWeights) {
+                                    const TargetFiles &files) {
   requireDenseLayout(layout);
   const auto readMixer = [](WeightFile &file, const TargetLayout &l,
                             const auto &format, const MixerGeometry &g,
@@ -81,12 +76,9 @@ TargetModelWeights loadDenseWeights(metal::MetalBackend &backend,
     ffn.downProjection =
         format.projection(file, layout.hiddenSize, layout.intermediateSize, "mlp-down");
   };
-  // An MLX source's block-layout images (preferBlockWeights) read through
-  // AffineBlockTargetFormat; every other source takes its ordinary format.
-  if (preferBlockWeights)
-    if (const auto *mlx = std::get_if<std::reference_wrapper<AffineTargetLoader>>(&files))
-      return readTargetModelWeights(backend, layout, mlx->get(),
-                                    AffineBlockTargetFormat{}, readMixer, readFfn);
+  // TargetLoader.hpp reads the AffineTargetLoader's own plan flag: an MLX
+  // source converted to blocks takes AffineBlockTargetFormat, every other
+  // source its ordinary format.
   return loadTargetWeights(backend, layout, files, readMixer, readFfn);
 }
 

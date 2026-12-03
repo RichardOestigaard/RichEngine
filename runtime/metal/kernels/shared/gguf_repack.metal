@@ -118,6 +118,12 @@ kernel void gguf_repack(device const uchar *src [[buffer(0)]], device uchar *dst
       if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
       break;
     }
+    case GGUF_FMT_Q20: {   // block_q2_0 {d, qs[16]}: same bit order as PQ2_0 within each 64-element block
+      for (uint e = 0; e < 32; ++e) lo[quant_slot(e)] = (blk[2 + 8 * j + e / 4] >> (2 * (e % 4))) & 3;
+      gguf_store_bits(lo, 2, out0);
+      if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
+      break;
+    }
     case GGUF_FMT_AF4: {   // MLX affine 64-block {qs[32], scale, bias}: group j's qs[16 j], the shared meta once
       for (uint e = 0; e < 32; ++e) lo[quant_slot(e)] = (blk[16 * j + e / 2] >> (4 * (e & 1))) & 15;
       gguf_store_pairs(lo, out0);
@@ -150,7 +156,7 @@ kernel void gguf_repack(device const uchar *src [[buffer(0)]], device uchar *dst
       // holds elements 16s..16s+15, byte j of its qs[s*8..] the low nibble of
       // element 16s+j and the high of 16s+j+8. Group j of the meta unit
       // (elements 32j..32j+31) reads sub-blocks 2j and 2j+1. The meta unit
-      // keeps the 4 scale bytes once, then the tensor's fp32 global scale.
+      // keeps only the 4 scale bytes; the tensor scale rides plane1.
       for (uint l = 0; l < 8; ++l) {
         const uchar qa = blk[4 + 16 * j + l], qb = blk[4 + 16 * j + 8 + l];
         lo[quant_slot(l)] = qa & 15;
@@ -159,10 +165,8 @@ kernel void gguf_repack(device const uchar *src [[buffer(0)]], device uchar *dst
         lo[quant_slot(24 + l)] = qb >> 4;
       }
       gguf_store_bits(lo, 4, out0);
-      if (j == 0) {
+      if (j == 0)
         for (uint i = 0; i < 4; ++i) meta[i] = blk[i];
-        *((device float *)(meta + 4)) = p.scale;
-      }
       break;
     }
     case GGUF_FMT_IQ3XXS: case GGUF_FMT_IQ2XXS: case GGUF_FMT_IQ2XS:   // {d, qs[64 | 32], signs and scales[32] | scales[8]}
@@ -192,6 +196,33 @@ kernel void gguf_repack(device const uchar *src [[buffer(0)]], device uchar *dst
       if (j == 0) { meta[0] = blk[0]; meta[1] = blk[1]; }
       break;
     }
+  }
+}
+
+// Native Q4_0 rows -> RICHENGINE_DECODE_I4B's K-major signed-int4 planes.
+// One thread handles one output-row pair of one 32-input group, so adjacent
+// threads write adjacent bytes of every K row. Q4_0's fixed zero point makes
+// the signed code nibble exactly q XOR 8: q - 8 in two's complement.
+kernel void gguf_repack_q40_i4b(device const uchar *src [[buffer(0)]], device uchar *dst [[buffer(1)]],
+                                constant GgufRepackI4bParams &p [[buffer(2)]],
+                                uint t [[thread_position_in_grid]]) {
+  const uint groups = p.input_size / 32, pairs = p.rows / 2;
+  if (t >= groups * pairs) return;
+  const uint g = t / pairs, pair = t - g * pairs;
+  const uint row = p.first_row + 2 * pair;
+  const uint global_group = p.first_column / 32 + g;
+  device const uchar *block0 = src + ulong(2 * pair) * p.src_row_bytes + ulong(g) * 18;
+  device const uchar *block1 = block0 + p.src_row_bytes;
+  device uchar *meta = dst + p.dst_meta + (ulong(global_group) * p.output_rows + row) * 2;
+  meta[0] = block0[0]; meta[1] = block0[1];
+  meta[2] = block1[0]; meta[3] = block1[1];
+  const ulong pitch = ulong(p.output_rows) / 2;
+  device uchar *out = dst + ulong(global_group) * 32 * pitch + pair;
+  for (uint e = 0; e < 32; ++e) {
+    const uchar q0 = block0[2 + (e & 15)], q1 = block1[2 + (e & 15)];
+    const uchar c0 = (e < 16 ? q0 & 15 : q0 >> 4) ^ uchar(8);
+    const uchar c1 = (e < 16 ? q1 & 15 : q1 >> 4) ^ uchar(8);
+    out[ulong(e) * pitch] = c0 | uchar(c1 << 4);
   }
 }
 

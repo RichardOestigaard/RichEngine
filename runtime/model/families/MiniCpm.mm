@@ -81,6 +81,7 @@ ModelDescriptor denseDescriptor(std::string name) {
       std::move(name), denseTargetLayout(), denseDraftLayout(), vision);
   descriptor.visionSource = VisionSource::None;
   descriptor.tuning.ngramGpuMix = true;
+  descriptor.tuning.prefillFastInt8 = true;
   descriptor.tuning.ngramGpuMixMinWidth = 2;
   descriptor.tuning.ngramMixCorpusOnly = true;
   return descriptor;
@@ -172,7 +173,7 @@ constexpr AffineArchHooks kDenseHooks{&denseImages, &validateDenseConfiguration}
 TargetWeights loadDenseTarget(metal::MetalBackend &backend,
                      const TargetLayout &layout,
                      const TargetFiles &files) {
-  return loadDenseWeights(backend, layout, files, false);
+  return loadDenseWeights(backend, layout, files);
 }
 
 const bool kRegisteredDenseFamilies = [] {

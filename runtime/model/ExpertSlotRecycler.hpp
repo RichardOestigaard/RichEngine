@@ -49,11 +49,36 @@ public:
   // Whether load `load` touched or claimed `slot`, which it then never
   // recycles.
   [[nodiscard]] bool pinned(uint32_t slot, uint64_t load) const noexcept { return lastLoad_[slot] == load; }
+  // Pins `slot` against replacement by this load without changing its ARC
+  // recency or frequency. Device readahead uses this for in-flight writes:
+  // those bytes must not be overwritten, but a wrong prediction must not be
+  // promoted as though exact demand had used it.
+  void pin(uint32_t slot, uint64_t load) noexcept { lastLoad_[slot] = load; }
+  // Whether a never-allocated slot remains. Speculative readers prefer these
+  // slots and slots already sacrificed by speculation before using ARC's
+  // ordinary victim margin.
+  [[nodiscard]] bool hasFree() const noexcept { return !free_.empty(); }
+  [[nodiscard]] uint32_t freeSlots() const noexcept { return static_cast<uint32_t>(free_.size()); }
+  // Takes a never-allocated/free slot without evicting a resident or applying
+  // a ghost hit's ARC target adaptation. A ghost naming `key` is dropped only
+  // to keep the resident/ghost ownership invariant. Throws when none is free.
+  [[nodiscard]] uint32_t claimFree(uint64_t key, uint64_t load, bool chunk);
   // The slot load `load`'s missing key `key` (unique in the store) takes:
   // free, or the one whose key to evict; then it holds `key` and is the
   // load's. Throws std::runtime_error when every slot holds a key the load
   // uses.
   [[nodiscard]] uint32_t claim(uint64_t key, uint64_t load, bool chunk);
+  // Scored victim selection for experimental cache replacement. When an
+  // eviction is required, at most `victimScan` of the coldest unpinned
+  // resident slots across ARC's recent/frequent lists are considered. The
+  // lowest score wins; ties keep scan (coldest-first) order. Free-slot claims
+  // and every default-off caller keep claim()'s exact behavior. The callback
+  // is synchronous, non-owning, and must not allocate or throw.
+  using VictimScoreFn = float (*)(uint64_t key, const void *context);
+  [[nodiscard]] uint32_t claimScored(uint64_t key, uint64_t load, bool chunk,
+                                     uint32_t victimScan,
+                                     VictimScoreFn victimScore,
+                                     const void *scoreContext);
   // `slot` holds no key (a failed load claimed it): the first claimed.
   void free(uint32_t slot);
   // Every slot free, and no ghost.
@@ -123,10 +148,23 @@ private:
   void prepend(uint32_t slot, List list);
   // The least recently used slot of `list` the load does not use, or none.
   [[nodiscard]] uint32_t oldest(List list, uint64_t load) const;
+  // The lowest-scored slot inside the merged cold scan window, or kNone's
+  // UINT32_MAX value when every resident is pinned. Ties keep scan order.
+  [[nodiscard]] uint32_t selectScoredVictim(
+      uint64_t load, bool preferRecent, uint32_t victimScan,
+      VictimScoreFn victimScore, const void *scoreContext) const;
+  [[nodiscard]] uint32_t claimImpl(uint64_t key, uint64_t load, bool chunk,
+                                   uint32_t victimScan = 0,
+                                   VictimScoreFn victimScore = nullptr,
+                                   const void *scoreContext = nullptr);
   // Recycles a slot of T1 or T2 (ARC's REPLACE, `frequentGhost` when the
   // key T2 gave up claims it): its key becomes a ghost, unless a scan brought
-  // it.
-  [[nodiscard]] uint32_t replace(uint64_t load, bool frequentGhost);
+  // it. Scored replacement may take a non-head victim inside the scan window;
+  // unlinking keeps that victim in its own list's ghost class.
+  [[nodiscard]] uint32_t replace(uint64_t load, bool frequentGhost,
+                                 uint32_t victimScan = 0,
+                                 VictimScoreFn victimScore = nullptr,
+                                 const void *scoreContext = nullptr);
   // `slot` leaves its list and gives its key up, as a ghost or not.
   void evict(uint32_t slot, bool ghost);
   void addGhost(uint64_t key, List list);
@@ -141,6 +179,12 @@ private:
   Links links_;
   std::vector<uint32_t> free_;
   std::vector<uint64_t> key_, lastLoad_;
+  // Monotonic host-side use order. lastLoad_ is a pin token, not a global
+  // clock: device readahead deliberately uses a disjoint high token range.
+  // touchOrder_ lets scored replacement merge ARC's two LRU lists without
+  // treating those speculative claims as newer than every exact claim.
+  std::vector<uint64_t> touchOrder_;
+  uint64_t touchClock_ = 0;
   Order recent_, frequent_;
   KeyIndex slotOf_;
   // The ghosts: each a key of B1 or B2 (ghostList_) in a list of its own, at

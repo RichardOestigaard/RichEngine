@@ -3,14 +3,20 @@
 #include "metal/abi/Gguf.h"
 #include "metal/abi/LiLiCorr.h"
 #include "metal/abi/Mtp.h"
+#include "metal/abi/MtpForward.h"
 #include "DraftCheckpoint.hpp"
 #include "Tuning.hpp"
-#include "model/ModelPolicy.hpp"
+#include "model/SafetensorsCheckpoint.hpp"
+#include "ops/LaneBindings.hpp"
+#include "ModelPolicy.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <filesystem>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace richengine::model {
@@ -141,9 +147,9 @@ void addGemmF32(metal::CommandGraph &graph, const metal::MetalBuffer &scratch,
                 const metal::MetalBuffer &weight, const metal::MetalBuffer &bias,
                 const LiLiCorrGemmParams &params) {
   if (gemmMmaShape(params)) {
+    const uint32_t lanes = params.rows / params.rows_per_lane;
     graph.add("lilicorr_gemm_f32_mma", {scratch, weight, bias, scratch}, params,
-              {params.output_size / 8, params.rows / params.rows_per_lane, 1},
-              {256, 1, 1});
+              {params.output_size / 8, lanes, 1}, {256, 1, 1});
     return;
   }
   graph.add("lilicorr_gemm_f32", {scratch, weight, bias, scratch}, params,
@@ -154,8 +160,12 @@ void addGemmNvfp4(metal::CommandGraph &graph, const metal::MetalBuffer &scratch,
                   const metal::MetalBuffer &weight, const metal::MetalBuffer &bias,
                   const LiLiCorrGemmParams &params) {
   if (gemmMmaShape(params)) {
-    graph.add("lilicorr_gemm_nvfp4_mma", {scratch, weight, bias, scratch}, params,
-              {params.output_size / 8, params.rows / params.rows_per_lane, 1},
+    const uint32_t lanes = params.rows / params.rows_per_lane;
+    const bool pair = lanes % 2 == 0 &&
+                      params.rows_per_lane < LILICORR_NODES;
+    graph.add(pair ? "lilicorr_gemm_nvfp4_pair_mma" : "lilicorr_gemm_nvfp4_mma",
+              {scratch, weight, bias, scratch}, params,
+              {params.output_size / 8, pair ? lanes / 2 : lanes, 1},
               {256, 1, 1});
     return;
   }
@@ -325,7 +335,7 @@ void addLiLiCorrScorer(metal::CommandGraph &graph,
             {scratch, buffers.proposedTokens, buffers.confidence},
             LiLiCorrWalkParams{lanes, LILICORR_SCRATCH_STRIDE,
                                scorer.vectorEpsilon, scorer.logitScale},
-            {lanes, 1, 1}, {1, 1, 1});
+            {lanes, 1, 1}, {32, 1, 1});
 }
 
 } // namespace
@@ -366,6 +376,15 @@ void DFlashDraft::addSelection(
                         weights_.layout.vocabularySize,
                         paddedVocabularySize(weights_.layout.vocabularySize));
     }
+    return;
+  }
+  if (buffers.dmtp) {
+    if (treeMask)
+      throw std::runtime_error("DMTP v1 does not support tree selection");
+    selector_.addDmtp(graph, buffers,
+                      {weights_.predecessorCodebook,
+                       weights_.successorCodebook},
+                      anchors, policies, weights_.layout.queryRows());
     return;
   }
   // The pool walk is greedy-only: a sampled lane's residual draw stages
@@ -473,7 +492,8 @@ void DFlashDraft::addDecode(
     metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
     const ops::Projection &vocabularyProjection,
     std::span<const uint32_t> cacheLengths,
-    const metal::MetalBuffer &devicePack) const {
+    const metal::MetalBuffer &devicePack,
+    std::span<const uint32_t> /*passLimits*/) const {
   const uint32_t lanes = static_cast<uint32_t>(cacheLengths.size());
   if (!lanes || lanes > ExecutionLimits::maximumBatchWidth ||
       buffers.persistentKeys.size() != weights_.layout.layers ||
@@ -486,6 +506,29 @@ void DFlashDraft::addDecode(
       operators_.draftAttention(layout.attentionShape(), lanes, layout.queryRows());
   const ops::Linear &linear = operators_.linear();
   const ops::LinearScratch &scratch = buffers.linearScratch;
+
+  // DMTP's row-1 embedding epilogue runs after the runtime's embedding
+  // gather and before the trunk. It is additive and strictly gated by both
+  // the runtime-provided per-state-lane hmtp input and the checkpoint's three
+  // conditioner tensors.
+  if (buffers.dmtpHmtp) {
+    if (!weights_.dmtpConditioner)
+      throw std::runtime_error("DMTP draft input requires conditioner weights");
+    if (layout.hiddenSize != RICHENGINE_MTP_HIDDEN)
+      throw std::runtime_error("DMTP conditioner requires hidden size 2560");
+    DmtpConditionerParams conditioner{};
+    conditioner.lanes = lanes;
+    conditioner.queryRows = layout.queryRows();
+    conditioner.hidden = layout.hiddenSize;
+    conditioner.epsilon = layout.rmsEpsilon;
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      conditioner.stateLanes[lane] = buffers.dmtpStateLanes[lane];
+    graph.add("dmtp_condition_row1",
+              {buffers.hidden[0], buffers.dmtpHmtp,
+               weights_.dmtpConditionerLinear, weights_.dmtpConditionerNorm1,
+               weights_.dmtpConditionerNorm2},
+              conditioner, {lanes, 1, 1}, {256, 1, 1});
+  }
 
   // Every draft decode dispatch is static per batch width except the
   // attention split/reduce, whose parameters carry each lane's cache length;
@@ -621,12 +664,14 @@ void DFlashDraft::addContextCommit(
       scratch, kvInput, !kvRowsDead || layout.kind == DraftKind::LiLiCorr);
 
   if (layout.kind == DraftKind::LiLiCorr) {
-    const auto anchor = [&](uint32_t lane) {
-      return buffers.mtpAnchors[std::min(lane, lanes - 1)];
-    };
-    graph.add("mtp_anchor_commit",
-              {buffers.hidden, buffers.retainedCounts,
-               anchor(0), anchor(1), anchor(2), anchor(3)},
+    std::vector<metal::MetalBuffer> liveAnchors;
+    liveAnchors.reserve(lanes);
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      liveAnchors.push_back(buffers.mtpAnchors[lane]);
+    metal::BufferList anchorBindings =
+        {buffers.hidden, buffers.retainedCounts};
+    ops::appendLaneBindings(anchorBindings, liveAnchors);
+    graph.add("mtp_anchor_commit", anchorBindings,
               MtpAnchorParams{layout.hiddenSize, layout.verifyRows(), lanes},
               {lanes, 1, 1}, {256, 1, 1});
   }
@@ -646,6 +691,69 @@ void DFlashDraft::addContextCommit(
 }
 
 namespace {
+
+bool tensorShapeIs(const SourceTensor &tensor, std::vector<uint64_t> shape) {
+  return tensor.dtype == "BF16" && tensor.shape == shape;
+}
+
+metal::MetalBuffer readBf16Tensor(metal::MetalBackend &backend,
+                                  const SourceTensor &tensor,
+                                  uint64_t elements, const char *label) {
+  const uint64_t bytes = elements * kBFloat16Bytes;
+  if (tensor.bytes != bytes)
+    throw WeightStoreError("DMTP conditioner tensor byte size mismatch");
+  metal::MetalBuffer buffer = backend.allocateBuffer(
+      bytes, metal::BufferStorage::Shared, label);
+  auto *contents = static_cast<uint8_t *>(buffer.contents());
+  if (!contents)
+    throw WeightStoreError("DMTP conditioner tensor is not CPU-visible");
+  tensor.read(0, {contents, bytes});
+  return buffer;
+}
+
+bool loadDmtpConditionerTensors(metal::MetalBackend &backend,
+                                const SourceTensor *linear,
+                                const SourceTensor *norm1,
+                                const SourceTensor *norm2,
+                                DFlashDraftWeights &weights) {
+  if (!linear || !norm1 || !norm2) return false;
+  const uint64_t hidden = weights.layout.hiddenSize;
+  if (!tensorShapeIs(*linear, {hidden, 2 * hidden}) ||
+      !tensorShapeIs(*norm1, {hidden}) ||
+      !tensorShapeIs(*norm2, {hidden}))
+    throw WeightStoreError("DMTP conditioner tensor shape or dtype mismatch");
+  weights.dmtpConditionerLinear = readBf16Tensor(
+      backend, *linear, hidden * 2 * hidden, "dmtp-conditioner-linear");
+  weights.dmtpConditionerNorm1 = readBf16Tensor(
+      backend, *norm1, hidden, "dmtp-conditioner-norm1");
+  weights.dmtpConditionerNorm2 = readBf16Tensor(
+      backend, *norm2, hidden, "dmtp-conditioner-norm2");
+  weights.dmtpConditioner = true;
+  return true;
+}
+
+void loadDmtpConditionerSidecar(metal::MetalBackend &backend,
+                                DFlashDraftWeights &weights) {
+  if (weights.dmtpConditioner) return;
+  const char *explicitPath = std::getenv("RICHENGINE_DMTP_CONDITIONER");
+  std::filesystem::path path;
+  if (explicitPath && explicitPath[0]) {
+    path = explicitPath;
+  } else {
+    const char *checkpoint = std::getenv("RICHENGINE_DMTP_CHECKPOINT");
+    if (checkpoint && checkpoint[0])
+      path = std::filesystem::path(checkpoint).string() + ".conditioner";
+  }
+  if (path.empty()) return;
+  std::error_code error;
+  if (!std::filesystem::exists(path, error)) return;
+  SafetensorsCheckpoint sidecar(path, true);
+  constexpr std::string_view prefix = "mtp_prefix_conditioner.";
+  loadDmtpConditionerTensors(
+      backend, sidecar.find(std::string(prefix) + "linear_fc.weight"),
+      sidecar.find(std::string(prefix) + "norm1.weight"),
+      sidecar.find(std::string(prefix) + "norm2.weight"), weights);
+}
 
 // Reads a draft's files in their section order: each layer, then model.bin.
 template <class Files>
@@ -721,6 +829,20 @@ DFlashDraftWeights readDraft(metal::MetalBackend &backend, Files &files,
     result.files.push_back(file.record());
   }
 
+  // The full Piggy12 draft checkpoint carries the conditioner tensors beside
+  // the ordinary trunk tensors. Packed production images do not; the small
+  // range-extracted sidecar next to RICHENGINE_DMTP_CHECKPOINT covers that
+  // deployment without re-downloading the full draft trunk.
+  if constexpr (std::is_same_v<std::decay_t<Files>, DraftCheckpointLoader>) {
+    constexpr std::string_view prefix = "mtp_prefix_conditioner.";
+    loadDmtpConditionerTensors(
+        backend,
+        files.findSourceTensor(std::string(prefix) + "linear_fc.weight"),
+        files.findSourceTensor(std::string(prefix) + "norm1.weight"),
+        files.findSourceTensor(std::string(prefix) + "norm2.weight"), result);
+  }
+  loadDmtpConditionerSidecar(backend, result);
+
   result.actualAllocatedBytes = metal::allocationDelta(
       allocationBaseline, backend.memoryStats().allocatedBytes);
   return result;
@@ -744,7 +866,7 @@ DFlashDraftWeights loadDFlashDraftWeights(metal::MetalBackend &backend,
                                           DFlashDraftLayout layout) {
   requireLayout(layout);
   if (const auto *checkpoint =
-          std::get_if<std::reference_wrapper<DFlash2CheckpointLoader>>(&files))
+          std::get_if<std::reference_wrapper<DraftCheckpointLoader>>(&files))
     return readDraft(backend, checkpoint->get(), layout);
   return readDraft(backend, std::get<PackedDraftFiles>(files), layout);
 }

@@ -30,6 +30,9 @@ struct TargetModel::PrefillStep {
   std::any extension{};
   uint32_t gdnLayer = 0;
   uint32_t attentionLayer = 0;
+  // Index within addPrefill's packed step list. Architecture hooks use it
+  // to keep host-filled per-step assembly scratch distinct in one command.
+  uint32_t stepIndex = 0;
 };
 
 struct TargetModel::VerifyStep {
@@ -57,6 +60,11 @@ struct TargetModel::VerifyStep {
   uint32_t gdnLayer = 0;
   uint32_t attentionLayer = 0;
   std::span<const uint32_t> liveRows{};
+  // Optional serving request ids of the chain lanes. Measurement-only trace
+  // hooks consume them; empty means unavailable.
+  std::span<const uint64_t> requestIds{};
+  // Nonzero while the Nemotron routing capture records this verify step.
+  uint64_t routingCaptureStep = 0;
   // The lanes' GDN decode tape (folded commit): the previous step's retained
   // rows the scan folds in. Null runs the standalone commit pass instead.
   const ops::GdnTapeLanes *tapeLanes = nullptr;

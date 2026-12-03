@@ -489,6 +489,11 @@ void persistentRoundTrip(metal::MetalBackend &backend, engine::MemoryGovernor &g
   const std::vector<model::SlotRecord> records = file->records();
   require(records.size() == 2 && records[0].label == std::vector<std::byte>(8, std::byte{1}),
           "the next process did not find both labelled slots");
+  model::SlotRecord shortPage = records[0];
+  --shortPage.payloadBytes;
+  richengine::test::rejects([&] { static_cast<void>(tier.adopt(shortPage)); },
+                            "exactly one page",
+                            "a short KV slot was adopted");
   auto intact = tier.adopt(records[0]);
   auto changed = tier.adopt(records[1]);
   file->finishAdoption();

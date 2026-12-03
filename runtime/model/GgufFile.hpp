@@ -44,7 +44,7 @@ struct GgmlTypeTraits {
 // (id, name, block elements, block bytes) of the ggml types this parser can
 // size, as ggml-common.h defines them and, for 142, PrismML-Eng/llama.cpp's
 // block_pq2_0; a tensor of another type is rejected.
-inline constexpr std::array<std::pair<uint32_t, GgmlTypeTraits>, 51> kGgmlTypes{{
+inline constexpr std::array<std::pair<uint32_t, GgmlTypeTraits>, 52> kGgmlTypes{{
     {0, {"F32", 1, 4}},         {1, {"F16", 1, 2}},         {2, {"Q4_0", 32, 18}},
     {3, {"Q4_1", 32, 20}},      {6, {"Q5_0", 32, 22}},      {7, {"Q5_1", 32, 24}},
     {8, {"Q8_0", 32, 34}},      {9, {"Q8_1", 32, 36}},      {10, {"Q2_K", 256, 84}},
@@ -55,7 +55,7 @@ inline constexpr std::array<std::pair<uint32_t, GgmlTypeTraits>, 51> kGgmlTypes{
     {23, {"IQ4_XS", 256, 136}}, {24, {"I8", 1, 1}},         {25, {"I16", 1, 2}},
     {26, {"I32", 1, 4}},        {27, {"I64", 1, 8}},        {28, {"F64", 1, 8}},
     {29, {"IQ1_M", 256, 56}},   {30, {"BF16", 1, 2}},       {39, {"MXFP4", 32, 17}},
-    {40, {"NVFP4", 64, 36}},
+    {40, {"NVFP4", 64, 36}},        {42, {"Q2_0", 64, 18}},
     // NariQ's trellis types tile 16x16 weights. Sizing them as 16 input
     // elements per 2*bits bytes gives the same total bytes without implying
     // that a row can be repacked independently.
@@ -97,8 +97,10 @@ struct GgufTensor {
   std::string name;
   uint32_t type = 0;
   std::vector<uint64_t> dims; // dims[0] is the fastest (row length)
-  uint64_t offset = 0;        // in the file's tensor data
+  uint64_t offset = 0;        // in its own part's tensor data
   uint64_t bytes = 0;
+  // The part of a split GGUF that holds the tensor (0 in a single file).
+  uint32_t sourceIndex = 0;
   [[nodiscard]] uint64_t columns() const noexcept { return dims.empty() ? 0 : dims[0]; }
   [[nodiscard]] uint64_t rows() const;
   [[nodiscard]] uint64_t elements() const;
@@ -122,8 +124,15 @@ class GgufFile final {
 public:
   // Parses the header of source and sets where its tensor data starts.
   explicit GgufFile(WeightSource &source);
+  // Parses every part of one split GGUF. Tensor metadata merges into this
+  // one table; each tensor keeps the part it is read from. The caller owns
+  // the sources and must keep them alive for at least this object's life.
+  explicit GgufFile(const std::vector<WeightSource *> &sources);
 
   [[nodiscard]] const WeightSource &source() const noexcept { return source_; }
+  // The part a tensor's bytes are read from (source() for a single file).
+  [[nodiscard]] const WeightSource &tensorSource(const GgufTensor &tensor) const;
+  [[nodiscard]] uint32_t parts() const noexcept { return static_cast<uint32_t>(sources_.size()); }
   [[nodiscard]] const std::string &architecture() const noexcept { return architecture_; }
 
   [[nodiscard]] std::optional<uint64_t> unsignedValue(std::string_view key) const;
@@ -139,6 +148,7 @@ public:
 
 private:
   const WeightSource &source_;
+  std::vector<WeightSource *> sources_;
   std::string architecture_;
   std::map<std::string, uint64_t, std::less<>> unsigned_;
   std::map<std::string, std::string, std::less<>> strings_;

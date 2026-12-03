@@ -1,6 +1,7 @@
 #pragma once
 
 #include "DFlashDraft.hpp"
+#include "DraftRuntime.hpp"
 #include "Model.hpp"
 #include "StateLayout.hpp"
 #include "WeightImages.hpp"
@@ -110,6 +111,12 @@ struct DFlashDraftWeights final {
   ops::Projection selectorProjection;
   metal::MetalBuffer predecessorCodebook;
   metal::MetalBuffer successorCodebook;
+  // Optional DMTP row-1 conditioner tensors, bf16 exactly as the checkpoint
+  // stores them. linearFc is [hidden][2*hidden] row-major.
+  metal::MetalBuffer dmtpConditionerLinear;
+  metal::MetalBuffer dmtpConditionerNorm1;
+  metal::MetalBuffer dmtpConditionerNorm2;
+  bool dmtpConditioner = false;
   LiLiCorrScorerWeights lilicorr;
   std::vector<WeightFileRecord> files;
   uint64_t actualAllocatedBytes = 0;
@@ -126,11 +133,11 @@ struct PackedDraftFiles final {
   [[nodiscard]] WeightFile model() const;
 };
 
-class DFlash2CheckpointLoader;
+class DraftCheckpointLoader;
 
 // The files a draft is read from: a package's packed files, or the images
-// DFlash2CheckpointLoader writes from a DFlash2 checkpoint.
-using DraftFiles = std::variant<PackedDraftFiles, std::reference_wrapper<DFlash2CheckpointLoader>>;
+// DraftCheckpointLoader writes from a DFlash2 checkpoint.
+using DraftFiles = std::variant<PackedDraftFiles, std::reference_wrapper<DraftCheckpointLoader>>;
 
 [[nodiscard]] DFlashDraftWeights
 loadDFlashDraftWeights(metal::MetalBackend &backend, const DraftFiles &files,
@@ -139,14 +146,14 @@ loadDFlashDraftWeights(metal::MetalBackend &backend, const DraftFiles &files,
 // Builds the draft layer graph and its proposal selection
 // (ops::DraftSelector) from packed buffers and persistent context; the
 // target's sampling and acceptance policy remain outside the model.
-class DFlashDraft {
+class DFlashDraft : public DraftRuntime {
 public:
   DFlashDraft(const DFlashDraftWeights &weights, metal::MetalBackend &backend,
                const ops::ExecutionPlans &operators);
 
   void addContextPrefill(metal::CommandGraph &graph,
                          DFlashPrefillBuffers buffers, uint32_t rows,
-                         std::span<const DFlashPrefillSpan> spans) const;
+                         std::span<const DFlashPrefillSpan> spans) const override;
 
   // `devicePack` binds the committed step's DecodeStepPackLane block: the
   // attention splits read each lane's cache length from it, which the
@@ -154,17 +161,22 @@ public:
   void addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buffers,
                  const ops::Projection &vocabularyProjection,
                  std::span<const uint32_t> cacheLengths,
-                 const metal::MetalBuffer &devicePack = {}) const;
+                 const metal::MetalBuffer &devicePack,
+                 std::span<const uint32_t> passLimits) const override;
   // treeMask marks greedy, unconstrained lanes whose selector emits sibling
   // leaves for tree verification; 0 selects the chain-only pipeline.
   void addSelection(metal::CommandGraph &graph,
                     const ops::DraftSelectorBuffers &buffers,
                     std::span<const uint32_t> anchors,
                     std::span<const ops::SamplingPolicy> policies,
-                    uint32_t treeMask) const;
+                    uint32_t treeMask) const override;
   void addContextCommit(metal::CommandGraph &graph,
                         DFlashContextBuffers buffers,
-                        std::span<const uint32_t> startPositions) const;
+                        std::span<const uint32_t> startPositions) const override;
+  [[nodiscard]] DraftKind draftKind() const noexcept override {
+    return DraftKind::DFlashTwo;
+  }
+  [[nodiscard]] bool chainable() const noexcept override { return true; }
 
 private:
   const DFlashDraftWeights &weights_;
