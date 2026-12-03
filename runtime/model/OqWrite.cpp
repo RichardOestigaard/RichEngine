@@ -226,6 +226,29 @@ uint16_t metaValue(const uint8_t *bytes, bool f16) {
   return f16 ? nearestBfloat16(halfValue(value)) : value;
 }
 
+// Reads `count` rows of a quantized projection's scales or biases,
+// beginning at flat source row `first`, into `dest` in the layout every
+// consumer stages: `units` two-byte meta values a row. BF16 and F16 sources
+// copy their rows as stored — F16 narrows downstream in metaValue — while
+// an F32 source (MiniCPM5-MoE) narrows here, its rows double-strided.
+void readMetaRows(const SourceTensor &tensor, uint64_t first, uint64_t count, uint64_t units,
+                  uint8_t *dest) {
+  const uint64_t rowBytes = units * kBFloat16Bytes;
+  if (tensor.dtype != "F32") {
+    tensor.read(first * rowBytes, {dest, count * rowBytes});
+    return;
+  }
+  const uint64_t wideBytes = units * sizeof(float);
+  std::vector<uint8_t> wide(count * wideBytes);
+  tensor.read(first * wideBytes, {wide.data(), wide.size()});
+  for (uint64_t i = 0; i < count * units; ++i) {
+    float value;
+    std::memcpy(&value, wide.data() + i * sizeof(float), sizeof(float));
+    const uint16_t narrow = nearestBfloat16(value);
+    std::memcpy(dest + i * kBFloat16Bytes, &narrow, sizeof narrow);
+  }
+}
+
 // Element e's code in a row's contiguous little-endian bitstream, element e
 // at bits [e * bits, e * bits + bits).
 uint32_t sourceCode(const uint8_t *row, uint32_t e, uint32_t bits) {
@@ -383,8 +406,8 @@ void repackStep(const Section &section, const Segment &segment, uint64_t firstRo
                                               : count - done;
       const uint64_t source = part.sourceRow(flatRow);
       part.fields[0].tensor->read(source * codeBytes, {codes + done * codeBytes, chunk * codeBytes});
-      part.fields[1].tensor->read(source * metaBytes, {scales + done * metaBytes, chunk * metaBytes});
-      part.fields[2].tensor->read(source * metaBytes, {biases + done * metaBytes, chunk * metaBytes});
+      readMetaRows(*part.fields[1].tensor, source, chunk, units, scales + done * metaBytes);
+      readMetaRows(*part.fields[2].tensor, source, chunk, units, biases + done * metaBytes);
       done += chunk;
     }
     const bool f16 = part.fields[1].tensor->dtype == "F16";
@@ -520,8 +543,8 @@ void dequantFloatStep(const Section &section, const Segment &segment, uint64_t f
                                : count - done;
     const uint64_t source = part.sourceRow(firstRow + done);
     part.fields[0].tensor->read(source * codeBytes, {codes + done * codeBytes, chunk * codeBytes});
-    part.fields[1].tensor->read(source * metaBytes, {scales + done * metaBytes, chunk * metaBytes});
-    part.fields[2].tensor->read(source * metaBytes, {biases + done * metaBytes, chunk * metaBytes});
+    readMetaRows(*part.fields[1].tensor, source, chunk, units, scales + done * metaBytes);
+    readMetaRows(*part.fields[2].tensor, source, chunk, units, biases + done * metaBytes);
     done += chunk;
   }
   const bool f16 = part.fields[1].tensor->dtype == "F16";
@@ -669,15 +692,15 @@ void addNativeTasks(const Section &section, uint8_t *at,
   for (uint64_t first = 0; first < part.rows; first += stepRows) {
     const uint32_t count = static_cast<uint32_t>(std::min<uint64_t>(stepRows, part.rows - first));
     tasks.push_back([&part, first, count, columns, codeBytes, metaBytes, rowBytes,
-                    rows](std::vector<uint8_t> &staging) {
+                    rows, units](std::vector<uint8_t> &staging) {
       if (staging.size() < uint64_t(count) * (codeBytes + 2 * metaBytes))
         staging.resize(uint64_t(count) * (codeBytes + 2 * metaBytes));
       uint8_t *const codes = staging.data();
       uint8_t *const scales = codes + uint64_t(count) * codeBytes;
       uint8_t *const biases = scales + uint64_t(count) * metaBytes;
       part.fields[0].tensor->read(first * codeBytes, {codes, uint64_t(count) * codeBytes});
-      part.fields[1].tensor->read(first * metaBytes, {scales, uint64_t(count) * metaBytes});
-      part.fields[2].tensor->read(first * metaBytes, {biases, uint64_t(count) * metaBytes});
+      readMetaRows(*part.fields[1].tensor, first, count, units, scales);
+      readMetaRows(*part.fields[2].tensor, first, count, units, biases);
       const bool f16 = part.fields[1].tensor->dtype == "F16";
       const uint32_t groups = columns / part.groupSize;
       for (uint64_t row = 0; row < count; ++row) {

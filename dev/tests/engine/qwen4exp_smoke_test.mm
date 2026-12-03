@@ -1013,7 +1013,8 @@ void runSmoke(const std::string &metallib) {
     const std::array<uint32_t, 1> stateLanes{0};
     const std::array<uint32_t, 1> anchors{prompt[7]};
     const std::array<uint64_t, 1> firstPositions{kPromptTokens};
-    targetModel.addDmtpPrefillAnchors(graph, stateLanes, anchors, false);
+    targetModel.addDmtpPrefillAnchors(graph, stateLanes, anchors, false,
+                                      prefillBuffers(prefillArena).linearScratch);
     targetModel.addDmtpCommit(graph, outputTokens, retainedCounts, 1, width,
                               firstPositions, stateLanes, anchors,
                               prefillBuffers(prefillArena).linearScratch);

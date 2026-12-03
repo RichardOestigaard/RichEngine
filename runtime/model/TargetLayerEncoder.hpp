@@ -70,12 +70,17 @@ public:
   // feed them before whichever verify shape the first decode uses.
   virtual void encodeDmtpPrefillAnchors(
       metal::CommandGraph &, std::span<const uint32_t> /*stateLanes*/,
-      std::span<const uint32_t> /*anchorTokens*/, bool /*tree*/) const {}
+      std::span<const uint32_t> /*anchorTokens*/, bool /*tree*/,
+      ops::LinearScratch /*linearScratch*/) const {}
   [[nodiscard]] virtual bool dmtpActive() const { return false; }
   // Persistent per-state-lane DMTP T1/hidden rows the draft conditioner
   // consumes. Empty outside qwen4exp's active DMTP path.
   [[nodiscard]] virtual metal::MetalBuffer dmtpT1Tokens() const { return {}; }
   [[nodiscard]] virtual metal::MetalBuffer dmtpHmtpStash() const { return {}; }
+  // Measurement-only shadow T1 rows of the dense-expert ablation runner
+  // (RICHENGINE_DMTP_COMPARE_DENSE). Empty unless the dual-run compare is
+  // active; see Qwen4Exp.cpp for the exact contract.
+  [[nodiscard]] virtual metal::MetalBuffer dmtpCompareT1Tokens() const { return {}; }
   virtual void encodeDmtpCommit(
       metal::CommandGraph &, metal::MetalBuffer /*outputTokens*/,
       metal::MetalBuffer /*retainedCounts*/,

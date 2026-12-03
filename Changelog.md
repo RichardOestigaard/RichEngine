@@ -2,7 +2,7 @@
 
 ## Unreleased — blocked weight restore, test repairs
 
-- `runtime/engine/wire/NativeRuntime.cpp`: a weight restore refused on an
+- `runtime/wire/NativeRuntime.cpp`: a weight restore refused on an
   allocation (`metal::MetalAllocationError` other than `DriverRejected`) no
   longer stops the engine — it waits for memory, logging once, and retried
   each tick. A request blocked thirty seconds fails with a retryable
@@ -61,7 +61,7 @@
 - `/status` reports the loaded model's effective weight layout
   (`weights.layout`, status schema 7; mirrored as top-level
   `weight_layout`) and `/metrics` exports `richengine_weight_layout_info`
-  (`runtime/engine/wire/Status.cpp`, `server/server.py`,
+  (`runtime/wire/Status.cpp`, `server/server.py`,
   `server/metrics.py`).
 - MLX dense Q4 targets can load their weights in the GGUF `block` kernel
   layout instead of the `affine` layout

@@ -737,6 +737,12 @@ Linear::Linear(const DeviceCapabilities &device) noexcept : Linear(DevicePolicy:
 Linear::Linear(const DevicePolicy &policy) noexcept : policy_(policy) {}
 
 uint32_t Linear::decodeStorageRows(uint32_t rows, ProjectionShape shape) const {
+  // Block32 decode plans can be forced off the register tile by their
+  // segments (all-float, i4b, trellis) onto the staged tile, whose padded
+  // row storage is the widest any decode plan of this shape needs. The
+  // projection-free sizing must upper-bound every real plan.
+  if (shape.layout == WeightLayout::Block32)
+    return stagedChunkedStorageRows(rows);
   return plan({{shape.outputSize, shape.inputSize}, rows, LinearPhase::Decode, LinearEpilogue::None, shape.layout})
       .storageRows();
 }

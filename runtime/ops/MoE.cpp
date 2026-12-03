@@ -783,9 +783,11 @@ void addGgufExperts(metal::CommandGraph &graph, const MoeBuffers &buffers,
         ggufTileMajor ? metal::DispatchSize{tiles, intermediate / GGUF_TILE_COLUMNS, 1}
                       : metal::DispatchSize{intermediate / GGUF_TILE_COLUMNS, tiles, 1};
     const metal::DispatchSize threads{GGUF_STAGED_THREADS, 1, 1};
-    const std::string kernel =
+    const std::string kernel = specializedGgufKernel<4>(
         std::string(kMoeExpertGgufM) + std::to_string(plan.tileRows()) +
-        (indirect ? "_gu_i" : "_gu");
+            (indirect ? "_gu_i" : "_gu"),
+        {weights.gate.routed.formatId, gateShared.formatId,
+         weights.up.routed.formatId, upShared.formatId});
     if (indirect) {
       // The constant payload stays at index 16; the source rows and grouped
       // routes trail it at indices 17 and 18 (the `_gu_i` signature).

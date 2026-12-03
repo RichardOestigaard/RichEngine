@@ -4,6 +4,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <limits>
 #include <stdexcept>
@@ -25,7 +26,13 @@ void readWeightBytes(int fd, uint64_t offset, std::span<uint8_t> bytes) {
       offset > uint64_t(std::numeric_limits<off_t>::max()) - bytes.size())
     throw std::overflow_error("weight read offset overflow");
   while (!bytes.empty()) {
-    const ssize_t count = pread(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
+    // Darwin rejects single reads larger than INT32_MAX with EINVAL, which
+    // multi-GiB whole-tensor spans (dense MTP expert slabs) would otherwise
+    // hit. The partial-read loop already composes smaller reads exactly.
+    constexpr uint64_t kMaximumSingleRead = uint64_t{1} << 30;
+    const size_t request = static_cast<size_t>(
+        std::min<uint64_t>(bytes.size(), kMaximumSingleRead));
+    const ssize_t count = pread(fd, bytes.data(), request, static_cast<off_t>(offset));
     if (count < 0 && errno == EINTR) continue;
     if (count < 0) throw std::system_error(errno, std::generic_category(), "read weight bytes");
     if (!count) throw std::runtime_error("truncated weight file");

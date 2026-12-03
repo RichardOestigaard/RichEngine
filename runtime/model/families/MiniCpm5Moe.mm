@@ -26,7 +26,7 @@ void validateSourceConfig(id textObj, const ModelDescriptor &descriptor) {
       {"hidden_size", layout.hiddenSize},
       {"num_hidden_layers", layout.layers},
       {"vocab_size", layout.vocabularySize},
-      {"max_position_embeddings", layout.maximumContextTokens},
+      {"max_position_embeddings", 524288}, // the trained window; serving caps at 256K
       {"num_attention_heads", layout.attentionQueryHeads},
       {"num_key_value_heads", layout.attentionKvHeads},
       {"head_dim", layout.attentionHeadDimension},
@@ -68,11 +68,14 @@ void validateConfiguration(const SafetensorsCheckpoint &source,
       {"num_experts_per_tok", layout.expertsPerToken},
       {"first_k_dense_replace", layout.denseLayers},
       {"use_gated_attention", 1},
-      {"routed_scaling_factor", layout.moeRoutedScale},
+      // The JSON config carries doubles; layout fields are float32, whose
+      // roundtrip (3.66F != 3.66) an exact comparison rejects. Validate
+      // against the config's own double values.
+      {"routed_scaling_factor", 3.66},
       {"rms_norm_eps", 1e-6},
-      {"rope_theta", layout.rotaryTheta},
+      {"rope_theta", 5e6},
       {"tie_word_embeddings", 0},
-      {"max_position_embeddings", layout.maximumContextTokens}};
+      {"max_position_embeddings", 524288}}; // the source context; the engine caps at 256K
   for (const auto &[key, value] : fields)
     source.requireConfigNumber(key, value);
   source.requireConfigNumberOrAbsent("attention_bias", 0);

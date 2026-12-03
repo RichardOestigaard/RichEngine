@@ -1345,6 +1345,26 @@ Runtime::decodeAsync(const BatchPlan &plan,
       lanes[lane].proposals = clipped;
     }
   }
+  // The terminal prefill anchor row is independent of the verify shape.
+  // Encode it before either branch so a tree first decode cannot strand or
+  // mis-token the chain's terminal MTP input. It must also precede the
+  // draft pass below: the anchor feed writes the lane's hmtp stash and the
+  // attached T1 head chain then fills the per-state-lane T1 slot, so the
+  // FIRST decode cycle's row-1 proposal and conditioner input are valid
+  // instead of the zero-initialized slots every later cycle already has
+  // from the previous commit pass. Non-qwen4 targets no-op here.
+  {
+    std::array<uint32_t, kLaneCount> stateLanes{};
+    std::array<uint32_t, kLaneCount> anchorTokens{};
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      stateLanes[lane] = entries[lane]->stateLane;
+      anchorTokens[lane] = *entries[lane]->pendingToken;
+    }
+    impl_->targetModel.addDmtpPrefillAnchors(
+        commandGraph, std::span(stateLanes).first(width),
+        std::span(anchorTokens).first(width), tree,
+        impl_->decodeArena->linearScratch());
+  }
   commandGraph.setEncodePhase(metal::EncodePhase::Draft);
   if (!predrafted && !draftBypassed && !spanSkipDraft) {
     impl_->encodeDmtpDraftInput(commandGraph, entries, width);
@@ -1475,20 +1495,6 @@ Runtime::decodeAsync(const BatchPlan &plan,
               !chainPolicy.penalties.active()
           ? 8
           : verifyStride;
-  // The terminal prefill anchor row is independent of the verify shape.
-  // Encode it before either branch so a tree first decode cannot strand or
-  // mis-token the chain's terminal MTP input. Non-qwen4 targets no-op here.
-  {
-    std::array<uint32_t, kLaneCount> stateLanes{};
-    std::array<uint32_t, kLaneCount> anchorTokens{};
-    for (uint32_t lane = 0; lane < width; ++lane) {
-      stateLanes[lane] = entries[lane]->stateLane;
-      anchorTokens[lane] = *entries[lane]->pendingToken;
-    }
-    impl_->targetModel.addDmtpPrefillAnchors(
-        commandGraph, std::span(stateLanes).first(width),
-        std::span(anchorTokens).first(width), tree);
-  }
   if (tree) {
     // A comb's tables are host-written and nothing like the predraft's
     // assumed inputs — drain it before the tree passes write theirs.
@@ -1699,6 +1705,30 @@ Runtime::decodeAsync(const BatchPlan &plan,
               static_cast<unsigned long long>(
                   std::chrono::duration_cast<std::chrono::microseconds>(
                       t2.time_since_epoch()).count()));
+    }
+    // Measurement-only DMTP precision telemetry: with the dense shadow
+    // active (RICHENGINE_DMTP_COMPARE_DENSE), the commit pass that just
+    // completed wrote both the production T1 and the dense-reference T1 for
+    // the NEXT cycle. Both buffers are CPU-visible shared memory and this
+    // command's GPU work is complete here, so the reads are synchronized.
+    // Offline analysis realigns each logged pair with the following cycle's
+    // acceptance within the same request.
+    {
+      const metal::MetalBuffer t1 = impl->targetModel.dmtpT1Tokens();
+      const metal::MetalBuffer denseT1 = impl->targetModel.dmtpCompareT1Tokens();
+      if (t1 && denseT1 && t1.contents() && denseT1.contents()) {
+        const auto *production = static_cast<const uint32_t *>(t1.contents());
+        const auto *shadow = static_cast<const uint32_t *>(denseT1.contents());
+        for (uint32_t lane = 0; lane < items.size(); ++lane) {
+          const Impl::Request &entry = impl->request(items[lane].requestId);
+          const uint32_t stateLane = entry.stateLane;
+          if (uint64_t{stateLane} * sizeof(uint32_t) >= t1.sizeBytes() ||
+              uint64_t{stateLane} * sizeof(uint32_t) >= denseT1.sizeBytes())
+            continue;
+          fprintf(stderr, "dmtp-t1cmp lane=%u q4=%u dense=%u\n", stateLane,
+                  production[stateLane], shadow[stateLane]);
+        }
+      }
     }
     return result;
   };

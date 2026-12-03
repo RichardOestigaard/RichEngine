@@ -735,6 +735,13 @@ kernel void mtp_router_select(device const float *logits [[buffer(0)]],
 
 inline uint mtp_expert_slot(device const uint *expertIds, uint slots,
                             uint expert, device uint *status) {
+  // slots == 0 is the full-resident dense ablation contract: every one of
+  // the 512 checkpoint experts is resident in checkpoint-id order, so the
+  // slot is the routed expert id itself and no lookup scan or status
+  // failure can occur. The small proof unions pass their real slot count
+  // and scan the id table as before.
+  if (!slots)
+    return expert;
   for (uint slot = 0; slot < slots; ++slot)
     if (expertIds[slot] == expert)
       return slot;
@@ -1147,7 +1154,7 @@ kernel void dmtp_argmax_t1_reduce(device const float *values [[buffer(0)]],
 kernel void dmtp_scatter_t1_input(device const uint *t1 [[buffer(0)]],
                                   device uint *draftInput [[buffer(1)]],
                                   constant DmtpDraftInputParams &p [[buffer(2)]],
-                                  uint lane [[thread_position_in_grid]]) {
+                                  uint lane [[threadgroup_position_in_grid]]) {
   if (lane >= p.lanes || p.queryRows < 2)
     return;
   draftInput[ulong(lane) * p.queryRows + 1u] = t1[p.stateLanes[lane]];

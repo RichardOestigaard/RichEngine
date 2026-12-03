@@ -891,10 +891,12 @@ public:
   void addDmtpPrefillAnchors(metal::CommandGraph &graph,
                              std::span<const uint32_t> stateLanes,
                              std::span<const uint32_t> anchorTokens,
-                             bool tree) const;
+                             bool tree,
+                             ops::LinearScratch linearScratch) const;
   [[nodiscard]] bool dmtpActive() const;
   [[nodiscard]] metal::MetalBuffer dmtpT1Tokens() const;
   [[nodiscard]] metal::MetalBuffer dmtpHmtpStash() const;
+  [[nodiscard]] metal::MetalBuffer dmtpCompareT1Tokens() const;
   void addDmtpCommit(metal::CommandGraph &graph, metal::MetalBuffer outputTokens,
                      metal::MetalBuffer retainedCounts, uint32_t lanes,
                      uint32_t outputStride,

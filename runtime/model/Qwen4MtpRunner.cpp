@@ -502,6 +502,40 @@ void loadDenseProofExperts(metal::MetalBackend &backend,
   output.slots = slots;
 }
 
+// Full dense ablation load: every checkpoint expert resident as verbatim
+// BF16 checkpoint rows in checkpoint-id order. The tensors are contiguous
+// expert-major in the safetensors image, so each is one whole-tensor read
+// into the resident buffer — 3.36 GiB gate/up plus 1.68 GiB down. This is
+// the reference-precision expert execution form; it exists to measure what
+// the affine Q4 slabs cost T1 quality, not as a production weight format.
+void loadFullDenseExperts(metal::MetalBackend &backend,
+                          const Qwen4MtpCheckpoint &checkpoint,
+                          Qwen4MtpDenseProofExperts &output) {
+  const Qwen4MtpTensor &gateUpTensor =
+      checkpoint.require("mtp.layers.0.mlp.experts.gate_up_proj");
+  const Qwen4MtpTensor &downTensor =
+      checkpoint.require("mtp.layers.0.mlp.experts.down_proj");
+  output.gateUp = backend.allocateBuffer(gateUpTensor.bytes, metal::BufferStorage::Shared,
+                                         "mtp-dense-experts-gateup");
+  output.down = backend.allocateBuffer(downTensor.bytes, metal::BufferStorage::Shared,
+                                       "mtp-dense-experts-down");
+  output.ids = backend.allocateBuffer(uint64_t{G::experts} * sizeof(uint32_t),
+                                      metal::BufferStorage::Shared,
+                                      "mtp-dense-expert-ids");
+  if (!output.gateUp.contents() || !output.down.contents() || !output.ids.contents())
+    throw std::runtime_error("full dense MTP expert buffers are not CPU-visible");
+  checkpoint.readTensor("mtp.layers.0.mlp.experts.gate_up_proj",
+                        {static_cast<uint8_t *>(output.gateUp.contents()),
+                         gateUpTensor.bytes});
+  checkpoint.readTensor("mtp.layers.0.mlp.experts.down_proj",
+                        {static_cast<uint8_t *>(output.down.contents()),
+                         downTensor.bytes});
+  auto *ids = static_cast<uint32_t *>(output.ids.contents());
+  for (uint32_t expert = 0; expert < G::experts; ++expert) ids[expert] = expert;
+  output.slots = G::experts;
+  output.identityIds = true;
+}
+
 [[nodiscard]] Qwen4MtpHyperWeights readHyper(metal::MetalBackend &backend,
                                              const Qwen4MtpCheckpoint &checkpoint,
                                              std::string_view prefix,
@@ -751,6 +785,15 @@ Qwen4MtpWeights loadQwen4MtpWeights(metal::MetalBackend &backend,
   weights.moe.sharedDown = bf16Projection(backend, checkpoint, "mtp.layers.0.mlp.shared_expert.down_proj.weight",
                                           G::hiddenSize, G::expertIntermediateSize, "mtp-shared-down");
 
+  if (config.fullDenseExperts) {
+    // Ablation form: dense BF16 experts replace the Q4 slabs entirely. The
+    // expert cache is neither read nor written and the small proof-union
+    // list is ignored — the resident set is every expert in identity order.
+    loadFullDenseExperts(backend, checkpoint, weights.moe.denseProof);
+    weights.routedExpertPackedBytes = 0;
+    weights.totalPackedBytes = 0;
+    return weights;
+  }
   if (config.loadQuantizedExperts) {
     const std::filesystem::path cachePath = config.expertCachePath.empty()
                                                 ? std::filesystem::path(checkpoint.path().string() + ".q4experts")
@@ -1242,12 +1285,18 @@ void Qwen4MtpRunner::encodeForward(metal::CommandGraph &graph,
             forwardParams(tokens, G::experts, G::experts),
             {tokens, 1, 1}, {32, 1, 1});
   if (denseExperts) {
+    // The full-resident ablation form passes slots=0 to the kernels: the
+    // routed expert id is then the slab slot itself and the id-table scan
+    // (up to 512 serial cached loads per thread) disappears. Small proof
+    // unions pass their real slot count and keep the exact lookup.
+    const uint32_t kernelSlots =
+        weights_.moe.denseProof.identityIds ? 0 : weights_.moe.denseProof.slots;
     addElementwise(graph, "mtp_expert_gateup",
                    {debug.postMlpHcInput, weights_.moe.denseProof.gateUp,
                     weights_.moe.denseProof.ids, debug.moeSelectedExperts,
                     scratch[kExpertActivated], forwardScratch_[kProofStatus]},
                    forwardParams(tokens, G::hiddenSize, G::expertIntermediateSize,
-                                 weights_.moe.denseProof.slots),
+                                 kernelSlots),
                    uint64_t{tokens} * G::expertsPerToken * G::expertIntermediateSize);
     addElementwise(graph, "mtp_expert_down",
                    {scratch[kExpertActivated], weights_.moe.denseProof.down,
@@ -1255,7 +1304,7 @@ void Qwen4MtpRunner::encodeForward(metal::CommandGraph &graph,
                     debug.moeSelectedWeights, debug.moeRoutedOutput,
                     forwardScratch_[kProofStatus]},
                    forwardParams(tokens, G::expertIntermediateSize, G::hiddenSize,
-                                 weights_.moe.denseProof.slots),
+                                 kernelSlots),
                    uint64_t{tokens} * G::hiddenSize);
   } else {
     if (weights_.moe.expertGate.expertStrideBytes > std::numeric_limits<uint32_t>::max() ||

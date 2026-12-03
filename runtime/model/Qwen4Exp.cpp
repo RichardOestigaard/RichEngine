@@ -3441,6 +3441,21 @@ struct Qwen4DmtpExecution final {
   metal::MetalBuffer t1Logits;        // fp32 compact vocabulary rows
   metal::MetalBuffer t1PartialValues; // fp32 [rows][32 argmax parts]
   metal::MetalBuffer t1PartialIndices;// uint32 [rows][32 argmax parts]
+  // Measurement-only dense-expert shadow (RICHENGINE_DMTP_COMPARE_DENSE):
+  // a second full runner owning the dense BF16 expert form plus its own
+  // runtime state, fed exactly the same prefill/commit rows as the
+  // production runner. Its T1 rows land in compareT1Tokens so the host can
+  // log how often the affine-Q4 production path and the dense reference
+  // path disagree on the native-MTP proposal for identical inputs. Never
+  // consumed by the draft; purely diagnostic.
+  std::unique_ptr<Qwen4MtpRunner> compareRunner;
+  std::optional<Qwen4MtpRuntimeState> compareState;
+  metal::MetalBuffer compareHmtpStash;
+  metal::MetalBuffer compareT1Tokens;
+  metal::MetalBuffer compareT1Input;
+  metal::MetalBuffer compareT1Logits;
+  metal::MetalBuffer compareT1PartialValues;
+  metal::MetalBuffer compareT1PartialIndices;
   std::array<bool, ExecutionLimits::maximumBatchWidth> prefillActive{};
   std::array<bool, ExecutionLimits::maximumBatchWidth> pendingAnchor{};
   std::array<uint32_t, ExecutionLimits::maximumBatchWidth> pendingAnchorPosition{};
@@ -3574,14 +3589,20 @@ public:
       std::error_code error;
       if (!std::filesystem::exists(checkpointFile, error))
         throw std::runtime_error("RICHENGINE_DMTP_CHECKPOINT does not exist");
-      if (!std::filesystem::exists(expertCache, error))
+      // Measurement-only ablation: RICHENGINE_DMTP_DENSE_EXPERTS swaps the
+      // 1.5 GiB affine-Q4 expert slabs for the full 5 GiB dense BF16
+      // checkpoint experts. Everything else in the commit pass is unchanged,
+      // so A/B acceptance differences isolate the Q4 approximation.
+      const bool denseExperts = std::getenv("RICHENGINE_DMTP_DENSE_EXPERTS") != nullptr;
+      if (!denseExperts && !std::filesystem::exists(expertCache, error))
         throw std::runtime_error(
             "DMTP requires an existing q4expert cache; serve-time cache construction is disabled");
       Qwen4MtpCheckpoint checkpoint(checkpointFile);
       Qwen4MtpConfig config;
       config.lanes = ExecutionLimits::maximumBatchWidth;
       config.expertCachePath = expertCache;
-      config.loadQuantizedExperts = true;
+      config.loadQuantizedExperts = !denseExperts;
+      config.fullDenseExperts = denseExperts;
       Qwen4MtpWeights weights = loadQwen4MtpWeights(model_.backend_, checkpoint, config);
       execution->runner = std::make_unique<Qwen4MtpRunner>(
           model_.backend_, std::move(weights), config);
@@ -3622,6 +3643,48 @@ public:
       execution->t1PartialIndices = model_.backend_.allocateBuffer(
           uint64_t{t1Rows} * 32 * sizeof(uint32_t),
           metal::BufferStorage::Shared, "dmtp-t1-partial-indices");
+      // Measurement-only dense shadow: RICHENGINE_DMTP_COMPARE_DENSE loads a
+      // second full runner with dense BF16 experts and mirrors every feed and
+      // commit into it. It exists to measure how often the production expert
+      // precision flips the native T1 argmax on identical live inputs. It is
+      // skipped when production itself already runs dense experts (nothing to
+      // compare) and never affects drafting or acceptance.
+      if (!denseExperts && std::getenv("RICHENGINE_DMTP_COMPARE_DENSE")) {
+        Qwen4MtpCheckpoint compareCheckpoint(checkpointFile);
+        Qwen4MtpConfig compareConfig;
+        compareConfig.lanes = ExecutionLimits::maximumBatchWidth;
+        compareConfig.expertCachePath = expertCache;
+        compareConfig.loadQuantizedExperts = false;
+        compareConfig.fullDenseExperts = true;
+        Qwen4MtpWeights compareWeights =
+            loadQwen4MtpWeights(model_.backend_, compareCheckpoint, compareConfig);
+        execution->compareRunner = std::make_unique<Qwen4MtpRunner>(
+            model_.backend_, std::move(compareWeights), compareConfig);
+        execution->compareState = makeQwen4MtpRuntimeState(
+            model_.backend_, ExecutionLimits::maximumBatchWidth,
+            RICHENGINE_MTP_PROOF_MAX_CONTEXT, Qwen4MtpGeometry::verifyRows);
+        execution->compareHmtpStash = model_.backend_.allocateBuffer(
+            uint64_t{ExecutionLimits::maximumBatchWidth} *
+                Qwen4MtpGeometry::hiddenSize * sizeof(float),
+            metal::BufferStorage::Shared, "dmtp-compare-hmtp-stash");
+        execution->compareT1Tokens = model_.backend_.allocateBuffer(
+            uint64_t{ExecutionLimits::maximumBatchWidth} * sizeof(uint32_t),
+            metal::BufferStorage::Shared, "dmtp-compare-t1-tokens");
+        execution->compareT1Input = model_.backend_.allocateBuffer(
+            uint64_t{t1Rows} * Qwen4MtpGeometry::hiddenSize * sizeof(uint16_t),
+            metal::BufferStorage::Shared, "dmtp-compare-t1-input");
+        execution->compareT1Logits = model_.backend_.allocateBuffer(
+            uint64_t{t1Rows} * model_.geometry_.paddedVocabularySize * sizeof(float),
+            metal::BufferStorage::Shared, "dmtp-compare-t1-logits");
+        execution->compareT1PartialValues = model_.backend_.allocateBuffer(
+            uint64_t{t1Rows} * 32 * sizeof(float),
+            metal::BufferStorage::Shared, "dmtp-compare-t1-values");
+        execution->compareT1PartialIndices = model_.backend_.allocateBuffer(
+            uint64_t{t1Rows} * 32 * sizeof(uint32_t),
+            metal::BufferStorage::Shared, "dmtp-compare-t1-indices");
+        if (void *contents = execution->compareT1Tokens.contents())
+          std::memset(contents, 0, execution->compareT1Tokens.sizeBytes());
+      }
       dmtpExecution_ = std::move(execution);
     }
     return dmtpExecution_ && dmtpExecution_->runner ? dmtpExecution_.get() : nullptr;
@@ -3758,12 +3821,86 @@ public:
       feed.stateLane = fragment.stateLane;
       feed.logicalStart = fragment.logicalStart;
       execution->runner->encodeFeedRows(step.graph, runtime, feed);
+      // Dense shadow mirror: identical rows, independent runtime state. The
+      // shadow never writes the production hmtp stash.
+      if (execution->compareRunner) {
+        Qwen4MtpFeedInputs shadow = feed;
+        shadow.hmtpStash = execution->compareHmtpStash;
+        execution->compareRunner->encodeFeedRows(step.graph, *execution->compareState, shadow);
+      }
     }
+  }
+
+  // The shared T1 head chain: gather the per-state-lane hmtp rows into the
+  // compact head tile, run the target's shared quantized vocabulary
+  // projection, argmax the fp32 logits in parallel partial passes and
+  // scatter the winner into the persistent per-state-lane T1 slot the draft
+  // consumes. Identical for the commit pass (hmtp gathered at retained-1)
+  // and the terminal prefill anchor (hmtp of the first generated token's
+  // row): both stash rows are the MTP hidden after consuming the next
+  // cycle's anchor token, so both head passes predict the anchor's
+  // successor — exactly what row 1 of that cycle's draft input must be.
+  // `shadow` selects the measurement-only dense-compare buffer set
+  // (RICHENGINE_DMTP_COMPARE_DENSE); nothing production reads those slots.
+  void encodeDmtpT1Head(metal::CommandGraph &graph,
+                        Qwen4DmtpExecution *execution,
+                        std::span<const uint32_t> stateLanes,
+                        const ops::LinearScratch &linearScratch,
+                        bool shadow) const {
+    const uint32_t lanes = static_cast<uint32_t>(stateLanes.size());
+    if (!lanes) return;
+    constexpr uint32_t hidden = Qwen4MtpGeometry::hiddenSize;
+    const ops::Projection &head = model_.vocabularyProjection();
+    const ops::Linear &linear = model_.operators_.linear();
+    // Every production decode GEMM tile is an eight-row activation tile. T1
+    // needs only one row per lane, but the head contract requires the full
+    // lane stride; the gather zero-fills slots 1..7 and argmax reads slot 0.
+    constexpr uint32_t t1ActivationRows = 8;
+    const ops::LinearPlan headPlan = linear.decodePlan(
+        head, lanes, ops::LinearEpilogue::None, nullptr, t1ActivationRows);
+    if (headPlan.storageRows() > ops::kMaximumDecodeTileRows)
+      throw std::runtime_error("DMTP T1 head tile exceeds its scratch rows");
+    const metal::MetalBuffer stash =
+        shadow ? execution->compareHmtpStash : dmtpCapture_->hmtpStash;
+    const metal::MetalBuffer input =
+        shadow ? execution->compareT1Input : execution->t1Input;
+    const metal::MetalBuffer logits =
+        shadow ? execution->compareT1Logits : execution->t1Logits;
+    const metal::MetalBuffer partialValues =
+        shadow ? execution->compareT1PartialValues : execution->t1PartialValues;
+    const metal::MetalBuffer partialIndices =
+        shadow ? execution->compareT1PartialIndices : execution->t1PartialIndices;
+    const metal::MetalBuffer tokens =
+        shadow ? execution->compareT1Tokens : dmtpCapture_->t1Tokens;
+    DmtpT1GatherParams gather{};
+    gather.rows = headPlan.storageRows();
+    gather.lanes = lanes;
+    gather.hidden = hidden;
+    gather.rowStride = t1ActivationRows;
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      gather.stateLanes[lane] = stateLanes[lane];
+    const uint64_t gatherElements = uint64_t{gather.rows} * hidden;
+    graph.add("dmtp_gather_hmtp_t1", {stash, input}, gather,
+              {(gatherElements + 255) / 256, 1, 1}, {256, 1, 1});
+    linear.add(graph, {.input = input, .output = logits, .scratch = linearScratch},
+               head, headPlan);
+    DmtpT1ArgmaxParams argmax{};
+    argmax.lanes = lanes;
+    argmax.vocabulary = model_.geometry_.vocabularySize;
+    argmax.stride = head.outputSize;
+    argmax.rowStride = t1ActivationRows;
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      argmax.stateLanes[lane] = stateLanes[lane];
+    graph.add("dmtp_argmax_t1_partial", {logits, partialValues, partialIndices},
+              argmax, {lanes, 32, 1}, {256, 1, 1});
+    graph.add("dmtp_argmax_t1_reduce", {partialValues, partialIndices, tokens},
+              argmax, {lanes, 1, 1}, {32, 1, 1});
   }
 
   void encodeDmtpPrefillAnchors(
       metal::CommandGraph &graph, std::span<const uint32_t> stateLanes,
-      std::span<const uint32_t> anchorTokens, bool tree) const override {
+      std::span<const uint32_t> anchorTokens, bool tree,
+      ops::LinearScratch linearScratch) const override {
     Qwen4DmtpExecution *execution = ensureDmtpExecution();
     if (!execution) return;
     if (tree)
@@ -3782,13 +3919,15 @@ public:
     const uint32_t lanes = static_cast<uint32_t>(stateLanes.size());
     // Finish each lane's prefill chain exactly once: the terminal prompt
     // residual carry pairs with the first generated anchor token. This row
-    // also produces the prefill hmtp stash consumed by the first T1 in a
-    // later slice.
+    // also produces the prefill hmtp stash the first decode cycle's T1
+    // production below reads.
+    std::vector<uint32_t> fedStateLanes;
     for (uint32_t lane = 0; lane < lanes; ++lane) {
       const uint32_t stateLane = stateLanes[lane];
       if (stateLane >= ExecutionLimits::maximumBatchWidth ||
           !execution->pendingAnchor[stateLane])
         continue;
+      fedStateLanes.push_back(stateLane);
       pairTokens[lane] = anchorTokens[lane];
       pairPositions[lane] =
           static_cast<int32_t>(execution->pendingAnchorPosition[stateLane]);
@@ -3817,9 +3956,29 @@ public:
           static_cast<uint32_t>(execution->pendingAnchorOrdinal[stateLane]);
       feed.writeHmtp = true;
       execution->runner->encodeFeedRows(graph, runtime, feed);
+      if (execution->compareRunner) {
+        Qwen4MtpFeedInputs shadow = feed;
+        shadow.hmtpStash = execution->compareHmtpStash;
+        execution->compareRunner->encodeFeedRows(graph, *execution->compareState, shadow);
+      }
       execution->pendingAnchor[stateLane] = false;
     }
 
+    // First-cycle T1: the anchor rows above are the MTP inputs whose token
+    // is the first generated anchor and whose hmtp is the hidden after
+    // consuming it — the same timing relationship the commit pass's
+    // retained-1 gather has to the next cycle's anchor. Producing T1 here,
+    // before this command's draft pass is encoded after it, gives the first
+    // decode cycle a valid row-1 proposal instead of the zero-initialized
+    // slot every later cycle already receives from the previous commit.
+    // Only anchor-fed lanes participate: a mid-chain lane's stash holds the
+    // hmtp its own next commit pass still needs to re-read, and rewriting
+    // its T1 here would be redundant at best.
+    if (!fedStateLanes.empty()) {
+      encodeDmtpT1Head(graph, execution, fedStateLanes, linearScratch, false);
+      if (execution->compareRunner)
+        encodeDmtpT1Head(graph, execution, fedStateLanes, linearScratch, true);
+    }
   }
 
   [[nodiscard]] bool dmtpActive() const override {
@@ -3833,6 +3992,12 @@ public:
 
   [[nodiscard]] metal::MetalBuffer dmtpHmtpStash() const override {
     return dmtpCapture_ ? dmtpCapture_->hmtpStash : metal::MetalBuffer{};
+  }
+
+  [[nodiscard]] metal::MetalBuffer dmtpCompareT1Tokens() const override {
+    Qwen4DmtpExecution *execution = dmtpExecution_.get();
+    return execution && execution->compareRunner ? execution->compareT1Tokens
+                                                 : metal::MetalBuffer{};
   }
 
   void encodeDmtpCommit(
@@ -3878,47 +4043,23 @@ public:
     // commit pass just gathered at retained-1. Its fp32 logits are argmaxed
     // in parallel partial passes whose pairwise exact ordering scatters the
     // winner into the persistent per-state-lane T1 slot the draft consumes.
-    const ops::Projection &head = model_.vocabularyProjection();
-    const ops::Linear &linear = model_.operators_.linear();
-    // Every production decode GEMM tile is an eight-row activation tile. T1
-    // needs only one row per lane, but the head contract requires the full
-    // lane stride; the gather zero-fills slots 1..7 and argmax reads slot 0.
-    constexpr uint32_t t1ActivationRows = 8;
-    const ops::LinearPlan headPlan = linear.decodePlan(
-        head, lanes, ops::LinearEpilogue::None, nullptr, t1ActivationRows);
-    if (headPlan.storageRows() > ops::kMaximumDecodeTileRows)
-      throw std::runtime_error("DMTP T1 head tile exceeds its scratch rows");
-    DmtpT1GatherParams gather{};
-    gather.rows = headPlan.storageRows();
-    gather.lanes = lanes;
-    gather.hidden = hidden;
-    gather.rowStride = t1ActivationRows;
-    for (uint32_t lane = 0; lane < lanes; ++lane)
-      gather.stateLanes[lane] = stateLanes[lane];
-    const uint64_t gatherElements = uint64_t{gather.rows} * hidden;
-    graph.add("dmtp_gather_hmtp_t1",
-              {dmtpCapture_->hmtpStash, execution->t1Input}, gather,
-              {(gatherElements + 255) / 256, 1, 1}, {256, 1, 1});
-    linear.add(graph,
-               {.input = execution->t1Input,
-                .output = execution->t1Logits,
-                .scratch = linearScratch},
-               head, headPlan);
-    DmtpT1ArgmaxParams argmax{};
-    argmax.lanes = lanes;
-    argmax.vocabulary = model_.geometry_.vocabularySize;
-    argmax.stride = head.outputSize;
-    argmax.rowStride = t1ActivationRows;
-    for (uint32_t lane = 0; lane < lanes; ++lane)
-      argmax.stateLanes[lane] = stateLanes[lane];
-    graph.add("dmtp_argmax_t1_partial",
-              {execution->t1Logits, execution->t1PartialValues,
-               execution->t1PartialIndices},
-              argmax, {lanes, 32, 1}, {256, 1, 1});
-    graph.add("dmtp_argmax_t1_reduce",
-              {execution->t1PartialValues, execution->t1PartialIndices,
-               dmtpCapture_->t1Tokens},
-              argmax, {lanes, 1, 1}, {32, 1, 1});
+    encodeDmtpT1Head(graph, execution, stateLanes, linearScratch, false);
+
+    // Measurement-only dense shadow (RICHENGINE_DMTP_COMPARE_DENSE): the
+    // same commit rows and retained counts through the dense-expert runner,
+    // then the same gather/head/argmax T1 production into compareT1Tokens.
+    // Nothing in the draft or the acceptance path reads the shadow outputs;
+    // the host logs the per-cycle agreement offline. The shadow chain is
+    // encoded strictly after the production chain in the same command, so
+    // the shared linear scratch is reused with the same ordering discipline
+    // the production pass already relies on.
+    if (execution->compareRunner) {
+      Qwen4MtpCommitInputs shadowCommit = commit;
+      shadowCommit.hmtpStash = execution->compareHmtpStash;
+      execution->compareRunner->encodeCommitPass(graph, *execution->compareState,
+                                                 shadowCommit);
+      encodeDmtpT1Head(graph, execution, stateLanes, linearScratch, true);
+    }
   }
 
   // The chunk's PLE row ids, computed on the CPU by the packed prefill's

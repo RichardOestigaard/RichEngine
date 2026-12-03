@@ -395,6 +395,12 @@ id<MTLComputePipelineState> MetalBackend::Impl::newPipeline(std::string_view nam
                 "missing Metal function: " + std::string(name));
         }
         NSError *error = nil;
+        static FILE *logFile = getenv("RICHENGINE_PIPELINE_LOG")
+            ? fopen(getenv("RICHENGINE_PIPELINE_LOG"), "a") : nullptr;
+        if (logFile) {
+            fprintf(logFile, "pipeline-compile-begin %.*s\n", (int)name.size(), name.data());
+            fflush(logFile);
+        }
         const uint32_t coopThreads = cooperativeTensorThreads(name);
         const bool simdMultiple = usesSimdMultipleThreads(name);
         id<MTLComputePipelineState> result = nil;
@@ -415,6 +421,10 @@ id<MTLComputePipelineState> MetalBackend::Impl::newPipeline(std::string_view nam
         } else {
             result =
                 [device newComputePipelineStateWithFunction:function error:&error];
+        }
+        if (logFile) {
+            fprintf(logFile, "pipeline-compile-end %.*s\n", (int)name.size(), name.data());
+            fflush(logFile);
         }
         if (!result) {
             throw MetalBackendError(

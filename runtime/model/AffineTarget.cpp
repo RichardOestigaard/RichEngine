@@ -48,7 +48,7 @@ void projection(Image &image, std::initializer_list<std::pair<std::string, uint3
         part.fields.push_back(
             {name + (field == 0 ? ".weight" : field == 1 ? ".scales" : ".biases"),
              field == 0 ? std::vector<std::string>{"U32"}
-                        : std::vector<std::string>{"BF16", "F16"},
+                        : std::vector<std::string>{"BF16", "F16", "F32"},
              std::move(shape)});
       }
     } else if (spec) {
@@ -58,11 +58,12 @@ void projection(Image &image, std::initializer_list<std::pair<std::string, uint3
         std::vector<uint64_t> shape{count,
                                     field ? columns / spec->groupSize : columns * spec->bits / 32};
         if (experts > 1) shape.insert(shape.begin(), experts);
-        // oQ sources may store the meta as F16; the affine path is BF16.
+        // oQ sources may store the meta as F16 or F32; the affine path
+        // is BF16. The writer narrows F32 to the BF16 it stages.
         part.fields.push_back(
             {name + (field == 0 ? ".weight" : field == 1 ? ".scales" : ".biases"),
              field == 0   ? std::vector<std::string>{"U32"}
-             : oq         ? std::vector<std::string>{"BF16", "F16"}
+             : oq         ? std::vector<std::string>{"BF16", "F16", "F32"}
                           : std::vector<std::string>{"BF16"},
              std::move(shape)});
       }
@@ -116,8 +117,8 @@ void embeddingSection(Image &image, const std::string &prefix, uint32_t rows, ui
     part.bits = spec->bits;
     part.groupSize = spec->groupSize;
     part.fields.push_back({prefix + ".weight", {"U32"}, {rows, columns * spec->bits / 32}});
-    part.fields.push_back({prefix + ".scales", {"BF16", "F16"}, {rows, columns / spec->groupSize}});
-    part.fields.push_back({prefix + ".biases", {"BF16", "F16"}, {rows, columns / spec->groupSize}});
+    part.fields.push_back({prefix + ".scales", {"BF16", "F16", "F32"}, {rows, columns / spec->groupSize}});
+    part.fields.push_back({prefix + ".biases", {"BF16", "F16", "F32"}, {rows, columns / spec->groupSize}});
   } else {
     part.unquantized = true;
     part.fields.push_back({prefix + ".weight", {"BF16", "F16", "F32"}, {rows, columns}});
@@ -154,7 +155,7 @@ void fusedWindow(Image &image, const std::string &name, uint32_t rows, uint32_t 
       part.fields.push_back(
           {name + (field == 0 ? ".weight" : field == 1 ? ".scales" : ".biases"),
            field == 0 ? std::vector<std::string>{"U32"}
-                      : oq ? std::vector<std::string>{"BF16", "F16"}
+                      : oq ? std::vector<std::string>{"BF16", "F16", "F32"}
                            : std::vector<std::string>{"BF16"},
            {experts, stride,
             field ? columns / spec->groupSize : columns * spec->bits / 32}});

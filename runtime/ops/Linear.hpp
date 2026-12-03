@@ -236,6 +236,16 @@ enum class LinearInput : uint8_t {
 [[nodiscard]] constexpr uint64_t tableBytes(uint32_t width, uint64_t rows) noexcept {
   return uint64_t{width} * rows * 2;
 }
+// The staged tile that holds `rows` rows: MPP computes 16-row fragments, so
+// the tile holds 8, 16, 32 or 64 rows.
+[[nodiscard]] constexpr uint32_t stagedTileRows(uint32_t rows) noexcept {
+  return rows <= 8 ? 8 : rows <= 16 ? 16 : rows <= 32 ? 32 : 64;
+}
+// Decode steps wider than the 64-row staged tile run it in row chunks of 64;
+// the storage rows pad to whole 64-row chunks.
+[[nodiscard]] constexpr uint32_t stagedChunkedStorageRows(uint32_t rows) noexcept {
+  return rows <= 64 ? stagedTileRows(rows) : (rows + 63) / 64 * 64;
+}
 [[nodiscard]] uint64_t tableSumsBytes(LinearInput layout, uint32_t width, uint64_t rows) noexcept;
 // Throws unless `scratch` holds the `layout` table a producer writes for `rows`
 // rows of `width` inputs: a table layout, whole lanes of rows and whole

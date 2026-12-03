@@ -464,7 +464,7 @@ class MultiplexedRuntime:
     _liveness_interval_seconds = 10.0
     # Far above any legitimate tick: release passes take <= 0.5 s, pipeline
     # compiles < 1 s.
-    _liveness_timeout_seconds = 30.0
+    _liveness_timeout_seconds = float(__import__('os').environ.get('RICHENGINE_LIVENESS_TIMEOUT', '30.0'))
 
     def __init__(
         self,

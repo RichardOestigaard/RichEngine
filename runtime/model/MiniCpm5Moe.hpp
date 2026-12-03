@@ -24,7 +24,7 @@ namespace richengine::model {
   layout.attentionQueryStride = 2;
   layout.attentionQkNorm = false;
   layout.denseLayers = 1;
-  layout.maximumContextTokens = 524288;
+  layout.maximumContextTokens = kv::kMaximumLogicalTokens; // 262144 of the checkpoint's 524288
   layout.layers = 28;
   layout.hiddenSize = 2048;
   layout.vocabularySize = 130560;

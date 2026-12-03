@@ -830,18 +830,26 @@ DFlashDraftWeights readDraft(metal::MetalBackend &backend, Files &files,
   }
 
   // The full Piggy12 draft checkpoint carries the conditioner tensors beside
-  // the ordinary trunk tensors. Packed production images do not; the small
-  // range-extracted sidecar next to RICHENGINE_DMTP_CHECKPOINT covers that
-  // deployment without re-downloading the full draft trunk.
+  // the ordinary trunk tensors. Their presence is also the backbone marker:
+  // the stock DFlash2 checkpoint has no such tensors. A sidecar may supply
+  // the conditioner for non-DMTP experiments, but live DMTP must not mix it
+  // into the untrained stock backbone — T1 forcing and the shifted selector
+  // are only defined for the retrained backbone.
+  bool backboneConditioner = false;
   if constexpr (std::is_same_v<std::decay_t<Files>, DraftCheckpointLoader>) {
     constexpr std::string_view prefix = "mtp_prefix_conditioner.";
-    loadDmtpConditionerTensors(
+    backboneConditioner = loadDmtpConditionerTensors(
         backend,
         files.findSourceTensor(std::string(prefix) + "linear_fc.weight"),
         files.findSourceTensor(std::string(prefix) + "norm1.weight"),
         files.findSourceTensor(std::string(prefix) + "norm2.weight"), result);
   }
   loadDmtpConditionerSidecar(backend, result);
+  const char *dmtp = std::getenv("RICHENGINE_DMTP");
+  const char *dmtpCheckpoint = std::getenv("RICHENGINE_DMTP_CHECKPOINT");
+  if (dmtp && dmtpCheckpoint && dmtpCheckpoint[0] && !backboneConditioner)
+    throw WeightStoreError(
+        "DMTP requires the retrained Piggy12 draft backbone checkpoint");
 
   result.actualAllocatedBytes = metal::allocationDelta(
       allocationBaseline, backend.memoryStats().allocatedBytes);

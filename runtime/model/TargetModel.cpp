@@ -1350,8 +1350,10 @@ bool TargetModel::addScoreHeadGather(
 
 void TargetModel::addDmtpPrefillAnchors(
     metal::CommandGraph &graph, std::span<const uint32_t> stateLanes,
-    std::span<const uint32_t> anchorTokens, bool tree) const {
-  encoder_->encodeDmtpPrefillAnchors(graph, stateLanes, anchorTokens, tree);
+    std::span<const uint32_t> anchorTokens, bool tree,
+    ops::LinearScratch linearScratch) const {
+  encoder_->encodeDmtpPrefillAnchors(graph, stateLanes, anchorTokens, tree,
+                                     std::move(linearScratch));
 }
 
 bool TargetModel::dmtpActive() const { return encoder_->dmtpActive(); }
@@ -1362,6 +1364,10 @@ metal::MetalBuffer TargetModel::dmtpT1Tokens() const {
 
 metal::MetalBuffer TargetModel::dmtpHmtpStash() const {
   return encoder_->dmtpHmtpStash();
+}
+
+metal::MetalBuffer TargetModel::dmtpCompareT1Tokens() const {
+  return encoder_->dmtpCompareT1Tokens();
 }
 
 void TargetModel::addDmtpCommit(

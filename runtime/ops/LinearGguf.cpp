@@ -27,23 +27,6 @@ namespace {
 // The segments one fused decode dispatch runs.
 constexpr size_t kFusedSegments = std::extent_v<decltype(GgufDecodeFusedParams::cols)>;
 
-// The staged tile that holds `rows` rows: MPP computes 16-row fragments, so
-// the tile holds 8, 16, 32 or 64 rows and a three-lane step runs the 32-row
-// tile over four lanes of storage. A prefill chunk of 33 to 64 rows runs
-// the 64-row height (Linear::ggufBaseline); decode steps wider than 32 rows
-// take the register tile, the 64-row height being a prefill tile.
-constexpr uint32_t stagedTileRows(uint32_t rows) noexcept {
-  return rows <= 8 ? 8 : rows <= 16 ? 16 : rows <= 32 ? 32 : 64;
-}
-
-// Decode steps wider than the 64-row staged tile (a batch width past four
-// times the 16-row verify stride) run it in row chunks of 64 folded into the
-// dispatch's K partitions (kernels/shared/gguf_linear.metal): two weight
-// passes a step where the register tile's `_l9` through `_l16` forms measured
-// several times slower still. The storage rows pad to whole 64-row chunks.
-constexpr uint32_t stagedChunkedStorageRows(uint32_t rows) noexcept {
-  return rows <= 64 ? stagedTileRows(rows) : (rows + 63) / 64 * 64;
-}
 // The row chunks a decode plan of `rows` storage rows folds into its grids.
 constexpr uint32_t stagedRowChunks(uint32_t rows) noexcept {
   return rows <= 64 ? 1 : rows / 64;

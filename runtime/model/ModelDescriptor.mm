@@ -978,10 +978,15 @@ void validateTextConfig(NSDictionary *text, const TargetLayout &target,
                  {{"hidden_size", target.hiddenSize},
                   {"num_hidden_layers", target.layers},
                   {"vocab_size", target.vocabularySize},
-                  {"max_position_embeddings", target.maximumContextTokens},
                   {"num_attention_heads", target.attentionQueryHeads},
                   {"num_key_value_heads", target.attentionKvHeads},
                   {"head_dim", target.attentionHeadDimension}});
+  // The trained context may exceed what the runtime serves: MiniCPM5-MoE
+  // trains 524288 where the KV ceiling is 262144. A smaller source context
+  // than the layout's remains a mismatch.
+  if (requireUnsigned(text, @"max_position_embeddings", "max_position_embeddings") <
+      target.maximumContextTokens)
+    throw std::invalid_argument("max_position_embeddings mismatch: package smaller than runtime context");
   if (source != TargetSource::Mlx) return;
   requireNumbers(text, "text config",
                  {{"linear_num_key_heads", target.gdnKeyHeads},
@@ -1824,7 +1829,7 @@ ModelDescriptor inspectSourceModel(const std::filesystem::path &root) {
   // the record named, as the packed manifest's tokenizer check does.
   if (std::filesystem::exists(root / "tokenizer" / "config.json"))
     validateTokenizer(root, result, type,
-                      type == "maxwell_moe" ? 524288 : 0);
+                      type == "maxwell_moe" || type == "minicpm5_moe" ? 524288 : 0);
   result.sourceIdentity = std::move(sourceIdentity);
   if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
   return result;

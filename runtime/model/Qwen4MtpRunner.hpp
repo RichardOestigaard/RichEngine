@@ -159,6 +159,11 @@ struct Qwen4MtpDenseProofExperts final {
   metal::MetalBuffer down;   // [slots][2560][640] bf16 checkpoint rows
   metal::MetalBuffer ids;    // [slots] uint32 checkpoint expert ids
   uint32_t slots = 0;
+  // True when every checkpoint expert is resident in checkpoint-id order
+  // (the full dense ablation form). The expert kernels then treat the slot
+  // as the routed expert id itself and skip the id-table scan entirely;
+  // `ids` still carries the identity table for introspection.
+  bool identityIds = false;
 };
 
 struct Qwen4MtpMoeWeights final {
@@ -219,6 +224,14 @@ struct Qwen4MtpConfig final {
   // slices. This list is deliberately small (the M2 golden union is exactly
   // 32) and is not a production weight format or routing shortcut.
   std::vector<uint32_t> denseProofExpertIds;
+  // Ablation hook (RICHENGINE_DMTP_DENSE_EXPERTS in production): load all
+  // 512 routed experts as dense BF16 checkpoint rows instead of the affine
+  // Q4 slabs. Roughly 5 GiB resident versus the 1.5 GiB Q4 cache. Routing,
+  // the shared expert and every other stage are unchanged, so A/B outcomes
+  // isolate the Q4 approximation's effect on T1 quality. When enabled the
+  // Q4 slabs are not loaded and the expert cache is neither read nor
+  // written.
+  bool fullDenseExperts = false;
 };
 
 // Loads and validates the checkpoint, converts router/scalar gates to fp32,

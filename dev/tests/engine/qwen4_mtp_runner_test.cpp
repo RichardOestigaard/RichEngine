@@ -1492,6 +1492,30 @@ int main(int argc, char **argv) {
                    "tail ordering and score-ranked multi-block selection PASS\n";
     }
 
+    // Opt-in full-dense ablation validation (RICHENGINE_MTP_TEST_DENSE=1):
+    // the exact same golden continuation oracles must reproduce through the
+    // identity-mapped full-resident dense expert form. This validates both
+    // the whole-tensor dense load and the slots==0 kernel fast path against
+    // fp32 oracle values, at the cost of a one-off ~5 GiB residency.
+    if (std::getenv("RICHENGINE_MTP_TEST_DENSE")) {
+      Qwen4MtpConfig config;
+      config.lanes = 1;
+      config.loadQuantizedExperts = false;
+      config.fullDenseExperts = true;
+      Qwen4MtpWeights weights = loadQwen4MtpWeights(backend, checkpoint, config);
+      require(weights.moe.denseProof.slots == 512 &&
+                  weights.moe.denseProof.identityIds &&
+                  !weights.moe.expertGate.packed,
+              "full dense ablation weight form mismatch");
+      Qwen4MtpRunner runner(backend, std::move(weights), config);
+      Qwen4MtpForwardState denseState = allocateState(backend, 4);
+      if (!runForwardProof(backend, runner, goldens, "", kTokens, 1, 4, 0, denseState))
+        fail("Metal MTP full-dense standalone forward comparison failed");
+      require(runner.forwardProofStatus() == 0,
+              "full-dense forward unexpectedly raised a lookup status");
+      std::cout << "full_dense_experts: identity-mapped 512-expert forward matches oracle PASS\n";
+    }
+
     std::cout << "qwen4-mtp-runner: scaffold + standalone/nonzero/continuation GPU forward ok\n";
     return 0;
   } catch (const std::exception &error) {
