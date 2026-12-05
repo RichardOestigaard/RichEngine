@@ -228,18 +228,24 @@ template <class F> ScopeExit<F> scopeExit(F action) {
       ++counters.ngramHostEvaluations;
     });
     // A NullDraft model (Granite) has no GPU draft: the n-gram predraft is
-    // its only proposer, so the gates below do not veto it. The NO_SPEC
-    // diagnostic is absolute, though: verification must decode anchor-only.
+    // its only proposer, so the scoring gates below do not veto it. The NO_SPEC
+    // diagnostic and the n-gram switch are absolute, though: with no
+    // proposer left the lanes verify anchor-only rather than rows no
+    // proposer wrote.
     const bool nullDraft = draftModel->draftKind() == DraftKind::Null;
-    if (envFlag("RICHENGINE_NO_SPEC") ||
-        (!ngramPredraftEnabled() && !nullDraft))
-      return false;
     ngram_.predraftedTree_ = false;
     ngram_.predraftedTreeNodes_ = RICHENGINE_TREE_VERIFY_NODES;
     ngram_.mixMask_ = 0;
     ngram_.mixCorpusMask_ = 0;
     ngram_.suppressMask_ = 0;
     ngram_.resetEvaluation();
+    if (envFlag("RICHENGINE_NO_SPEC") || !ngramPredraftEnabled()) {
+      if (!nullDraft)
+        return false;
+      for (uint32_t lane = 0; lane < width; ++lane)
+        ngram_.suppressMask_ |= uint32_t{1} << lane;
+      return true;
+    }
     std::array<std::array<uint32_t, RICHENGINE_DRAFT_PROPOSAL_TOKENS>, kLaneCount>
         proposals{};
     std::array<uint32_t, kLaneCount> foundCounts{};
@@ -492,6 +498,11 @@ template <class F> ScopeExit<F> scopeExit(F action) {
           }
         }
       }
+      // A no-match Null lane is suppressed for this step only. The lookup
+      // still runs every step, so the first real chain re-arms the lane
+      // without waiting on ngramProbeAt.
+      if (nullDraft && !found)
+        ngram_.suppressMask_ |= uint32_t{1} << lane;
       foundCounts[lane] = found;
       ngram_.chainLengths_[lane] = found;
       counters.ngramChainTokens += found;

@@ -30,12 +30,28 @@ struct HostMemoryPages {
 // the engine budget, host reserve and system pressure.
 [[nodiscard]] uint64_t estimateHostAvailableMemory(
     const HostMemoryPages &pages, uint64_t pageSize, bool compression) noexcept;
-// The live estimate, counting compression unless macOS reports critical
-// memory pressure (or none): a Mac that uses its compressor as designed keeps
-// serving, the credit shrinking as the anonymous pages it counts are
-// compressed, and one in critical pressure falls back to the pages it can
-// hand out as they are.
+// The hot-memory estimate: the same reclaimable pages without any future
+// compression credit, minus the bytes the compressor already occupies.
+// Compressor-held memory is expended memory, not capacity a long-lived
+// allocation can use. Hot policy consumers — startup sizing, governed
+// long-lived allocation admission, weight restoration, arena
+// materialization and cache/batch growth — use this figure rather than the
+// flexible estimate. Arithmetic overflow or inconsistent counters fail
+// closed as zero.
+[[nodiscard]] uint64_t estimateHotAvailableMemory(
+    const HostMemoryPages &pages, uint64_t pageSize) noexcept;
+// The live flexible estimate, counting compression unless macOS reports
+// critical memory pressure (or none): a Mac that uses its compressor as
+// designed keeps serving, the credit shrinking as the anonymous pages it
+// counts are compressed, and one in critical pressure falls back to the
+// pages it can hand out as they are. This is appropriate only for
+// short-lived or readily reversible memory decisions; no production caller
+// should use it for lasting residency.
 [[nodiscard]] std::optional<uint64_t> queryHostAvailableMemory() noexcept;
+// The live hot-memory estimate. This is the default production memory-policy
+// input. RICHENGINE_MEMORY_HOT_ACCOUNTING=0 restores the flexible estimate
+// for measurement comparison only.
+[[nodiscard]] std::optional<uint64_t> queryHotAvailableMemory() noexcept;
 
 enum class MemoryPressure : uint8_t {
   Normal,

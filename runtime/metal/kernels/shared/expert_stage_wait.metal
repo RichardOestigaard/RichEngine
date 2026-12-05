@@ -8,40 +8,77 @@ using namespace metal;
 
 constexpr constant thread_scope kSystemScope = static_cast<thread_scope>(3);
 
-// One thread keeps the GPU awake while exact expert bytes stage on the CPU.
-// The staging worker raises released[0] immediately before it signals the
-// batch's stageReady event. The spin itself orders nothing — the event wait
-// after it remains the correctness dependency — but an active GPU starts the
-// staged pass without the idle wake-up and clock-recovery latency measured
-// behind ordinary shared-event waits. release.y bounds the spin; expiry is
-// harmless because the event wait still enforces staging completion.
-kernel void expert_stage_wait(volatile coherent(system) device const uint *released [[buffer(0)]],
-                              constant uint2 &release [[buffer(1)]]) {
-  for (uint n = 0; release.y == 0 || n < release.y; ++n) {
-    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, kSystemScope);
-    if (as_type<int>(released[0] - release.x) >= 0) return;
-  }
+struct ExpertStageSpinParams {
+  ulong value;
+  ulong loads;
+};
+
+struct ExpertStageConditionalSpinParams {
+  ulong value;
+  uint control;
+  uint spins;
+  uint flags;
+  uint reserved;
+};
+
+// Two device-visible ulongs share each batch's cache-line-separated buffer:
+// release[0] is the staging publication generation, release[1] its
+// cancellation generation. Both increase monotonically for one layer/batch;
+// modular comparison accepts the current generation or a later one while
+// ignoring stale cancellation left by an older step. Cancellation is never a
+// data publication: it exists so teardown and fatal error paths can end a
+// spin whose fallback shared event is also being released.
+inline bool expert_generation_reached(ulong observed, ulong target) {
+  return observed - target < (ulong(1) << 63);
 }
 
-// Conditional exact-staging acceleration. release.y selects the skip
-// classification: control[0] for an all-resident step, control[1] for a step
-// whose resident hits the unified device pass already owns. release.w!=0
-// ignores that classification: the authoritative shared event still exists,
-// so the active poll must cover even an all-resident host round trip. Otherwise
-// the CPU's release store publishes the slot-table writes and this system-scope
-// acquire loop orders as much of the following pass as it can observe. The
-// loop is deliberately bounded: correctness is always enforced by the shared
-// event wait encoded after it. An unbounded spin can survive process teardown
-// forever when the CPU staging thread is killed before publishing release.z.
-kernel void expert_stage_wait_conditional(volatile coherent(system) device const uint *released [[buffer(0)]],
-                                          device const uint *control [[buffer(1)]],
-                                          constant uint4 &release [[buffer(2)]]) {
-  if (release.w == 0 && control[release.y != 0 ? 1 : 0] != 0) return;
-  for (uint n = 0; release.z == 0 || n < release.z; ++n) {
+inline bool expert_stage_released(volatile coherent(system) device const ulong *release,
+                                  ulong value) {
+  return expert_generation_reached(release[0], value);
+}
+
+inline bool expert_stage_cancelled(volatile coherent(system) device const ulong *release,
+                                   ulong value) {
+  return expert_generation_reached(release[1], value);
+}
+
+// One thread keeps the GPU awake while exact expert bytes stage on the CPU.
+// The staging worker raises release[0] immediately after it signals the
+// batch's stageReady event. A bounded expiry is harmless because that event
+// wait, encoded at the following command boundary, remains the correctness
+// dependency. release.value is also the cancellation generation token.
+kernel void expert_stage_wait(volatile coherent(system) device const ulong *released [[buffer(0)]],
+                              constant ExpertStageSpinParams &release [[buffer(1)]]) {
+  const uint budget = max(uint(release.loads), 1u);
+  for (uint n = 0; n < budget; ++n) {
     atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, kSystemScope);
-    if (as_type<int>(released[0] - release.x) >= 0) {
+    if (expert_stage_released(released, release.value)) {
       atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, kSystemScope);
       return;
     }
+    if (expert_stage_cancelled(released, release.value)) return;
+  }
+}
+
+// Conditional exact-staging acceleration. release.control selects the skip
+// classification: control[0] for an all-resident step, control[1] for a step
+// whose resident hits the unified device pass already owns. Flag bit zero
+// ignores that classification and covers even an all-resident host round
+// trip. The loop is always finite. Normal expiry falls through to the shared
+// event encoded in the next command piece; cancellation exits early for
+// teardown/error publication of the same generation.
+kernel void expert_stage_wait_conditional(volatile coherent(system) device const ulong *released [[buffer(0)]],
+                                          device const uint *control [[buffer(1)]],
+                                          constant ExpertStageConditionalSpinParams &release [[buffer(2)]]) {
+  if ((release.flags & 1u) == 0 && control[release.control != 0 ? 1 : 0] != 0)
+    return;
+  const uint budget = max(release.spins, 1u);
+  for (uint n = 0; n < budget; ++n) {
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, kSystemScope);
+    if (expert_stage_released(released, release.value)) {
+      atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, kSystemScope);
+      return;
+    }
+    if (expert_stage_cancelled(released, release.value)) return;
   }
 }

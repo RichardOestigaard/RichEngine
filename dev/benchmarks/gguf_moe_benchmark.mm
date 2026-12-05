@@ -134,8 +134,8 @@ TileMajorReplay tileMajorReplay(std::span<const richengine::metal::ComputeDispat
       patched = true;
     }
     if (!patched)
-      throw std::runtime_error("GGUF expert dispatch lacks its parameter payload: " +
-                               dispatch.pipelineName);
+      throw std::runtime_error(std::string("GGUF expert dispatch lacks its parameter payload: ") +
+                               std::string(dispatch.pipelineName));
     std::swap(dispatch.threadgroups.x, dispatch.threadgroups.y);
   }
   return result;

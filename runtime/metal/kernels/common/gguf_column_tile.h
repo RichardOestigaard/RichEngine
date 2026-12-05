@@ -24,7 +24,7 @@ using namespace metal;
 // the final partial row tile packs its valid rows at a rows-in-tile unit
 // stride, `trows` the plane's valid rows per expert (0 padded). Compact=false
 // keeps the padded layout's compile-time stride, bit for bit.
-template <class F, ushort Rows, bool CompactRows = false, class RowBase>
+template <class F, ushort Rows, bool CompactRows = false, class RowBase, ushort Lookahead = 3>
 inline void column_dot_rows(uint rows, uint input_size, device uchar *w0, device uchar *w1,
                             device uchar *meta, uint column, uint g_begin, uint g_end, RowBase row_base,
                             threadgroup half2 *tl, thread float (&sums)[Rows], uint trows = 0) {
@@ -61,7 +61,27 @@ inline void column_dot_rows(uint rows, uint input_size, device uchar *w0, device
     wc = F::load(tw0 + ulong(g_begin + 2) * unit_rows * F::P0, tw1 + ulong(g_begin + 2) * unit_rows * F::P1);
     mc = F::loadMeta(tmeta + ulong((g_begin + 2) / F::MetaGroups) * unit_rows * F::MetaBytes);
   }
-  // One group: decode its slot to v, load the group three ahead into the slot just freed, multiply the rows.
+  typename F::Payload wd = wc;
+  typename F::Meta md = mc;
+  typename F::Payload we = wc;
+  typename F::Meta me = mc;
+  typename F::Payload wf = wc;
+  typename F::Meta mf = mc;
+  if constexpr (Lookahead == 6) {
+    if (g_begin + 3 < g_end) {
+      wd = F::load(tw0 + ulong(g_begin + 3) * unit_rows * F::P0, tw1 + ulong(g_begin + 3) * unit_rows * F::P1);
+      md = F::loadMeta(tmeta + ulong((g_begin + 3) / F::MetaGroups) * unit_rows * F::MetaBytes);
+    }
+    if (g_begin + 4 < g_end) {
+      we = F::load(tw0 + ulong(g_begin + 4) * unit_rows * F::P0, tw1 + ulong(g_begin + 4) * unit_rows * F::P1);
+      me = F::loadMeta(tmeta + ulong((g_begin + 4) / F::MetaGroups) * unit_rows * F::MetaBytes);
+    }
+    if (g_begin + 5 < g_end) {
+      wf = F::load(tw0 + ulong(g_begin + 5) * unit_rows * F::P0, tw1 + ulong(g_begin + 5) * unit_rows * F::P1);
+      mf = F::loadMeta(tmeta + ulong((g_begin + 5) / F::MetaGroups) * unit_rows * F::MetaBytes);
+    }
+  }
+  // One group: decode its slot to v, load the group Lookahead ahead into the slot just freed, multiply the rows.
   const auto run_group = [&](typename F::Payload &w, typename F::Meta &m, uint g) __attribute__((always_inline)) {
     half4 v[8];   // v[i]: elements 4i..4i+3 of the group
     dequant32_chunks<F>(w, m, ushort(g % F::MetaGroups), tl,
@@ -69,10 +89,10 @@ inline void column_dot_rows(uint rows, uint input_size, device uchar *w0, device
                           v[c] = lo;
                           v[4 + c] = hi;
                         });
-    if (g + 3 < g_end) {
-      w = F::load(tw0 + ulong(g + 3) * unit_rows * F::P0, tw1 + ulong(g + 3) * unit_rows * F::P1);
-      if ((g + 3) / F::MetaGroups != g / F::MetaGroups)
-        m = F::loadMeta(tmeta + ulong((g + 3) / F::MetaGroups) * unit_rows * F::MetaBytes);
+    if (g + Lookahead < g_end) {
+      w = F::load(tw0 + ulong(g + Lookahead) * unit_rows * F::P0, tw1 + ulong(g + Lookahead) * unit_rows * F::P1);
+      if ((g + Lookahead) / F::MetaGroups != g / F::MetaGroups)
+        m = F::loadMeta(tmeta + ulong((g + Lookahead) / F::MetaGroups) * unit_rows * F::MetaBytes);
     }
 #pragma unroll
     for (ushort r = 0; r < Rows; ++r) {
@@ -92,6 +112,22 @@ inline void column_dot_rows(uint rows, uint input_size, device uchar *w0, device
     }
   };
   uint g = g_begin;
+  if constexpr (Lookahead == 6) {
+    for (; g + 6 <= g_end; g += 6) {
+      run_group(wa, ma, g);
+      run_group(wb, mb, g + 1);
+      run_group(wc, mc, g + 2);
+      run_group(wd, md, g + 3);
+      run_group(we, me, g + 4);
+      run_group(wf, mf, g + 5);
+    }
+    if (g < g_end) run_group(wa, ma, g);
+    if (g + 1 < g_end) run_group(wb, mb, g + 1);
+    if (g + 2 < g_end) run_group(wc, mc, g + 2);
+    if (g + 3 < g_end) run_group(wd, md, g + 3);
+    if (g + 4 < g_end) run_group(we, me, g + 4);
+    return;
+  }
   for (; g + 3 <= g_end; g += 3) {
     run_group(wa, ma, g);
     run_group(wb, mb, g + 1);

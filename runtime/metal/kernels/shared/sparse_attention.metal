@@ -169,6 +169,8 @@ inline RichSparseList richengine_sparse_list(device const uint *lists, device co
   }
 SPARSE_VERIFY_SPLIT(verify_attention_q8_sparse_kv2_g12, 2, 12, int8_t, RICHENGINE_KV_HEAD_DIMENSION, float, 0)
 SPARSE_VERIFY_SPLIT(verify_attention_bf16_sparse_kv2_g12, 2, 12, bfloat, RICHENGINE_KV_HEAD_DIMENSION, float, 0)
+SPARSE_VERIFY_SPLIT(verify_attention_q8_sparse_kv2_g8, 2, 8, int8_t, RICHENGINE_KV_HEAD_DIMENSION, float, 0)
+SPARSE_VERIFY_SPLIT(verify_attention_bf16_sparse_kv2_g8, 2, 8, bfloat, RICHENGINE_KV_HEAD_DIMENSION, float, 0)
 // LFM3's global layers: the sparse splits on the k4q4d128 core.
 SPARSE_VERIFY_SPLIT(verify_attention_q8_sparse_k4q4d128, 4, 4, int8_t, 128, float, 0)
 SPARSE_VERIFY_SPLIT(verify_attention_bf16_sparse_k4q4d128, 4, 4, bfloat, 128, float, 0)
@@ -178,6 +180,8 @@ SPARSE_VERIFY_SPLIT(verify_attention_bf16_sparse_k4q8d128, 4, 8, bfloat, 128, fl
 // The _a16 sparse splits: the same tiles with a bfloat PV accumulator.
 SPARSE_VERIFY_SPLIT(verify_attention_q8_sparse_kv2_g12_a16, 2, 12, int8_t, RICHENGINE_KV_HEAD_DIMENSION, bfloat, 0)
 SPARSE_VERIFY_SPLIT(verify_attention_bf16_sparse_kv2_g12_a16, 2, 12, bfloat, RICHENGINE_KV_HEAD_DIMENSION, bfloat, 0)
+SPARSE_VERIFY_SPLIT(verify_attention_q8_sparse_kv2_g8_a16, 2, 8, int8_t, RICHENGINE_KV_HEAD_DIMENSION, bfloat, 0)
+SPARSE_VERIFY_SPLIT(verify_attention_bf16_sparse_kv2_g8_a16, 2, 8, bfloat, RICHENGINE_KV_HEAD_DIMENSION, bfloat, 0)
 SPARSE_VERIFY_SPLIT(verify_attention_q8_sparse_k4q4d128_a16, 4, 4, int8_t, 128, bfloat, 0)
 SPARSE_VERIFY_SPLIT(verify_attention_bf16_sparse_k4q4d128_a16, 4, 4, bfloat, 128, bfloat, 0)
 SPARSE_VERIFY_SPLIT(verify_attention_q8_sparse_k4q8d128_a16, 4, 8, int8_t, 128, bfloat, 1)
@@ -239,6 +243,8 @@ SPARSE_VERIFY_SPLIT(verify_attention_bf16_sparse_k4q8d128_a16, 4, 8, bfloat, 128
   }
 SPARSE_VERIFY_TREE_SPLIT(verify_tree_attention_q8_sparse_kv2_g12, 2, 12, int8_t, RICHENGINE_KV_HEAD_DIMENSION)
 SPARSE_VERIFY_TREE_SPLIT(verify_tree_attention_bf16_sparse_kv2_g12, 2, 12, bfloat, RICHENGINE_KV_HEAD_DIMENSION)
+SPARSE_VERIFY_TREE_SPLIT(verify_tree_attention_q8_sparse_kv2_g8, 2, 8, int8_t, RICHENGINE_KV_HEAD_DIMENSION)
+SPARSE_VERIFY_TREE_SPLIT(verify_tree_attention_bf16_sparse_kv2_g8, 2, 8, bfloat, RICHENGINE_KV_HEAD_DIMENSION)
 #undef SPARSE_VERIFY_TREE_SPLIT
 
 // Combines the splits that took entries of the lane tile's list: the same
@@ -292,6 +298,7 @@ SPARSE_VERIFY_TREE_SPLIT(verify_tree_attention_bf16_sparse_kv2_g12, 2, 12, bfloa
         fused_row, thread_index, weights, group_values);                       \
   }
 SPARSE_VERIFY_REDUCE(verify_attention_sparse_reduce_kv2_g12, 2, 12, RICHENGINE_KV_HEAD_DIMENSION, 0)
+SPARSE_VERIFY_REDUCE(verify_attention_sparse_reduce_kv2_g8, 2, 8, RICHENGINE_KV_HEAD_DIMENSION, 0)
 SPARSE_VERIFY_REDUCE(verify_attention_sparse_reduce_k4q4d128, 4, 4, 128, 0)
 SPARSE_VERIFY_REDUCE(verify_attention_sparse_reduce_k4q8d128, 4, 8, 128, 1)
 #undef SPARSE_VERIFY_REDUCE
@@ -342,6 +349,8 @@ SPARSE_VERIFY_REDUCE(verify_attention_sparse_reduce_k4q8d128, 4, 8, 128, 1)
   }
 SPARSE_PREFILL_SPLIT(prefill_attention_q8_sparse_kv2_g12, 2, 12, int8_t, RICHENGINE_KV_HEAD_DIMENSION, float, 0)
 SPARSE_PREFILL_SPLIT(prefill_attention_bf16_sparse_kv2_g12, 2, 12, bfloat, RICHENGINE_KV_HEAD_DIMENSION, float, 0)
+SPARSE_PREFILL_SPLIT(prefill_attention_q8_sparse_kv2_g8, 2, 8, int8_t, RICHENGINE_KV_HEAD_DIMENSION, float, 0)
+SPARSE_PREFILL_SPLIT(prefill_attention_bf16_sparse_kv2_g8, 2, 8, bfloat, RICHENGINE_KV_HEAD_DIMENSION, float, 0)
 SPARSE_PREFILL_SPLIT(prefill_attention_q8_sparse_k4q4d128, 4, 4, int8_t, 128, float, 0)
 SPARSE_PREFILL_SPLIT(prefill_attention_bf16_sparse_k4q4d128, 4, 4, bfloat, 128, float, 0)
 // Maxwell's MBSA: the k4q8d128 core, a block list per KV head.
@@ -350,6 +359,8 @@ SPARSE_PREFILL_SPLIT(prefill_attention_bf16_sparse_k4q8d128, 4, 8, bfloat, 128, 
 // The _a16 sparse prefill splits.
 SPARSE_PREFILL_SPLIT(prefill_attention_q8_sparse_kv2_g12_a16, 2, 12, int8_t, RICHENGINE_KV_HEAD_DIMENSION, bfloat, 0)
 SPARSE_PREFILL_SPLIT(prefill_attention_bf16_sparse_kv2_g12_a16, 2, 12, bfloat, RICHENGINE_KV_HEAD_DIMENSION, bfloat, 0)
+SPARSE_PREFILL_SPLIT(prefill_attention_q8_sparse_kv2_g8_a16, 2, 8, int8_t, RICHENGINE_KV_HEAD_DIMENSION, bfloat, 0)
+SPARSE_PREFILL_SPLIT(prefill_attention_bf16_sparse_kv2_g8_a16, 2, 8, bfloat, RICHENGINE_KV_HEAD_DIMENSION, bfloat, 0)
 SPARSE_PREFILL_SPLIT(prefill_attention_q8_sparse_k4q4d128_a16, 4, 4, int8_t, 128, bfloat, 0)
 SPARSE_PREFILL_SPLIT(prefill_attention_bf16_sparse_k4q4d128_a16, 4, 4, bfloat, 128, bfloat, 0)
 SPARSE_PREFILL_SPLIT(prefill_attention_q8_sparse_k4q8d128_a16, 4, 8, int8_t, 128, bfloat, 1)
@@ -391,6 +402,7 @@ SPARSE_PREFILL_SPLIT(prefill_attention_bf16_sparse_k4q8d128_a16, 4, 8, bfloat, 1
         thread_index, weights, group_values);                                  \
   }
 SPARSE_PREFILL_REDUCE(prefill_attention_sparse_reduce_kv2_g12, 2, 12, RICHENGINE_KV_HEAD_DIMENSION, 0)
+SPARSE_PREFILL_REDUCE(prefill_attention_sparse_reduce_kv2_g8, 2, 8, RICHENGINE_KV_HEAD_DIMENSION, 0)
 SPARSE_PREFILL_REDUCE(prefill_attention_sparse_reduce_k4q4d128, 4, 4, 128, 0)
 SPARSE_PREFILL_REDUCE(prefill_attention_sparse_reduce_k4q8d128, 4, 8, 128, 1)
 #undef SPARSE_PREFILL_REDUCE

@@ -191,6 +191,15 @@ enum class DecodeTensor : uint32_t {
   MtpCtxEmbedNormed,
   MtpCtxKeys,
   MtpCtxValues,
+  MtpQwenZeros,
+  MtpQwenHyperNormalized,
+  MtpQwenHyperLow,
+  MtpQwenHyperGate,
+  MtpQwenHyperWeights,
+  MtpCtxQwenHyperNormalized,
+  MtpCtxQwenHyperLow,
+  MtpCtxQwenHyperGate,
+  MtpCtxQwenHyperWeights,
   // Bolt's LatentMoE rows: the latent-down rows, the experts' latent
   // combine and the immutable zero residual it reads. Zero-sized elsewhere.
   MoeLatentRows,

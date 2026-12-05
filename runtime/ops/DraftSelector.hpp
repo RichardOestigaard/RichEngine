@@ -63,6 +63,9 @@ struct DraftSelectorBuffers final {
   bool dmtp = false;
   // Non-null only for LiLiCorr; the other draft kinds ignore it.
   const DraftLiLiCorrBuffers *lilicorr = nullptr;
+  // The chained MTP lanes' written pass counts, when the runtime supplies
+  // them. Empty selects the draft layout's unconditional chain depth.
+  std::span<const uint32_t> passLimits{};
 };
 
 // What a decode cycle's verify rows follow (DraftSelector::addVerifyRows,

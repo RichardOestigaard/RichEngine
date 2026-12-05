@@ -36,7 +36,7 @@ void Mhc::addProject(metal::CommandGraph &graph, metal::MetalBuffer streams,
   if (!columns || columns > RICHENGINE_MHC_MAXIMUM_MIX_WIDTH)
     throw std::invalid_argument("invalid mHC projection width");
   const MhcProjectParams params{rows, columns, shape.width(), 0};
-  graph.add(std::string(kMhcProject),
+  graph.add(kMhcProject,
             {std::move(streams), std::move(weights), std::move(logits)},
             params, {columns, rows, 1}, {kThreads, 1, 1});
 }
@@ -49,7 +49,7 @@ void Mhc::addModule(metal::CommandGraph &graph, metal::MetalBuffer streams,
   requireShape(shape);
   if (shape.mixWidth() > RICHENGINE_MHC_MAXIMUM_MIX_WIDTH)
     throw std::invalid_argument("invalid mHC projection width");
-  graph.add(std::string(kMhcModule),
+  graph.add(kMhcModule,
             {std::move(streams), std::move(weights), std::move(alphas),
              std::move(bias), std::move(mappings), std::move(aggregated)},
             mhcParams(shape, rows), {rows, 1, 1}, {kThreads, 1, 1});
@@ -60,7 +60,7 @@ void Mhc::addMappings(metal::CommandGraph &graph, metal::MetalBuffer streams,
                       metal::MetalBuffer bias, metal::MetalBuffer mappings,
                       MhcShape shape, uint32_t rows) {
   requireShape(shape);
-  graph.add(std::string(kMhcMappings),
+  graph.add(kMhcMappings,
             {std::move(streams), std::move(logits), std::move(alphas),
              std::move(bias), std::move(mappings)},
             mhcParams(shape, rows), {rows, 1, 1}, {kThreads, 1, 1});
@@ -76,7 +76,7 @@ void Mhc::addWeightedSum(metal::CommandGraph &graph,
     throw std::invalid_argument("invalid mHC weights slice");
   const MhcSumParams sum{rows, shape.hidden, shape.streams, weightsStride,
                          weightOffset};
-  graph.add(std::string(kMhcWeightedSum),
+  graph.add(kMhcWeightedSum,
             {std::move(streams), std::move(weights), std::move(out)}, sum,
             {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
 }
@@ -85,7 +85,7 @@ void Mhc::addExpandMix(metal::CommandGraph &graph, metal::MetalBuffer streams,
                        metal::MetalBuffer branch, metal::MetalBuffer mappings,
                        MhcShape shape, uint32_t rows) {
   requireShape(shape);
-  graph.add(std::string(kMhcExpandMix),
+  graph.add(kMhcExpandMix,
             {std::move(streams), std::move(branch), std::move(mappings)},
             mhcParams(shape, rows), {rows, groups(shape.hidden), 1},
             {kThreads, 1, 1});
@@ -97,7 +97,7 @@ void Mhc::addHeadWeights(metal::CommandGraph &graph,
                          metal::MetalBuffer headWeights, MhcShape shape,
                          uint32_t rows) {
   requireShape(shape);
-  graph.add(std::string(kMhcHeadWeights),
+  graph.add(kMhcHeadWeights,
             {std::move(streams), std::move(proj), std::move(base),
              std::move(scale), std::move(headWeights)},
             mhcParams(shape, rows), {rows, 1, 1}, {kThreads, 1, 1});

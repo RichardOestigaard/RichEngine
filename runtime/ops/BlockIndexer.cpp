@@ -55,7 +55,7 @@ void BlockIndexer::addProject(metal::CommandGraph &graph, metal::MetalBuffer que
   requireBytes(ropeSin, laneRows * BLOCK_INDEXER_ROPE_PAIRS * sizeof(float), "indexer RoPE sine");
   requireBytes(queries, laneRows * BLOCK_INDEXER_HEADS * BLOCK_INDEXER_DIMENSION * sizeof(uint16_t), "indexer queries");
   requireBytes(keys, laneRows * kKeyBytes, "indexer keys");
-  graph.add(std::string(kBlockIndexerProject),
+  graph.add(kBlockIndexerProject,
             {std::move(query), std::move(key), queryNorm.buffer, std::move(ropeCos), std::move(ropeSin),
              std::move(queries), std::move(keys)},
             params, {rows.rows, BLOCK_INDEXER_HEADS + 1, params.lanes}, {BLOCK_INDEXER_DIMENSION, 1, 1});
@@ -92,7 +92,7 @@ void BlockIndexer::addPool(metal::CommandGraph &graph, const IndexerBlocks &bloc
   bindings.insert(bindings.end(),
                   {keyNorm.buffer, std::move(inverseFrequencies)});
   appendLaneBindings(bindings, rows.index.tables);
-  graph.add(std::string(kBlockIndexerPool), std::move(bindings), params,
+  graph.add(kBlockIndexerPool, std::move(bindings), params,
             {most, params.lanes, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
 }
 
@@ -123,11 +123,11 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
     metal::BufferList bindings{queries};
     appendLaneBindings(bindings, rows.index.tables);
     bindings.push_back(scores);
-    graph.add(std::string(kBlockIndexerScore), std::move(bindings), params,
+    graph.add(kBlockIndexerScore, std::move(bindings), params,
               {(blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS,
                (params.rows + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, params.lanes},
               {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
-    graph.add(std::string(kBlockIndexerSelect), {scores, mask}, params, {params.rows, params.lanes, 1},
+    graph.add(kBlockIndexerSelect, {scores, mask}, params, {params.rows, params.lanes, 1},
               {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
   }
 }
@@ -169,7 +169,7 @@ void BlockIndexer::addTopk(metal::CommandGraph &graph, metal::MetalBuffer querie
   metal::BufferList bindings{std::move(queries)};
   appendLaneBindings(bindings, rows.index.tables);
   bindings.insert(bindings.end(), {std::move(scores), std::move(mask)});
-  graph.add(std::string(kBlockIndexerTopk), std::move(bindings), params,
+  graph.add(kBlockIndexerTopk, std::move(bindings), params,
             {rows.rows, params.lanes, 1},
             {BLOCK_INDEXER_TOPK_THREADS, 1, 1});
 }
@@ -190,7 +190,7 @@ void BlockIndexer::addWindow(metal::CommandGraph &graph, metal::MetalBuffer mask
       .window_blocks = window,
       .sink_blocks = sink};
   std::ranges::copy(rows.firstPositions, std::begin(params.first_position));
-  graph.add(std::string(kBlockIndexerWindow), {std::move(mask)}, params,
+  graph.add(kBlockIndexerWindow, {std::move(mask)}, params,
             {rows.rows, params.lanes, 1}, {BLOCK_INDEXER_TOPK_THREADS, 1, 1});
 }
 
@@ -273,7 +273,7 @@ void BlockIndexer::addPending(metal::CommandGraph &graph, metal::MetalBuffer key
   requireBytes(pendingOut, kPendingBytes, "indexer pending keys");
   const BlockIndexerPendingParams params{
       .lanes = 1, .rows = retained, .layer_rows = 0, .first_position = {firstPosition}, .retained = {retained}};
-  graph.add(std::string(kBlockIndexerPending), {std::move(keys), std::move(pendingIn), std::move(pendingOut)},
+  graph.add(kBlockIndexerPending, {std::move(keys), std::move(pendingIn), std::move(pendingOut)},
             params, {1, 1, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
 }
 
@@ -297,7 +297,7 @@ void BlockIndexer::addCommit(metal::CommandGraph &graph, metal::MetalBuffer keys
   metal::BufferList bindings{std::move(keys), std::move(retained)};
   appendLaneBindings(bindings, pendingIn);
   appendLaneBindings(bindings, pendingOut);
-  graph.add(std::string(kBlockIndexerCommit), std::move(bindings), params,
+  graph.add(kBlockIndexerCommit, std::move(bindings), params,
             {layers, lanes, 1}, {BLOCK_INDEXER_DIMENSION, 1, 1});
 }
 

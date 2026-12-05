@@ -44,6 +44,13 @@ struct MtpDecodeScratch final {
   // ([kTopK + 1][hidden] per row).
   metal::MetalBuffer moeRoutes;
   metal::MetalBuffer moePartials;
+  // Qwen4's hyper-connection decode scratch: normalized/gated wide rows,
+  // the low-rank projection and the injection weights.
+  metal::MetalBuffer zeros;
+  metal::MetalBuffer qwenHyperNormalized;
+  metal::MetalBuffer qwenHyperLow;
+  metal::MetalBuffer qwenHyperGate;
+  metal::MetalBuffer qwenHyperWeights;
 };
 
 // The same scratch at context-commit and prefill rows (the retained verify
@@ -60,6 +67,10 @@ struct MtpContextScratch final {
   metal::MetalBuffer embedNormed;
   metal::MetalBuffer keys;
   metal::MetalBuffer values;
+  metal::MetalBuffer qwenHyperNormalized;
+  metal::MetalBuffer qwenHyperLow;
+  metal::MetalBuffer qwenHyperGate;
+  metal::MetalBuffer qwenHyperWeights;
 };
 
 // The rows of a prefill span each MTP context chunk processes.

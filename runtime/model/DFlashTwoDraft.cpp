@@ -565,7 +565,8 @@ void DFlashDraft::addDecode(
         {buffers.attention, buffers.persistentKeys[layer],
          buffers.persistentValues[layer], buffers.queryKeys,
          buffers.queryValues, weights.attentionSinks},
-        cacheLengths, attentionPlan, /*causal=*/false, devicePack);
+        cacheLengths, attentionPlan,
+        (layout.causalLayers & (uint32_t{1} << layer)) != 0, devicePack);
     linear.add(graph, {.input = buffers.attention, .output = buffers.projected, .scratch = scratch},
                weights.outputProjection, linear.decodePlan(weights.outputProjection, lanes, ops::LinearEpilogue::None, nullptr, layout.queryRows()));
     ops::DraftAttention::addConvolution(

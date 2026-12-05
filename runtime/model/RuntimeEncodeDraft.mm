@@ -1,4 +1,5 @@
 #include "model/RuntimeImpl.hpp"
+#include "model/MtpPassLimit.hpp"
 #include "AwakeClock.hpp"
 #include "metal/abi/MtpForward.h"
 
@@ -172,6 +173,11 @@ namespace richengine::model {
       buffers.mtp.head = d(DecodeTensor::MtpHead);
       buffers.mtp.logits = d(DecodeTensor::MtpLogits);
       buffers.mtp.tokenIn = d(DecodeTensor::MtpTokenIn);
+      buffers.mtp.zeros = d(DecodeTensor::MtpQwenZeros);
+      buffers.mtp.qwenHyperNormalized = d(DecodeTensor::MtpQwenHyperNormalized);
+      buffers.mtp.qwenHyperLow = d(DecodeTensor::MtpQwenHyperLow);
+      buffers.mtp.qwenHyperGate = d(DecodeTensor::MtpQwenHyperGate);
+      buffers.mtp.qwenHyperWeights = d(DecodeTensor::MtpQwenHyperWeights);
     }
     // The MTP chain costs a full decoder layer per pass, so each lane
     // runs only as deep as its accepted-token EWMA earned — the same
@@ -180,12 +186,16 @@ namespace richengine::model {
     std::span<const uint32_t> passLimitSpan;
     if (draftModel->draftKind() == DraftKind::Mtp ||
         draftModel->draftKind() == DraftKind::NemotronMtp) {
+      // Each chained pass costs a full decoder layer plus the vocabulary
+      // head, and real proposals grow the sparse-MoE expert union per verify
+      // row — measured on the qwen4exp 35B after the selector-tail fix,
+      // depth two beats three and four on both median and mean throughput
+      // (rows past two decay too steeply to pay their bandwidth). The
+      // budget modulates inside the cap.
       for (uint32_t lane = 0; lane < lanes; ++lane)
-        passLimits[lane] =
-            adaptiveProposals_
-                ? std::clamp(laneEntry(entries, lane).proposalBudget, 1u,
-                             geometry.draft.proposalLimit())
-                : geometry.draft.proposalLimit();
+        passLimits[lane] = mtpRuntimePassLimit(
+            geometry.draft.proposalLimit(), adaptiveProposals_,
+            laneEntry(entries, lane).proposalBudget);
       passLimitSpan = std::span(passLimits).first(lanes);
     }
     const DSparkDraft *dspark = draftModel->asDSpark();
@@ -310,6 +320,7 @@ namespace richengine::model {
         d(DecodeTensor::DraftInputTokens)};
     selectorBuffers.dmtp = dmtpDraftBatch(entries, lanes);
     selectorBuffers.lilicorr = lilicorrSelection;
+    selectorBuffers.passLimits = passLimitSpan;
     draftModel->addSelection(
         graph, selectorBuffers,
         std::span(anchors).first(lanes), std::span(policies).first(lanes),
@@ -533,6 +544,10 @@ namespace richengine::model {
       buffers.mtp.embedNormed = dc(DecodeTensor::MtpCtxEmbedNormed);
       buffers.mtp.keys = dc(DecodeTensor::MtpCtxKeys);
       buffers.mtp.values = dc(DecodeTensor::MtpCtxValues);
+      buffers.mtp.qwenHyperNormalized = dc(DecodeTensor::MtpCtxQwenHyperNormalized);
+      buffers.mtp.qwenHyperLow = dc(DecodeTensor::MtpCtxQwenHyperLow);
+      buffers.mtp.qwenHyperGate = dc(DecodeTensor::MtpCtxQwenHyperGate);
+      buffers.mtp.qwenHyperWeights = dc(DecodeTensor::MtpCtxQwenHyperWeights);
     }
     // The commit consumes a copy: the DSpark ANE shadow updates below
     // read the same rings after it.

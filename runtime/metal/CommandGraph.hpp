@@ -9,6 +9,7 @@
 #include <cstring>
 #include <concepts>
 #include <algorithm>
+#include <list>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -50,20 +51,21 @@ public:
   CommandGraph(CommandGraph &&) noexcept = default;
   CommandGraph &operator=(CommandGraph &&) noexcept = default;
 
-  void add(std::string pipeline, BufferList buffers,
+  template <class Pipeline>
+  void add(Pipeline &&pipeline, BufferList buffers,
            DispatchSize groups, DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    push(std::move(pipeline), std::move(buffers), groups, threads);
+    push(std::forward<Pipeline>(pipeline), std::move(buffers), groups, threads);
   }
 
-  template <BufferVector Buffers>
-  void add(std::string pipeline, Buffers &&buffers, DispatchSize groups,
+  template <class Pipeline, BufferVector Buffers>
+  void add(Pipeline &&pipeline, Buffers &&buffers, DispatchSize groups,
            DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    add(std::move(pipeline), bufferList(std::forward<Buffers>(buffers)),
-        groups, threads);
+    add(std::forward<Pipeline>(pipeline),
+        bufferList(std::forward<Buffers>(buffers)), groups, threads);
   }
 
-  template <class Params>
-  void add(std::string pipeline, BufferList buffers,
+  template <class Pipeline, class Params>
+  void add(Pipeline &&pipeline, BufferList buffers,
            const Params &params, DispatchSize groups,
            DispatchSize threads = {kDefaultThreads, 1, 1}) {
     static_assert(std::is_trivially_copyable_v<Params>,
@@ -73,24 +75,24 @@ public:
     void *payload = storePayload(sizeof(Params), alignof(Params));
     std::memcpy(payload, &params, sizeof(Params));
     ComputeDispatch &dispatch =
-        push(std::move(pipeline), std::move(buffers), groups, threads);
+        push(std::forward<Pipeline>(pipeline), std::move(buffers), groups, threads);
     dispatch.bytes.push_back({static_cast<uint32_t>(dispatch.buffers.size()),
                               payload, sizeof(Params)});
   }
 
-  template <BufferVector Buffers, class Params>
-  void add(std::string pipeline, Buffers &&buffers, const Params &params,
+  template <class Pipeline, BufferVector Buffers, class Params>
+  void add(Pipeline &&pipeline, Buffers &&buffers, const Params &params,
            DispatchSize groups,
            DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    add(std::move(pipeline), bufferList(std::forward<Buffers>(buffers)),
-        params, groups, threads);
+    add(std::forward<Pipeline>(pipeline),
+        bufferList(std::forward<Buffers>(buffers)), params, groups, threads);
   }
 
   // A dispatch whose kernel takes two constant payloads after its buffers,
   // `params` at index n and `tail` at n + 1 (the paged attention splits'
   // window_tokens argument).
-  template <class Params, class Tail>
-  void addTail(std::string pipeline, BufferList buffers,
+  template <class Pipeline, class Params, class Tail>
+  void addTail(Pipeline &&pipeline, BufferList buffers,
                const Params &params, const Tail &tail, DispatchSize groups,
                DispatchSize threads = {kDefaultThreads, 1, 1}) {
     static_assert(std::is_trivially_copyable_v<Params> &&
@@ -104,18 +106,19 @@ public:
     void *second = storePayload(sizeof(Tail), alignof(Tail));
     std::memcpy(second, &tail, sizeof(Tail));
     ComputeDispatch &dispatch =
-        push(std::move(pipeline), std::move(buffers), groups, threads);
+        push(std::forward<Pipeline>(pipeline), std::move(buffers), groups, threads);
     const uint32_t at = static_cast<uint32_t>(dispatch.buffers.size());
     dispatch.bytes.push_back({at, first, sizeof(Params)});
     dispatch.bytes.push_back({at + 1, second, sizeof(Tail)});
   }
 
-  template <BufferVector Buffers, class Params, class Tail>
-  void addTail(std::string pipeline, Buffers &&buffers, const Params &params,
+  template <class Pipeline, BufferVector Buffers, class Params, class Tail>
+  void addTail(Pipeline &&pipeline, Buffers &&buffers, const Params &params,
                const Tail &tail, DispatchSize groups,
                DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    addTail(std::move(pipeline), bufferList(std::forward<Buffers>(buffers)),
-            params, tail, groups, threads);
+    addTail(std::forward<Pipeline>(pipeline),
+            bufferList(std::forward<Buffers>(buffers)), params, tail, groups,
+            threads);
   }
 
   // A dispatch whose parameter payload binds at `paramsIndex`, which may sit
@@ -123,8 +126,8 @@ public:
   // order — the entry that would land at `paramsIndex` binds at
   // paramsIndex + 1 instead (canvas_entropy_accept keeps a device buffer at
   // index 7 behind its constant parameters at index 6).
-  template <class Params>
-  void addParamsAt(std::string pipeline, BufferList buffers,
+  template <class Pipeline, class Params>
+  void addParamsAt(Pipeline &&pipeline, BufferList buffers,
                    const Params &params, uint32_t paramsIndex,
                    DispatchSize groups,
                    DispatchSize threads = {kDefaultThreads, 1, 1}) {
@@ -136,7 +139,7 @@ public:
       throw std::invalid_argument(
           "dispatch parameter index past the buffer list");
     }
-    ComputeDispatch &dispatch = push(std::move(pipeline), {},
+    ComputeDispatch &dispatch = push(std::forward<Pipeline>(pipeline), {},
                                    groups, threads);
     dispatch.buffers.reserve(buffers.size());
     for (uint32_t index = 0; index < buffers.size(); ++index) {
@@ -148,25 +151,25 @@ public:
     dispatch.bytes.push_back({paramsIndex, payload, sizeof(Params)});
   }
 
-  template <BufferVector Buffers, class Params>
-  void addParamsAt(std::string pipeline, Buffers &&buffers,
+  template <class Pipeline, BufferVector Buffers, class Params>
+  void addParamsAt(Pipeline &&pipeline, Buffers &&buffers,
                    const Params &params, uint32_t paramsIndex,
                    DispatchSize groups,
                    DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    addParamsAt(std::move(pipeline),
+    addParamsAt(std::forward<Pipeline>(pipeline),
                 bufferList(std::forward<Buffers>(buffers)), params,
                 paramsIndex, groups, threads);
   }
 
   // The two-payload form of addPatchable().
-  template <class Params, class Tail>
-  void addPatchableTail(std::string pipeline,
+  template <class Pipeline, class Params, class Tail>
+  void addPatchableTail(Pipeline &&pipeline,
                         BufferList buffers,
                         const Params &params, const Tail &tail,
                         DispatchSize groups,
                         DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    addTail(std::move(pipeline), std::move(buffers), params, tail, groups,
-            threads);
+    addTail(std::forward<Pipeline>(pipeline), std::move(buffers), params, tail,
+            groups, threads);
     static const bool disabled = tuning().patchableOff;
     if (disabled) {
       dispatches_.back().bakeable = false;
@@ -175,12 +178,12 @@ public:
     }
   }
 
-  template <BufferVector Buffers, class Params, class Tail>
-  void addPatchableTail(std::string pipeline, Buffers &&buffers,
+  template <class Pipeline, BufferVector Buffers, class Params, class Tail>
+  void addPatchableTail(Pipeline &&pipeline, Buffers &&buffers,
                         const Params &params, const Tail &tail,
                         DispatchSize groups,
                         DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    addPatchableTail(std::move(pipeline),
+    addPatchableTail(std::forward<Pipeline>(pipeline),
                      bufferList(std::forward<Buffers>(buffers)), params,
                      tail, groups, threads);
   }
@@ -194,6 +197,12 @@ public:
   void wait(SharedEvent event, uint64_t value) {
     step(std::move(event), value, EventStep::Kind::Wait);
   }
+  // A wait that must begin a new Metal command-buffer piece. Unlike the
+  // measurement-only global wait splitting switch, this is part of the
+  // producer/consumer contract selected by the caller.
+  void waitSplit(SharedEvent event, uint64_t value) {
+    step(std::move(event), value, EventStep::Kind::Wait, true);
+  }
   // A host step after the dispatches added so far: `work` runs on the CPU
   // between the GPU work before and after it. See EventStep for the memory
   // and failure contract.
@@ -202,7 +211,7 @@ public:
             HostStepGpu gpu = HostStepGpu::Idle,
             std::function<void()> then = {}) {
     events_.push_back({dispatches_.size(), {}, 0, EventStep::Kind::Host,
-                       std::move(work), std::move(timed), gpu,
+                       false, std::move(work), std::move(timed), gpu,
                        std::move(then)});
   }
 
@@ -212,11 +221,11 @@ public:
   // ComputeDispatch::patchableBytes). RICHENGINE_PATCHABLE_OFF makes the
   // dispatch non-bakeable instead — the pre-patchable behavior of a
   // suspension — for A/B measurement.
-  template <class Params>
-  void addPatchable(std::string pipeline, BufferList buffers,
+  template <class Pipeline, class Params>
+  void addPatchable(Pipeline &&pipeline, BufferList buffers,
                     const Params &params, DispatchSize groups,
                     DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    add(std::move(pipeline), std::move(buffers), params, groups, threads);
+    add(std::forward<Pipeline>(pipeline), std::move(buffers), params, groups, threads);
     static const bool disabled = tuning().patchableOff;
     if (disabled) {
       dispatches_.back().bakeable = false;
@@ -225,11 +234,11 @@ public:
     }
   }
 
-  template <BufferVector Buffers, class Params>
-  void addPatchable(std::string pipeline, Buffers &&buffers,
+  template <class Pipeline, BufferVector Buffers, class Params>
+  void addPatchable(Pipeline &&pipeline, Buffers &&buffers,
                     const Params &params, DispatchSize groups,
                     DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    addPatchable(std::move(pipeline),
+    addPatchable(std::forward<Pipeline>(pipeline),
                  bufferList(std::forward<Buffers>(buffers)), params, groups,
                  threads);
   }
@@ -239,43 +248,45 @@ public:
   // view's start — written by an earlier kernel of the same command or a
   // previous command. `groups` remains the recorded bound the snapshots
   // compare. Indirect dispatches cannot join a span.
-  template <class Params>
-  void addIndirect(std::string pipeline, BufferList buffers,
+  template <class Pipeline, class Params>
+  void addIndirect(Pipeline &&pipeline, BufferList buffers,
                    const Params &params, MetalBuffer grid,
                    DispatchSize threads = {kDefaultThreads, 1, 1},
                    DispatchSize groups = {1, 1, 1}) {
-    add(std::move(pipeline), std::move(buffers), params, groups, threads);
+    add(std::forward<Pipeline>(pipeline), std::move(buffers), params, groups, threads);
     ComputeDispatch &dispatch = dispatches_.back();
     if (dispatch.bakeable || dispatch.gpuSpan)
       throw std::invalid_argument("indirect dispatch cannot join a span");
     dispatch.indirectGrid = std::move(grid);
   }
 
-  template <BufferVector Buffers, class Params>
-  void addIndirect(std::string pipeline, Buffers &&buffers,
+  template <class Pipeline, BufferVector Buffers, class Params>
+  void addIndirect(Pipeline &&pipeline, Buffers &&buffers,
                    const Params &params, MetalBuffer grid,
                    DispatchSize threads = {kDefaultThreads, 1, 1},
                    DispatchSize groups = {1, 1, 1}) {
-    addIndirect(std::move(pipeline),
+    addIndirect(std::forward<Pipeline>(pipeline),
                 bufferList(std::forward<Buffers>(buffers)), params,
                 std::move(grid), threads, groups);
   }
 
   // Like add() with no parameter payload, but GPU-sized as addIndirect().
-  void addIndirect(std::string pipeline, BufferList buffers,
+  template <class Pipeline>
+  void addIndirect(Pipeline &&pipeline, BufferList buffers,
                    MetalBuffer grid,
                    DispatchSize threads = {kDefaultThreads, 1, 1}) {
     ComputeDispatch &dispatch =
-        push(std::move(pipeline), std::move(buffers), {1, 1, 1}, threads);
+        push(std::forward<Pipeline>(pipeline), std::move(buffers), {1, 1, 1},
+             threads);
     if (dispatch.bakeable || dispatch.gpuSpan)
       throw std::invalid_argument("indirect dispatch cannot join a span");
     dispatch.indirectGrid = std::move(grid);
   }
 
-  template <BufferVector Buffers>
-  void addIndirect(std::string pipeline, Buffers &&buffers, MetalBuffer grid,
+  template <class Pipeline, BufferVector Buffers>
+  void addIndirect(Pipeline &&pipeline, Buffers &&buffers, MetalBuffer grid,
                    DispatchSize threads = {kDefaultThreads, 1, 1}) {
-    addIndirect(std::move(pipeline),
+    addIndirect(std::forward<Pipeline>(pipeline),
                 bufferList(std::forward<Buffers>(buffers)), std::move(grid),
                 threads);
   }
@@ -351,10 +362,26 @@ private:
     return list;
   }
 
-  ComputeDispatch &push(std::string pipeline, BufferList buffers,
+  std::string_view pipelineView(std::string_view pipeline) noexcept {
+    return pipeline;
+  }
+  std::string_view pipelineView(const char *pipeline) noexcept {
+    return pipeline;
+  }
+  std::string_view pipelineView(std::string &&pipeline) {
+    ownedPipelineNames_.push_back(std::move(pipeline));
+    return ownedPipelineNames_.back();
+  }
+  std::string_view pipelineView(const std::string &pipeline) {
+    ownedPipelineNames_.push_back(pipeline);
+    return ownedPipelineNames_.back();
+  }
+
+  template <class Pipeline>
+  ComputeDispatch &push(Pipeline &&pipeline, BufferList buffers,
                         DispatchSize groups, DispatchSize threads) {
     ComputeDispatch &dispatch = dispatches_.emplace_back();
-    dispatch.pipelineName = std::move(pipeline);
+    dispatch.pipelineName = pipelineView(std::forward<Pipeline>(pipeline));
     dispatch.threadgroups = groups;
     dispatch.threadsPerThreadgroup = threads;
     dispatch.bakeable =
@@ -384,8 +411,10 @@ private:
     return payloadChunks_.back().get() + offset;
   }
 
-  void step(SharedEvent event, uint64_t value, EventStep::Kind kind) {
-    events_.push_back({dispatches_.size(), std::move(event), value, kind});
+  void step(SharedEvent event, uint64_t value, EventStep::Kind kind,
+            bool splitBefore = false) {
+    events_.push_back(
+        {dispatches_.size(), std::move(event), value, kind, splitBefore});
   }
 
   static constexpr size_t kPayloadChunkBytes = 16 * 1024;
@@ -397,6 +426,7 @@ private:
   std::vector<std::unique_ptr<std::byte[]>> payloadChunks_;
   size_t payloadChunkBytes_ = 0;
   size_t payloadUsed_ = 0;
+  std::list<std::string> ownedPipelineNames_;
   std::vector<ComputeDispatch> dispatches_;
   std::vector<EventStep> events_;
 };

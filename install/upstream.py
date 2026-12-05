@@ -337,6 +337,103 @@ def _jsonable(value):
     return value
 
 
+# The quantizations publishers ship their qwen4exp MTP sidecars in, in the
+# order one stands in when the target's own quant has none: the draft's
+# acceptance depends little on its quantization, so the better precision
+# wins after the exact match.
+_MTP_SIDECAR_PREFERENCE = ("Q8_0", "Q4_0", "BF16")
+
+
+def _mtp_sidecar(repo, header, family, logical_name):
+    """The repository file of the mtp-*.gguf sidecar matching a qwen4exp
+    target, when the family binds the embedded NextN block as its draft and
+    the selected GGUF ships no such block: ggml-org's Qwen4-35B-A3B quants
+    publish the block as a separate file, which the runtime plans with the
+    embedded block's image (it keeps the trunk's blk.<layers> numbering).
+    None when the block is embedded, the family binds another draft without
+    an MTP fallback or no sidecar serves the target. A sidecar is data for
+    the draft alone, so a missing or unusable one warns rather than failing
+    the install; the variant then serves with the Null draft as before."""
+    if (
+        (family.draft is not None and not family.mtp_fallback)
+        or gguf.text_architecture(header) != "qwen4exp"
+    ):
+        return None
+    layers = gguf.loaded_layers(header, "qwen4exp")
+    nextn = f"blk.{layers}.nextn.eh_proj.weight"
+    if header.values.get("qwen4exp.nextn_predict_layers", 0) and nextn in header.tensors:
+        return None
+    candidates = {}
+    for name in sorted(repo.files):
+        if not name.endswith(".gguf") or name.count("/") > 1:
+            continue
+        stem = Path(name).stem
+        if stem.lower().split("-", 1)[0] != "mtp":
+            continue
+        candidates.setdefault(stem.split("-")[-1].upper(), name)
+    if not candidates:
+        models.warn(
+            f"{repo.name} ships no MTP sidecar for {logical_name}, whose GGUF "
+            "lacks the embedded NextN block; the MTP draft is unavailable for "
+            "this variant"
+        )
+        return None
+    wanted = Path(logical_name).stem.split("-")[-1].upper()
+    ordered = []
+    if wanted in candidates:
+        ordered.append(candidates[wanted])
+    for quant in _MTP_SIDECAR_PREFERENCE:
+        if quant in candidates and candidates[quant] not in ordered:
+            ordered.append(candidates[quant])
+    if not ordered:
+        models.warn(
+            f"no MTP sidecar matches {logical_name} "
+            f"(found: {', '.join(sorted(candidates))}); "
+            "the MTP draft is unavailable for this variant"
+        )
+        return None
+    # Each candidate's own header costs a few range requests and saves a
+    # download: the block must sit at the trunk end's layer index with the
+    # architecture the target's image plan reads, in tensor types the
+    # planner accepts (its hyper injection rows dequantize only Q8_0/Q4_K,
+    # which rules a Q4_0 sidecar out).
+    unusable = []
+    for name in ordered:
+        try:
+            with repo.open(name) as stream:
+                sidecar = gguf.Metadata(stream, tensors=True)
+        except models.ModelError as error:
+            models.warn(f"cannot read the MTP sidecar {name}: {error}")
+            continue
+        if (
+            sidecar.values.get("general.architecture") == "qwen4exp"
+            and nextn in sidecar.tensors
+            and not any(
+                gguf.TENSOR_TYPES.get(kind) not in {"F32", "F16", "BF16", "Q8_0", "Q4_K"}
+                for stem in ("hc_attn", "hc_ffn")
+                for kind in [sidecar.tensors.get(f"blk.{layers}.{stem}_down_inject.weight")]
+                if kind is not None
+            )
+        ):
+            if wanted in candidates and name == candidates[wanted]:
+                print(f"Selected the MTP sidecar {models.accent(name)}.", flush=True)
+            else:
+                print(
+                    f"Note · no usable MTP sidecar in {wanted}; using "
+                    f"{models.accent(name)} — the draft's quantization need not "
+                    "match the target's.",
+                    flush=True,
+                )
+            return name
+        unusable.append(name)
+    models.warn(
+        f"no usable MTP sidecar for {logical_name} "
+        f"(rejected: {', '.join(unusable)}); "
+        "the MTP draft is unavailable for this variant"
+    )
+    return None
+
+
 def inspect_target(repo, variant, language_only):
     """What the target repository supplies, from metadata alone: a GGUF
     header read by range requests, or an MLX config and shard index. A
@@ -395,6 +492,12 @@ def _gguf_target(repo, variant, language_only):
         layout.TARGET + "/" + Path(part).name: part
         for part in shard_names
     }
+    # A qwen4exp GGUF without the embedded NextN block pairs with the
+    # repository's mtp-*.gguf sidecar, linked as the assembly's draft; the
+    # file rides the target repository's revision, so it needs no draft
+    # source of its own.
+    if sidecar := _mtp_sidecar(repo, header, family, logical_name):
+        files[layout.DRAFT + "/" + Path(sidecar).name] = sidecar
     if not language_only:
         files[layout.GGUF_VISION], vision_header = select_vision(repo)
         _validate_processor(gguf.processor_config(vision_header), family)
@@ -977,6 +1080,12 @@ def _resolve_draft(family, selection, installed, target):
         )
     except models.ModelError as error:
         if not recorded:
+            if family.mtp_fallback:
+                models.warn(
+                    f"cannot resolve the {family.name} draft {name}; "
+                    f"using the target's MTP draft when it is present: {error}"
+                )
+                return None
             raise
         return hub.Repository(
             recorded["repo"],
@@ -1000,6 +1109,12 @@ def _draft(family, installed, draft):
                 return draft, _draft_files(draft, family)
         except models.ModelError as error:
             if not recorded:
+                if family.mtp_fallback:
+                    models.warn(
+                        f"cannot use the {family.name} draft {_at(draft)}; "
+                        f"using the target's MTP draft when it is present: {error}"
+                    )
+                    return None, {}
                 raise
             models.warn(
                 f"cannot use the {family.name} draft {_at(draft)}; "

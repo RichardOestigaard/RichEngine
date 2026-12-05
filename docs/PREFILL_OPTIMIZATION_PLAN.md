@@ -145,34 +145,39 @@ Research cross-check against standard serving techniques:
 - **MoE expert prefetch**: N/A, the 27B is dense (the 35B-A3B path already
   has `moe_gguf`/`moe_expert` kernels).
 
-## Apple Neural Engine offload — researched, not recommended
+## Apple Neural Engine offload — historical rejection, now shipped
 
-The standalone ANE (the Core ML "Neural Engine", distinct from the M5 GPU's
-in-core neural accelerators RichEngine already uses via `matmul2d`) is not a
-TTFT lever for this model:
+This section originally rejected ANE prefill as a TTFT lever. That conclusion
+predates the calibrated private-path split now shipped in the engine. Keep it
+as historical context only; the current measured implementation and results
+live in [performance.md](performance.md).
 
-- **Throughput**: ANE is a fixed-function fp16 engine, ~19 TFLOPS real peak
-  (M5, ~16 NE cores; marketed TOPS double-counts INT8, which it upconverts).
-  Measured LLM prefill via private API batching: ~268 tok/s on a 0.8B model
-  (AtomGradient hybrid-ane-mlx-bench, M2 Ultra). RichEngine already sustains
-  ~515 tok/s on a *27B*. On-chip SRAM ~32 MB cliffs throughput on large
-  weight matrices; a 27B's projections blow past it.
-- **Placement is expression-shaped**: CoreML decides ANE vs CPU/GPU by how
-  ops are written, not what they compute (arXiv 2608.22110). On macOS 26.3
-  `compute_units=ALL` routes LLM graphs to GPU anyway; genuine ANE requires
-  the undocumented, version-fragile private dispatch route (arXiv
-  2606.22283) — unshippable.
-- **GDN/DeltaNet layers** (48 of the 27B's 64 layers are linear attention)
-  have no ANE mapping; only the 16 full-attention layers' GEMMs could
-  theoretically offload, fragmenting the graph and adding KV/state
-  serialization (<30 ms per handoff in published work) between engines.
-- **The real benefit is concurrency and power, not latency**: ANE prefill
-  draws ~0.22 W GPU vs ~62 W, freeing the GPU to keep decoding — a
-  scheduling win for multi-request throughput, not single-request TTFT.
+Current status:
 
-Recommendation: do not pursue ANE offload for TTFT. Revisit only as a
-power/thermal play (sustained throughput under thermally constrained
-prefill) and only if a supported CoreML path ever batches it.
+- The private `_ANEClient` split is the default where calibration supports
+  it. It runs wide dense FFN channel units concurrently with the GPU split.
+- CoreAI is an opt-in compatibility path. It unlocks shapes the private path
+  rejects, but measured latency remains behind the private path where both
+  run.
+- MoE routed experts remain unsuitable: their narrow per-expert dispatches do
+  not amortize ANE evaluation cost.
+- GDN/DeltaNet recurrence remains on the GPU. Only dense static FFN work is
+  offloaded.
+- Decode kernels do not use this split. Decode remains GPU-first for
+  latency.
+
+The shipped design addresses the original objections:
+
+- It does not depend on CoreML placement heuristics.
+- It uses in-memory compilation through the private ANE path.
+- It uses large static row chunks rather than tiny dynamic dispatches.
+- It calibrates per model and machine before enabling.
+- It falls back to GPU-only execution on failure.
+- It uses device-visible shared events rather than host serialization.
+
+Remaining value is still broader than latency: concurrent execution frees GPU
+time and may reduce energy or thermal pressure. Those effects need separate
+power measurement; do not infer them from prefill latency alone.
 
 ## Free wins (no kernel work)
 

@@ -28,7 +28,7 @@ public:
 // The ggml type ids production names, as stored in GGUF tensor infos; the
 // rest are looked up in kGgmlTypes.
 namespace ggml {
-inline constexpr uint32_t kF32 = 0, kF16 = 1, kI32 = 26, kBF16 = 30, kPQ2_0 = 142;
+inline constexpr uint32_t kF32 = 0, kF16 = 1, kQ8_0 = 8, kQ4_K = 12, kI32 = 26, kBF16 = 30, kPQ2_0 = 142;
 // Not a ggml type: the private id marking a descriptor-prefixed section whose
 // planes are StorageN-packed affine q4 tiles, so an oQ image can hold a
 // projection the Affine64 kernels read (model/OqWrite.cpp).
@@ -145,6 +145,11 @@ public:
   [[nodiscard]] const std::vector<GgufTensor> &tensors() const noexcept { return tensors_; }
   [[nodiscard]] const GgufTensor *find(std::string_view name) const noexcept;
   [[nodiscard]] const GgufTensor &require(std::string_view name) const;
+  // Whether the architecture declares an appended NextN block and the
+  // trunk end's blk.<layers>.nextn.eh_proj tensor is embedded with it.
+  // A sidecar-only GGUF may declare the architecture's MTP support while
+  // shipping that block in a separate file.
+  [[nodiscard]] bool hasEmbeddedNextn(uint32_t trunkLayers) const;
 
 private:
   const WeightSource &source_;

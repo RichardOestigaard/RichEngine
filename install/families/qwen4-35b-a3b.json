@@ -1,0 +1,83 @@
+{
+  "name": "Qwen4-35B-A3B",
+  "repos": [
+    "ggml-org/Qwen4-35B-A3B-GGUF",
+    "unsloth/Qwen4-35B-A3B-GGUF"
+  ],
+  "note": "Production qwen4exp geometry over hidden 2048: 40 hybrid GDN/QSA layers, 256 routed experts top-8 at width 512, hyper-connections rank 256 and the PLE table at layer 1. GGUF-only initially; serving binds the embedded blk.40 MTP draft, so the GGUF must carry nextn_predict_layers=1.",
+  "signature": {
+    "model_type": "qwen4_exp_text",
+    "max_position_embeddings": 1048576,
+    "hidden_size": 2048,
+    "num_hidden_layers": 40,
+    "vocab_size": 248320,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 2,
+    "head_dim": 256,
+    "num_experts": 256,
+    "num_experts_per_tok": 8
+  },
+  "defaults": {
+    "quant": "Q4_K_M"
+  },
+  "mtp_fallback": true,
+  "draft": {
+    "repo": "RadixArk/Qwen4-35B-A3B-Dflash2",
+    "base": "dflash2",
+    "signature": {
+      "num_hidden_layers": 5,
+      "hidden_size": 2048,
+      "vocab_size": 248320,
+      "intermediate_size": 6144,
+      "num_attention_heads": 16,
+      "num_key_value_heads": 2,
+      "head_dim": 128,
+      "is_causal": true,
+      "dflash_config.selector_rank": 256,
+      "dflash_config.mask_token_id": 248077,
+      "dflash_config.target_layer_ids": [
+        19,
+        23,
+        27,
+        31,
+        35
+      ]
+    }
+  },
+  "serving": {
+    "think": {
+      "end": "</think>",
+      "open": "<think>",
+      "open_token": "<think>"
+    },
+    "tool_dialect": "qwen3-xml",
+    "vision": {
+      "pad_token": "<|image_pad|>",
+      "patch_size": 16,
+      "temporal_patch_size": 2,
+      "merge_size": 2,
+      "image_mean": [
+        0.5,
+        0.5,
+        0.5
+      ],
+      "image_std": [
+        0.5,
+        0.5,
+        0.5
+      ]
+    }
+  },
+  "tuning": [
+    "VERIFY_TREE",
+    "VERIFY_ALL_LIVE",
+    "ADAPTIVE_PROPOSALS",
+    "GPU_PREDRAFT",
+    "HEAD_FUSED",
+    "MTL4",
+    "GGUF_PACKED",
+    "SUBMIT_AHEAD",
+    "GDN_CHUNKED",
+    "PREFILL_FAST_INT8"
+  ]
+}

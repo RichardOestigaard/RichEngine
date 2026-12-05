@@ -28,6 +28,9 @@ Each <family>.json carries:
               think framing, the tool-call dialect's name (the dialect
               bodies live in server/tool_schema.py), the vision tower's
               preprocessing spec
+  mtp_fallback — true when the target architecture carries an embedded or
+              sidecar NextN block that remains the draft when the external
+              checkpoint cannot install
   tuning    — the family's autotune table: knob names from _knobs.json
               plus inline knob objects the family alone sweeps
 
@@ -123,6 +126,9 @@ class ModelFamily:
     # Upstream repository IDs known to publish the family — error messages
     # and install hints name them.
     repos: tuple[str, ...] = ()
+    # Whether an unavailable external draft falls back to the target's
+    # embedded or sidecar NextN block rather than failing the installation.
+    mtp_fallback: bool = False
 
 
 def _freeze(value):
@@ -194,6 +200,7 @@ def _load():
                 serving,
                 tuple(doc.get("tuning", ())),
                 tuple(doc.get("repos", ())),
+                doc.get("mtp_fallback", False),
             )
         )
     return tuple(result)

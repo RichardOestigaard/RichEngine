@@ -1185,7 +1185,7 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
     requireBytes(b.scratch.i8params, rows * groups * 16, "i8 params");
 
     const metal::DispatchSize rowTiles{rows / kAffinePrefillTileRows, 1, 1};
-    graph.add(std::string(kPrefillLinearI8Quant),
+    graph.add(kPrefillLinearI8Quant,
               {b.input, b.scratch.i8codes, b.scratch.i8codesLo,
                b.scratch.i8params},
               k, rowTiles, {256, 1, 1});
@@ -1205,7 +1205,7 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
     // dispatch parameters: the epilogue's bias term is then the same
     // sum * bias evaluation the bf16 tile runs, not the quantized split's
     // own dequantized sum.
-    graph.addParamsAt(std::string(kernel),
+    graph.addParamsAt(kernel,
                       {b.scratch.i8codes, b.scratch.i8codesLo,
                        b.scratch.i8params, weights.weights, weights.scales,
                        weights.biases, auxiliary, b.output, outSums, b.sums},
@@ -1224,7 +1224,7 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
       throw std::invalid_argument("only a gate/up plan emits a Table64 output");
     if (!(paired || (b.prepared.layout == LinearInput::Table64 &&
                      b.prepared.source.sameView(b.input))))
-      graph.add(std::string(kDecodeLinearQ4Prepare), {b.input, b.scratch.input, b.scratch.sums},
+      graph.add(kDecodeLinearQ4Prepare, {b.input, b.scratch.input, b.scratch.sums},
                 k, {k / 32, w.rows / kDecodeActivationRows, 1}, {128, 1, 1});
     if (emit) {
       requireBytes(b.output, tableBytes(n, rows), "intermediate table");
@@ -1327,7 +1327,7 @@ void Linear::addPrefillSums(metal::CommandGraph &graph, metal::MetalBuffer input
   const uint64_t storageRows = uint64_t{tiles} * kAffinePrefillTileRows;
   requireBytes(input, storageRows * consumer.inputSize * 2, "input");
   requireBytes(sums, storageRows * (consumer.inputSize / kQuantGroup) * 4, "sums");
-  graph.add(std::string(kPrefillLinearQ4Sums32), {input, sums}, consumer.inputSize, {tiles, 1, 1});
+  graph.add(kPrefillLinearQ4Sums32, {input, sums}, consumer.inputSize, {tiles, 1, 1});
 }
 PreparedInput Linear::addPrefill(metal::CommandGraph &graph, metal::MetalBuffer input, const Projection &p,
                                  metal::MetalBuffer output, metal::MetalBuffer sums, uint32_t rows,

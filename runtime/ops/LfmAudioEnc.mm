@@ -175,7 +175,7 @@ void LfmAudioEnc::addGemm(CommandGraph &graph, const char *pipeline,
 void LfmAudioEnc::addNorm(CommandGraph &graph, const MetalBuffer &input,
                           const MetalBuffer &weight, const MetalBuffer &output,
                           uint32_t rows) const {
-  graph.add(std::string(kLfmVisionRmsnorm), {input, weight, output},
+  graph.add(kLfmVisionRmsnorm, {input, weight, output},
             VisionNormParams{model_.layout.hiddenSize}, {rows, 1, 1});
 }
 
@@ -219,27 +219,27 @@ void LfmAudioEnc::encode(CommandGraph &graph, uint32_t melFrames,
   // slot first so every tap's weights load as one bf16x4.
   const uint64_t stageWeights = uint64_t{conv} * 9;
   const uint32_t columnsBase = uint32_t(stageWeights * 3);
-  graph.add(std::string(kLfmAudioConvWt),
+  graph.add(kLfmAudioConvWt,
             {model_.convInWeight, model_.convMidWeight, model_.convEndWeight,
              scratch(Scratch::MelBfloat)},
             LfmAudioCountParams{conv * 9}, elementwise(stageWeights * 3));
   // Stage 1 is a matmul: the gather writes one K=16 im2col row per output
   // position (nine taps plus seven zeros) and the m64n128 tensor matmul
   // applies the tap-major weights with bias.
-  graph.add(std::string(kLfmAudioStage1Im2col),
+  graph.add(kLfmAudioStage1Im2col,
             {mel, scratch(Scratch::MelBfloat)},
             LfmAudioConvParams{layout.melBins, melFrames, 1,
                                layout.melBins / 2, t2, conv, 0,
                                /*weight_offset=*/columnsBase},
             elementwise(64ull * t2 * 16));
-  graph.add(std::string(kLfmAudioStage1Mm),
+  graph.add(kLfmAudioStage1Mm,
             {scratch(Scratch::MelBfloat), scratch(Scratch::MelBfloat),
              model_.convInBias, scratch(Scratch::Stage1)},
             LfmAudioConvParams{layout.melBins, melFrames, 1,
                                layout.melBins / 2, t2, conv, 0,
                                /*weight_offset=*/columnsBase},
             {uint32_t(t2), conv / 128, 1});
-  graph.add(std::string(kLfmAudioConvDown),
+  graph.add(kLfmAudioConvDown,
             {scratch(Scratch::Stage1), scratch(Scratch::MelBfloat),
              model_.convMidBias, scratch(Scratch::Stage2)},
             LfmAudioConvParams{64, t2, conv, 32, t3, conv, /*input_mode=*/1,
@@ -248,7 +248,7 @@ void LfmAudioEnc::encode(CommandGraph &graph, uint32_t melFrames,
   addGemm(graph, kVisionGemmM64n128.data(), scratch(Scratch::Stage2),
           model_.linMidWeight, model_.linMidBias, scratch(Scratch::Stage2Out),
           context, conv, conv, 32 * t3, kGemmRowTile, kGemmColumnTile);
-  graph.add(std::string(kLfmAudioConvDown),
+  graph.add(kLfmAudioConvDown,
             {scratch(Scratch::Stage2Out), scratch(Scratch::MelBfloat),
              model_.convEndBias, scratch(Scratch::Stage3)},
             LfmAudioConvParams{32, t3, conv, 16, t4, conv, /*input_mode=*/1,
@@ -258,14 +258,14 @@ void LfmAudioEnc::encode(CommandGraph &graph, uint32_t melFrames,
           model_.linEndWeight, model_.linEndBias, scratch(Scratch::Stage3Out),
           context, conv, conv, 16 * t4, kGemmRowTile, kGemmColumnTile);
   const uint32_t rowsPad = roundUp(tokens, kGemmRowTile);
-  graph.add(std::string(kLfmAudioFlatten),
+  graph.add(kLfmAudioFlatten,
             {scratch(Scratch::Stage3Out), scratch(Scratch::Flat)},
             LfmAudioFlattenParams{tokens, t4, layout.melBins / kTower.tokenStride,
                                   conv, /*input_silu=*/1},
             elementwise(uint64_t{rowsPad} * flatWidth));
   // The residual stream starts at the lin_out projection: fp32 output,
   // bias fused, no zero-fill pass.
-  graph.add(std::string(kLfmAudioGemmLinOut),
+  graph.add(kLfmAudioGemmLinOut,
             {scratch(Scratch::Flat), model_.preEncodeWeight,
              model_.preEncodeBias, hiddenRows},
             VisionGemmParams{hidden, flatWidth},
@@ -283,7 +283,7 @@ void LfmAudioEnc::encode(CommandGraph &graph, uint32_t melFrames,
       addGemm(graph, kVisionGemmM64n128.data(), normalized, block.convPw1,
               model_.zeroBias, wide, context, 3 * hidden, hidden, tokens,
               kGemmRowTile, kGemmColumnTile);
-      graph.add(std::string(kLfmAudioConvBcx),
+      graph.add(kLfmAudioConvBcx,
                 {wide, block.convDw, normalized}, qkvParams,
                 elementwise(uint64_t{rowsPad} * hidden));
       addGemm(graph, kVisionGemmM64n128Residual.data(), normalized,
@@ -293,7 +293,7 @@ void LfmAudioEnc::encode(CommandGraph &graph, uint32_t melFrames,
       // Same fusion as the vision tower: one 1536-wide GEMM writes the
       // [Q | K | V] rows across the contiguous Query/Key/Value slots.
       const MetalBuffer &fusedQkv = scratch(Scratch::Query);
-      graph.add(std::string(kLfmAudioGemmQkv),
+      graph.add(kLfmAudioGemmQkv,
                 {normalized, block.query, block.key, block.value, fusedQkv},
                 VisionGemmParams{hidden + 2 * kvWidth, hidden},
                 {(tokens + kGemmRowTile - 1) / kGemmRowTile,
@@ -301,16 +301,16 @@ void LfmAudioEnc::encode(CommandGraph &graph, uint32_t melFrames,
       // Per-head q/k RMSNorm, NEOX rope over all 96 dims and the GQA
       // scatter in one 96-thread group per (token, head); padded rows
       // write zeros.
-      graph.add(std::string(kLfmAudioQkvPrepare),
+      graph.add(kLfmAudioQkvPrepare,
                 {fusedQkv, fusedQkv, fusedQkv, block.queryNorm,
                  block.keyNorm, scratch(Scratch::Queries),
                  scratch(Scratch::Keys), scratch(Scratch::Values)},
                 qkvParams, {padded * layout.heads, 1, 1}, {96, 1, 1});
-      graph.add(std::string(kLfmAudioAttention),
+      graph.add(kLfmAudioAttention,
                 {scratch(Scratch::Queries), scratch(Scratch::Keys),
                  scratch(Scratch::Values), scratch(Scratch::Attention)},
                 attentionParams, {tokens * layout.heads, 1, 1}, {32, 1, 1});
-      graph.add(std::string(kLfmAudioAttentionPack),
+      graph.add(kLfmAudioAttentionPack,
                 {scratch(Scratch::Attention), context}, qkvParams,
                 elementwise(uint64_t{rowsPad} * hidden));
       addGemm(graph, kVisionGemmM64n128Residual.data(), context,
@@ -337,7 +337,7 @@ void LfmAudioEnc::encode(CommandGraph &graph, uint32_t melFrames,
   // a.post_ln (RMSNorm) then the mm.a.mlp projector: LayerNorm(eps 1e-5,
   // bias) -> hidden -> outputHidden with GELU(erf) -> outputHidden.
   addNorm(graph, hiddenRows, model_.postNorm, normalized, tokens);
-  graph.add(std::string(kLfmAudioLayerNorm),
+  graph.add(kLfmAudioLayerNorm,
             {normalized, model_.projectorNorm.weight, model_.projectorNorm.bias,
              normalized},
             LfmAudioCountParams{hidden}, {tokens, 1, 1});

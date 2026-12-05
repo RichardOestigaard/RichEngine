@@ -120,10 +120,12 @@ struct RuntimeResourcesConfig {
   // The process's existing pressure observer runs before resource assembly;
   // it only publishes a level. Bootstrap checks it at Metal operation
   // boundaries; after Ready the transport control handler keeps it current.
-  // The host's reclaimable memory, sampled before resource assembly, at every
-  // Metal operation during startup, and by the governor afterwards.
+  // The host's hot-memory availability, sampled before resource assembly, at
+  // every Metal operation during startup, and by the governor afterwards.
+  // Startup weights, arenas and governed cache/batch growth are long-lived:
+  // they must not spend future compression credit or compressor-held bytes.
   MemoryGovernor::HostAvailableMemoryProvider hostAvailableMemory =
-      queryHostAvailableMemory;
+      queryHotAvailableMemory;
   std::function<MemoryPressure()> memoryPressure;
   std::function<bool()> cancelled;
 };

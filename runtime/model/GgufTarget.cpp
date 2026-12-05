@@ -2,6 +2,8 @@
 #include "model/GgufExpertStream.hpp"
 #include "model/GgufPreparation.hpp"
 
+#include "metal/abi/Gguf.h"
+
 #include <algorithm>
 #include <cctype>
 
@@ -90,6 +92,10 @@ gguf::TargetGeometry ggufTargetGeometry(const TargetLayout &layout) {
     geometry.pleHeadsPerNgram = layout.pleHeadsPerNgram;
     geometry.pleHeadDimension = layout.pleHeadDimension;
     geometry.pleConvolutionTaps = layout.pleConvolutionTaps;
+    // qwen4exp GGUFs that embed the Nextn block carry it at blk.layers;
+    // planMtpImage validates the metadata/tensor inventory when a family
+    // binds it as the draft.
+    geometry.mtpLayers = 1;
   }
   if (layout.ggufArch == "nemotron_h_moe") {
     // The nemotron extras: the MoE-only blocks' mask, the Mamba-2
@@ -282,7 +288,10 @@ GgufPleTableRows GgufTargetLoader::pleTableRows() const {
   const GgufFile file(planned_->parts());
   const GgufTensor *tensor = file.find("per_layer_token_embd.weight");
   if (!tensor) throw GgufError("target GGUF lacks per_layer_token_embd.weight");
-  const uint32_t format = gguf_format_of(tensor->type);
+  uint32_t format = gguf_format_of(tensor->type);
+  // llama.cpp's ggml type 6 is Q5_0, which only the PLE row gather consumes.
+  if (format == GGUF_FMT_COUNT && tensor->type == 6)
+    format = GGUF_FMT_Q50_EMBED;
   if (format == GGUF_FMT_COUNT || tensor->columns() != planned_->geometry.pleHeadDimension ||
       tensor->bytes % tensor->rows())
     throw GgufError("target GGUF PLE table rows are inconsistent");
@@ -300,8 +309,13 @@ GgufPleTableRows GgufTargetLoader::pleTableRows() const {
   return rows;
 }
 
+bool GgufTargetLoader::hasMtp() const {
+  const GgufFile file(planned_->parts());
+  return file.hasEmbeddedNextn(planned_->geometry.layers);
+}
+
 WeightFile GgufTargetLoader::mtp() {
-  const GgufFile file(planned_->source);
+  const GgufFile file(planned_->parts());
   const gguf::Image plan = gguf::planMtpImage(file, planned_->geometry);
   return images_.load({"target/" + plan.name, plan.magic, plan.layer, plan.type, plan.bytes,
                        [&backend = backend_, planned = planned_, plan](std::span<uint8_t>,
@@ -309,6 +323,37 @@ WeightFile GgufTargetLoader::mtp() {
                          writeGgufImage(backend, planned->source, buffer, plan);
                          planned->source.checkUnchanged();
                        }});
+}
+
+std::filesystem::path findMtpSidecarGguf(const std::filesystem::path &directory) {
+  std::error_code error;
+  if (!std::filesystem::is_directory(directory, error)) return {};
+  std::filesystem::path found;
+  for (const auto &entry : std::filesystem::directory_iterator(directory, error)) {
+    if (entry.path().extension() != ".gguf") continue;
+    if (!found.empty())
+      throw GgufError("draft directory holds more than one GGUF: " + directory.string());
+    found = entry.path();
+  }
+  if (error) throw GgufError("cannot list draft directory: " + directory.string());
+  return found;
+}
+
+WeightFile loadGgufMtpSidecarImage(metal::MetalBackend &backend, WeightImages &images,
+                                   const std::filesystem::path &path,
+                                   const gguf::TargetGeometry &geometry) {
+  // The sidecar is one self-contained GGUF whose MTP block keeps the trunk
+  // GGUF's blk.<layers> numbering, so the embedded block's image plan
+  // applies unchanged; the embedding and output head it also ships are
+  // never read.
+  auto source = std::make_shared<WeightSource>(path);
+  const GgufFile file(*source);
+  const gguf::Image plan = gguf::planMtpImage(file, geometry);
+  return images.load({"draft/" + plan.name, plan.magic, plan.layer, plan.type, plan.bytes,
+                      [&backend, source, plan](std::span<uint8_t>, const metal::MetalBuffer &buffer) {
+                        writeGgufImage(backend, *source, buffer, plan);
+                        source->checkUnchanged();
+                      }});
 }
 
 } // namespace richengine::model

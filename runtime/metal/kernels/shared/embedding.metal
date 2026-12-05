@@ -141,6 +141,21 @@ struct GgufEmbedQ6K {
     return bfloat(float(d) * float(sc) * float(int(lo | (hi << 4)) - int(Zero)));
   }
 };
+// block_q5_0: half d | uint32 qh | uchar qs[16]; low nibbles plus one high
+// bit per weight, zero point 16.
+struct GgufEmbedQ50 {
+  enum : uint { Weights = 32, Bytes = 22, D = 0, High = 2, Codes = 6, Zero = 16 };
+  __attribute__((always_inline)) static bfloat value(device const uchar *block, uint dim) {
+#pragma clang fp reassociate(off)
+    const uint l = dim % Weights;
+    const half d = gguf_half(block, D);
+    const uint qh = uint(block[High]) | (uint(block[High + 1]) << 8) |
+                    (uint(block[High + 2]) << 16) | (uint(block[High + 3]) << 24);
+    const uint q = ((block[Codes + l / 2] >> (4 * (l & 1))) & 15) |
+                   (((qh >> l) & 1) << 4);
+    return bfloat(float(d) * float(int(q) - int(Zero)));
+  }
+};
 // block_q8_0: half d | int8 qs[32].
 struct GgufEmbedQ80 {
   enum : uint { Weights = 32, Bytes = 34, D = 0, Codes = 2 };
@@ -309,6 +324,7 @@ __attribute__((always_inline)) inline void gguf_embedding(device const uint *tok
 GGUF_EMBEDDING_ENTRY(gguf_embed_q4k, GgufEmbedQ4K)
 GGUF_EMBEDDING_ENTRY(gguf_embed_q6k, GgufEmbedQ6K)
 GGUF_EMBEDDING_ENTRY(gguf_embed_q80, GgufEmbedQ80)
+GGUF_EMBEDDING_ENTRY(gguf_embed_q50, GgufEmbedQ50)
 GGUF_EMBEDDING_ENTRY(gguf_embed_q5k, GgufEmbedQ5K)
 GGUF_EMBEDDING_ENTRY(gguf_embed_q3k, GgufEmbedQ3K)
 GGUF_EMBEDDING_ENTRY(gguf_embed_q2k, GgufEmbedQ2K)

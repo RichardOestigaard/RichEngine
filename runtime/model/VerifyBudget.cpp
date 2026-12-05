@@ -1,5 +1,7 @@
 #include "model/VerifyBudget.hpp"
 
+#include "Env.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -117,10 +119,25 @@ std::optional<std::pair<double, double>> VerifyBudget::line(uint32_t lanes, bool
   const double seedSlope = (seed(lanes, last) - seed(lanes, first)) / double(last - first);
   const double priorSlope = seedSlope * meanTime / seed(lanes, static_cast<uint32_t>(std::lround(meanRows)));
   const double priorSpread = double(lanes) * lanes;
+  // Sparse-expert rows do not amortize like dense weight streaming: every
+  // live row adds routes to the batch union. Cross-lane collisions share
+  // some of those bytes, so price the marginal row floor at one lane plus
+  // half of each added lane rather than the seed's strong batch
+  // amortization. The fit may rise above this floor; it may not fall through
+  // it after a few memory-noisy cycles. RICHENGINE_VERIFY_LANE_COST_SHARE
+  // is each added lane's marginal row-cost fraction: 1 treats it as a full
+  // lane, 0 restores full per-lane amortization.
+  static const double laneCostShare = [] {
+    const char *value = std::getenv("RICHENGINE_VERIFY_LANE_COST_SHARE");
+    return value ? std::clamp(std::atof(value), 0.0, 1.0) : 0.5;
+  }();
+  const double laneUnionScale =
+      1.0 + laneCostShare * double(lanes - 1);
+  const double slopeFloor = priorSlope * laneUnionScale;
   const double slope = std::max(
-      (cost.weight * covariance + kPriorCycles * priorSpread * priorSlope) /
+      (cost.weight * covariance + kPriorCycles * priorSpread * priorSlope * laneUnionScale) /
           (cost.weight * spread + kPriorCycles * priorSpread),
-      0.0);
+      slopeFloor);
   return std::pair{meanTime - slope * meanRows, slope};
 }
 

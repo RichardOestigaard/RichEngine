@@ -193,6 +193,8 @@ PIXTRAL_PATTERN = (
 )
 TOKENIZER_PROFILES = {
     "qwen35": ((QWEN35_PATTERN,), True),
+    # Qwen4's compatibility BPE uses the qwen35 split without NFC.
+    "qwen4": ((QWEN35_PATTERN,), False),
     "minicpm5": (MINICPM5_PATTERNS, False),
     "lfm2": (LFM2_PATTERNS, False),
     "maxwell-moe": (MAXWELL_PATTERNS, False),
@@ -1163,6 +1165,7 @@ EMBEDDING_TYPES = {
     "Q8_0",
     "Q4_0",
     "Q4_1",
+    "Q5_0",
     "IQ3_S",
     "IQ4_NL",
     "IQ4_XS",
@@ -1368,6 +1371,20 @@ QWEN4_LAYER_TENSORS = {
         ("inject", QWEN4_FLOAT_ROW_TYPES),
     )
 }
+# The official llama.cpp conversion fuses each GDN layer's qkv and gate
+# projections, its beta and alpha projections, and each hyper-connection's
+# down and injection rows. The runtime image planner splits them back into
+# the sections the positional loader reads; RCO GGUFs carry the split names.
+QWEN4_FUSED_GDN_TENSORS = {
+    "attn_qkv_gate.weight": QUANTIZED_TYPES,
+    "ssm_beta_alpha.weight": QUANTIZED_TYPES | {"F32", "BF16"},
+    "ssm_conv1d.weight": F32,
+    "ssm_a": F32,
+    "ssm_dt.bias": F32,
+    "ssm_norm.weight": F32,
+    "ssm_out.weight": QUANTIZED_TYPES,
+}
+
 QWEN4_INDEXER_TENSORS = {
     "indexer.q_proj.weight": QWEN4_FLOAT_PROJECTION_TYPES,
     "indexer.k_proj.weight": QWEN4_FLOAT_PROJECTION_TYPES,
@@ -1524,17 +1541,28 @@ def _qwen4exp_tensors(metadata, layers):
     period = metadata.positive(arch + ".full_attention_interval")
     tensors = dict(QWEN4_MODEL_TENSORS)
     for layer in range(layers):
+        fused_gdn = f"blk.{layer}.attn_qkv_gate.weight" in metadata.tensors
         mixer = (
             ATTENTION_TENSORS | QWEN4_INDEXER_TENSORS
             if (layer + 1) % period == 0
-            else GDN_TENSORS
+            else QWEN4_FUSED_GDN_TENSORS if fused_gdn else GDN_TENSORS
         )
         ffn = (
             QWEN4_FUSED_MOE_TENSORS
             if f"blk.{layer}.ffn_gate_up_exps.weight" in metadata.tensors
             else MOE_TENSORS
         )
-        parts = dict(QWEN4_LAYER_TENSORS | mixer | ffn)
+        fused_hyper = f"blk.{layer}.hc_attn_down_inject.weight" in metadata.tensors
+        hyper = {}
+        for part in ("attn", "ffn"):
+            hyper[f"hc_{part}_norm.weight"] = QWEN4_NORM_TYPES
+            hyper[f"hc_{part}_up.weight"] = QWEN4_FORMAT_TYPES
+            if fused_hyper:
+                hyper[f"hc_{part}_down_inject.weight"] = QWEN4_FORMAT_TYPES
+            else:
+                hyper[f"hc_{part}_down.weight"] = QWEN4_FORMAT_TYPES
+                hyper[f"hc_{part}_inject.weight"] = QWEN4_FLOAT_ROW_TYPES
+        parts = dict(hyper | mixer | ffn)
         # RCO writes the qwen4exp routers BF16 rather than F32. They are
         # float rows in either case, widened exactly where the runtime reads
         # fp32.

@@ -41,7 +41,7 @@ void NgramEmbedding::addGate(metal::CommandGraph &graph,
                              metal::MetalBuffer convolutionInput,
                              NgramShape shape, uint32_t rows) {
   requireShape(shape);
-  graph.add(std::string(kNgramEmbeddingGate),
+  graph.add(kNgramEmbeddingGate,
             {std::move(key), std::move(value), std::move(streams),
              keyNorm.buffer, queryNorm.buffer, convolutionNorm.buffer,
              std::move(gated), std::move(convolutionInput)},
@@ -59,7 +59,7 @@ void NgramEmbedding::addConvolution(metal::CommandGraph &graph,
   requireShape(shape);
   const bool writeHistory = static_cast<bool>(historyOut);
   const uint32_t gridRows = rows + (writeHistory ? shape.history() : 0);
-  graph.add(std::string(kNgramEmbeddingConv),
+  graph.add(kNgramEmbeddingConv,
             {std::move(convolutionInput), historyIn,
              writeHistory ? historyOut : historyIn, std::move(taps),
              std::move(gated), std::move(streams)},
@@ -75,7 +75,7 @@ void NgramEmbedding::addHistory(metal::CommandGraph &graph,
   requireShape(shape);
   if (!rows)
     throw std::invalid_argument("invalid n-gram embedding history");
-  graph.add(std::string(kNgramEmbeddingHistory),
+  graph.add(kNgramEmbeddingHistory,
             {std::move(convolutionInput), std::move(historyIn),
              std::move(historyOut)},
             ngramParams(shape, rows, true),
@@ -105,7 +105,7 @@ void NgramEmbedding::addCommit(metal::CommandGraph &graph,
                                metal::MetalBuffer historyOut,
                                metal::MetalBuffer retained, NgramShape shape) {
   requireShape(shape);
-  graph.add(std::string(kNgramEmbeddingCommit),
+  graph.add(kNgramEmbeddingCommit,
             {std::move(convolutionInput), std::move(historyIn),
              std::move(historyOut), std::move(retained)},
             ngramParams(shape, 0, true),
@@ -122,7 +122,7 @@ void NgramEmbedding::addHash(metal::CommandGraph &graph,
       heads > NGRAM_EMBEDDING_MAXIMUM_HEADS ||
       params.ngram > NGRAM_EMBEDDING_MAXIMUM_NGRAM)
     throw std::invalid_argument("invalid n-gram hash");
-  graph.add(std::string(kNgramEmbeddingHash),
+  graph.add(kNgramEmbeddingHash,
             {std::move(tokens), std::move(before), std::move(indices)}, params,
             {groups(params.rows), 1, 1}, {kThreads, 1, 1});
 }

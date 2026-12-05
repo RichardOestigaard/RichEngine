@@ -14,6 +14,7 @@
 #include "model/DraftRuntime.hpp"
 #include "model/MaxwellMtpDraft.hpp"
 #include "model/NemotronMtpDraft.hpp"
+#include "model/Qwen4MtpDraft.hpp"
 #include "model/NullDraft.hpp"
 
 #include <type_traits>
@@ -51,11 +52,14 @@ std::unique_ptr<DraftRuntime> makeDraftRuntime(
           } else if constexpr (std::is_same_v<Weights,
                                               MaxwellMtpDraftWeights>) {
             return std::make_unique<MaxwellMtpDraft>(w, backend, operators);
+          } else if constexpr (std::is_same_v<Weights,
+                                               NemotronMtpDraftWeights>) {
+            return std::make_unique<NemotronMtpDraft>(w, backend, operators);
           } else {
             static_assert(
-                std::is_same_v<Weights, NemotronMtpDraftWeights>,
+                std::is_same_v<Weights, Qwen4MtpDraftWeights>,
                 "every draft weights alternative constructs its runtime");
-            return std::make_unique<NemotronMtpDraft>(w, backend, operators);
+            return std::make_unique<Qwen4MtpDraft>(w, backend, operators);
           }
         }
       },

@@ -46,6 +46,8 @@ class PackedExpertStore;
 class ExpertStagingPool;
 
 struct ExpertArenaStageTiming final {
+  uint64_t mutexWaitNanoseconds = 0;
+  uint64_t mutexHoldNanoseconds = 0;
   uint64_t claimNanoseconds = 0;
   uint64_t storeNanoseconds = 0;
   uint64_t copyNanoseconds = 0;
@@ -83,6 +85,13 @@ struct ExpertArenaStageTiming final {
   // the victim exact demand would have needed without the readahead hit; it
   // must not be an additional wrong-preference cost.
   uint64_t copyBytes = 0;
+  // Measurement-only mincore coverage of this stage's destination slots,
+  // sampled after claims and before any write. Page-rounded coverage can
+  // slightly exceed the logical slots at unaligned span ends.
+  uint64_t stageDestinationScannedBytes = 0;
+  uint64_t stageDestinationIncoreBytes = 0;
+  uint32_t stageDestinationSlots = 0;
+  uint32_t stageDestinationErrors = 0;
 };
 
 // One device-readahead placement attempt's victim behavior. Demand-resident
@@ -127,6 +136,9 @@ struct ExpertArenaOptions final {
   uint32_t waterfillMinimumSlots = 192;
   uint64_t waterfillFreezeAvailableBytes = uint64_t{8} << 30;
   uint64_t waterfillFullAvailableBytes = uint64_t{14} << 30;
+  // Hot host availability for growth decisions: no future compression credit
+  // and no compressor-occupied bytes. The freeze/full watermarks are denominated
+  // in that conservative figure.
   std::function<std::optional<uint64_t>()> hostAvailableMemory;
 };
 
@@ -139,6 +151,38 @@ struct ExpertArenaWaterfillStats final {
   uint64_t mandatoryGrownSlots = 0;
   uint64_t frozenSamples = 0;
   uint64_t hostAvailableBytes = 0;
+  uint64_t releaseEvents = 0;
+  uint64_t releasedChunks = 0;
+  uint64_t releasedBytes = 0;
+  uint64_t compactionMovedExperts = 0;
+  uint64_t compactionEvictedExperts = 0;
+  uint64_t releaseDeferred = 0;
+};
+
+struct ExpertArenaContentionStats final {
+  uint64_t slotLookupCalls = 0;
+  uint64_t slotLookupWaitNanoseconds = 0;
+  uint64_t slotLookupMaxNanoseconds = 0;
+};
+
+// Measurement-only physical residency of the materialized chunk backing.
+// materializedBytes is logical chunk payload; scannedBytes is its page-aligned
+// mincore coverage. incoreBytes is the resident part of that coverage.
+struct ExpertArenaPhysicalStats final {
+  uint64_t materializedBytes = 0;
+  uint64_t scannedBytes = 0;
+  uint64_t incoreBytes = 0;
+  uint32_t materializedChunks = 0;
+  uint32_t failedChunks = 0;
+  uint64_t samples = 0;
+  uint64_t commandInFlightSkips = 0;
+  uint64_t mutexBusySkips = 0;
+  bool commandInFlight = false;
+  bool mutexBusy = false;
+
+  [[nodiscard]] double incoreRatio() const noexcept {
+    return scannedBytes ? double(incoreBytes) / double(scannedBytes) : 0.0;
+  }
 };
 
 class ExpertArena final {
@@ -180,6 +224,22 @@ public:
   // Dynamic exact-demand waterfill state. Without the option activeSlots
   // equals capacitySlots and the counters stay zero.
   [[nodiscard]] ExpertArenaWaterfillStats waterfillStats() const;
+  // Pressure-driven waterfill release. These entry points are for the
+  // engine's command-free memory-control pass: they compact exact-demand
+  // residents below the highest grown chunk, retire speculative ownership
+  // there, release that chunk's Metal backing, and leave the lazy-restore
+  // path to rematerialize it if later demand grows again. Both return the
+  // released backing bytes. They are noops unless waterfill is enabled.
+  uint64_t releaseAboveFloor();
+  uint64_t releaseToFloor();
+  // Measurement-only mutex contention counters, enabled by
+  // RICHENGINE_EXPERT_CONTENTION=1. Zeroed otherwise.
+  [[nodiscard]] ExpertArenaContentionStats contentionStats() const noexcept;
+  // Measurement-only physical residency. physicalStats scans only at a
+  // command-free, uncontended point and updates the cached aggregate;
+  // cachedPhysicalStats never scans or blocks.
+  [[nodiscard]] ExpertArenaPhysicalStats physicalStats() const noexcept;
+  [[nodiscard]] ExpertArenaPhysicalStats cachedPhysicalStats() const noexcept;
 
   // The device slot of `expert`, or UINT32_MAX while it holds none.
   [[nodiscard]] uint32_t slotOf(uint32_t expert) const;
@@ -302,14 +362,24 @@ private:
   // Decayed exact-use evidence for victim scoring. One decode-step load
   // decays the prior trace once, then each distinct routed expert receives
   // one unit. This captures reuse beyond the one-step temporal horizon.
-  void noteDemandUseLocked(const std::unordered_set<uint32_t> &distinct,
+  void noteDemandUseLocked(std::span<const uint32_t> distinct,
                            uint64_t load);
-  // Raises the exact-demand slot ceiling toward the host-memory watermark.
-  // Growth is monotonic: lowering the ceiling cannot release an already
-  // materialized shared chunk, so pressure instead freezes further growth.
+  // Raises or lowers the exact-demand slot ceiling toward the host-memory
+  // watermark. Lowering the ceiling still cannot release memory by itself:
+  // command-free release compacts residents and detaches whole chunks.
   // `requiredSlots` is exact-demand capacity correctness requires regardless
   // of host pressure; `missingSlots` is the opportunistic growth signal.
   void updateWaterfillLocked(uint32_t requiredSlots, uint32_t missingSlots);
+  // Waterfill release helpers. Every one runs with mutex_ held and never
+  // touches a chunk whose slots still have owners or unresolved readahead.
+  [[nodiscard]] bool chunkEmptyLocked(uint32_t chunk) const noexcept;
+  uint64_t releaseEmptyChunkLocked(uint32_t chunk);
+  uint64_t releaseEmptyChunksLocked(uint32_t maximumChunks);
+  bool retireReadaheadAboveLocked(uint32_t firstSlot);
+  void dropSpeculativeAboveLocked(uint32_t firstSlot);
+  [[nodiscard]] bool demandReadaheadInFlightLocked() const noexcept;
+  bool compactDemandLocked(uint32_t slots);
+  uint64_t releaseAboveFloorLocked();
   static constexpr uint64_t kDemandProtectionTag = uint64_t{1} << 63;
   // Returns one completed speculative slot. In reserved mode the search is
   // limited to the high reserve and prefers never-consumed speculation; the
@@ -339,6 +409,10 @@ private:
                                 std::span<const uint32_t> ids, uint64_t load,
                                 uint32_t *adoptedOut = nullptr,
                                 uint32_t *publishedOut = nullptr);
+  // Measurement-only target-slot mincore, with mutex_ already held. The
+  // scan is page-granular and never touches residency or replacement state.
+  void sampleStageDestinationResidencyLocked(
+      std::span<const uint32_t> slots, ExpertArenaStageTiming &timing) const noexcept;
   PackedExpertTable table_;
   ExpertSlotPlanes planes_;
   ExpertChunkLayout layout_;
@@ -376,6 +450,12 @@ private:
   uint64_t waterfillMandatoryGrownSlots_ = 0;
   uint64_t waterfillFrozenSamples_ = 0;
   uint64_t waterfillHostAvailableBytes_ = 0;
+  uint64_t waterfillReleaseEvents_ = 0;
+  uint64_t waterfillReleasedChunks_ = 0;
+  uint64_t waterfillReleasedBytes_ = 0;
+  uint64_t waterfillCompactionMovedExperts_ = 0;
+  uint64_t waterfillCompactionEvictedExperts_ = 0;
+  uint64_t waterfillReleaseDeferred_ = 0;
   std::vector<uint32_t> slotOfExpert_; // experts entries, UINT32_MAX empty
   std::vector<uint32_t> expertOfSlot_; // layout_.slots entries, UINT32_MAX free
   // One byte per expert: resident bytes first came from device readahead and
@@ -411,6 +491,85 @@ private:
   // trace is victim evidence only; it never changes routing or expert bytes.
   std::vector<float> demandUseScores_;
   uint64_t demandUseLoad_ = 0;
+
+  // Dense per-stage scratch. Expert ids are already small dense integers,
+  // so generation-stamped arrays replace per-stage hash-table allocation;
+  // the arena mutex serializes every use, and a new generation makes stale
+  // entries unreachable after an exception.
+  struct StageScratch final {
+    static constexpr uint32_t kEmpty = UINT32_MAX;
+    uint32_t generation = 0;
+    std::vector<uint32_t> claimedStamp;
+    std::vector<uint32_t> claimedSlot;
+    std::vector<uint32_t> missingStamp;
+    std::vector<uint32_t> missingIndex;
+    std::vector<uint32_t> distinctStamp;
+    std::vector<uint32_t> distinct;
+
+    void begin(uint32_t experts) {
+      if (claimedStamp.size() != experts || claimedSlot.size() != experts ||
+          missingStamp.size() != experts || missingIndex.size() != experts ||
+          distinctStamp.size() != experts) {
+        claimedStamp.assign(experts, 0);
+        claimedSlot.assign(experts, kEmpty);
+        missingStamp.assign(experts, 0);
+        missingIndex.assign(experts, 0);
+        distinctStamp.assign(experts, 0);
+        generation = 0;
+      }
+      if (++generation == 0) {
+        std::fill(claimedStamp.begin(), claimedStamp.end(), 0);
+        std::fill(missingStamp.begin(), missingStamp.end(), 0);
+        std::fill(distinctStamp.begin(), distinctStamp.end(), 0);
+        generation = 1;
+      }
+      distinct.clear();
+    }
+
+    bool markDistinct(uint32_t expert) {
+      if (distinctStamp[expert] == generation) return false;
+      distinctStamp[expert] = generation;
+      distinct.push_back(expert);
+      return true;
+    }
+
+    void claim(uint32_t expert, uint32_t slot) {
+      claimedStamp[expert] = generation;
+      claimedSlot[expert] = slot;
+    }
+
+    [[nodiscard]] uint32_t claimed(uint32_t expert) const {
+      return claimedStamp[expert] == generation ? claimedSlot[expert] : kEmpty;
+    }
+
+    [[nodiscard]] bool hasMissingIndex(uint32_t expert) const {
+      return missingStamp[expert] == generation;
+    }
+
+    [[nodiscard]] uint32_t missingAt(uint32_t expert) const {
+      return missingIndex[expert];
+    }
+
+    void setMissingIndex(uint32_t expert, uint32_t index) {
+      missingStamp[expert] = generation;
+      missingIndex[expert] = index;
+    }
+  };
+  StageScratch stageScratch_;
+  mutable std::atomic<uint64_t> slotLookupCalls_{0};
+  mutable std::atomic<uint64_t> slotLookupWaitNanoseconds_{0};
+  mutable std::atomic<uint64_t> slotLookupMaxNanoseconds_{0};
+  // Last completed physical-residency scan. Atomics keep reporting off the
+  // arena mutex; their values are measurement snapshots, not synchronized
+  // accounting state.
+  mutable std::atomic<uint64_t> physicalMaterializedBytes_{0};
+  mutable std::atomic<uint64_t> physicalScannedBytes_{0};
+  mutable std::atomic<uint64_t> physicalIncoreBytes_{0};
+  mutable std::atomic<uint64_t> physicalMaterializedChunks_{0};
+  mutable std::atomic<uint64_t> physicalFailedChunks_{0};
+  mutable std::atomic<uint64_t> physicalSamples_{0};
+  mutable std::atomic<uint64_t> physicalCommandInFlightSkips_{0};
+  mutable std::atomic<uint64_t> physicalMutexBusySkips_{0};
   mutable std::mutex mutex_;
 };
 

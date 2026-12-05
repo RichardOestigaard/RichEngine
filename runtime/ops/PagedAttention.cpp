@@ -425,6 +425,7 @@ using KernelLayout = kv::Core;
 // values the gather can read: token-major, INT8 or BF16.
 void requireSparseLayout(const kv::Layout &layout, KernelLayout kernel) {
   if (kernel != KernelLayout::Kv2Group12H256 &&
+      kernel != KernelLayout::Kv2Group8 &&
       kernel != KernelLayout::Kv4Group4D128 &&
       kernel != KernelLayout::Kv4Group8D128)
     throw std::invalid_argument("no sparse attention kernel for layout");
@@ -1218,7 +1219,7 @@ void PagedAttention::addBlockLists(metal::CommandGraph &graph,
                      blocks.stride * sizeof(uint32_t),
                  "attention block list");
   }
-  graph.add(std::string(kAttentionBlockLists),
+  graph.add(kAttentionBlockLists,
             {mask, blocks.lists, blocks.counts}, params,
             {mostTiles, params.sequences, 1},
             {RICHENGINE_ATTENTION_BLOCK_LIST_THREADS, 1, 1});

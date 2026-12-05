@@ -93,7 +93,8 @@ struct RuntimeGeometry final {
   }
 
   [[nodiscard]] uint32_t draftRotaryPairs() const noexcept {
-    return draft.attentionHeadDimension / 2;
+    return draft.rotaryPairs ? draft.rotaryPairs
+                             : draft.attentionHeadDimension / 2;
   }
   [[nodiscard]] uint32_t maskWords() const noexcept {
     return maskWordsPerToken(target.vocabularySize);

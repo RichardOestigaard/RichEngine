@@ -18,6 +18,7 @@ from unittest import mock
 from huggingface_hub.errors import IncompleteSnapshotError
 from huggingface_hub.utils import httpx
 
+from dev.tests import fixture_files
 from dev.tests.installer_fixtures import (
     DENSE,
     DRAFT_COMMIT,
@@ -34,7 +35,7 @@ from dev.tests.installer_fixtures import (
     selection,
     text_config,
 )
-from install import assembly, families, hub, legacy, models, upstream
+from install import assembly, families, gguf, hub, legacy, models, upstream
 from install import gc as hub_gc
 
 
@@ -428,6 +429,109 @@ class UpstreamTest(unittest.TestCase):
         # No variant still asks for one rather than picking a draft.
         with self.assertRaisesRegex(models.ModelError, "select a GGUF"):
             upstream.select_gguf(files, None)
+
+    def _qwen4exp_header(self, name, embedded):
+        """A minimal qwen4exp GGUF header: 40 trunk layers, with the NextN
+        block embedded (block_count 41, its tensor at blk.40) or without."""
+        values = {
+            "general.architecture": "qwen4exp",
+            "qwen4exp.block_count": 41 if embedded else 40,
+        }
+        tensors = []
+        if embedded:
+            values["qwen4exp.nextn_predict_layers"] = 1
+            tensors.append(("blk.40.nextn.eh_proj.weight", [256], 2, b""))
+        path = fixture_files.write_gguf(self.root / name, values, tensors)
+        return gguf.Metadata(path, tensors=True)
+
+    def _sidecar_repository(self, files, sidecar_nextn=True, hc_type=8):
+        """A repository stub listing files, whose open reads the one sidecar
+        GGUF header written under the test root: the NextN tensor and the
+        hyper down+inject tensors in hc_type (8 Q8_0, 2 Q4_0)."""
+        values = {"general.architecture": "qwen4exp", "qwen4exp.block_count": 41}
+        tensors = []
+        if sidecar_nextn:
+            tensors.append(("blk.40.nextn.eh_proj.weight", [256], 2, b""))
+        for stem in ("hc_attn", "hc_ffn"):
+            tensors.append((f"blk.40.{stem}_down_inject.weight", [256], hc_type, b""))
+        sidecar = fixture_files.write_gguf(self.root / "sidecar.gguf", values, tensors)
+        return SimpleNamespace(
+            name="ggml-org/Qwen4-35B-A3B-GGUF",
+            files=set(files),
+            open=lambda name: sidecar.open("rb"),
+        )
+
+    def test_mtp_sidecar_selection(self):
+        family = families.named("Qwen4-35B-A3B")
+        sidecars = {
+            "mtp-Qwen4-35B-A3B-BF16.gguf",
+            "mtp-Qwen4-35B-A3B-Q4_0.gguf",
+            "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        }
+        targets = {"Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf"} | sidecars
+        # The exact quant wins where the repository ships it.
+        repo = self._sidecar_repository(targets)
+        header = self._qwen4exp_header("plain.gguf", embedded=False)
+        self.assertEqual(
+            upstream._mtp_sidecar(repo, header, family, "Qwen4-35B-A3B-Q8_0.gguf"),
+            "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        )
+        # Without an exact match the preference order stands in: Q8_0 before
+        # Q4_0 before BF16.
+        self.assertEqual(
+            upstream._mtp_sidecar(repo, header, family, "Qwen4-35B-A3B-Q4_K_M.gguf"),
+            "mtp-Qwen4-35B-A3B-Q8_0.gguf",
+        )
+        q4_only = self._sidecar_repository({"mtp-Qwen4-35B-A3B-Q4_0.gguf"})
+        self.assertEqual(
+            upstream._mtp_sidecar(q4_only, header, family, "Qwen4-35B-A3B-Q4_K_M.gguf"),
+            "mtp-Qwen4-35B-A3B-Q4_0.gguf",
+        )
+        # The embedded block is preferred wherever the target carries it.
+        embedded = self._qwen4exp_header("embedded.gguf", embedded=True)
+        self.assertIsNone(
+            upstream._mtp_sidecar(repo, embedded, family, "Qwen4-35B-A3B-Q4_K_M.gguf")
+        )
+        # A family with a checkpoint draft (Flash-Next's DFlash2) never takes
+        # a sidecar, nor does a repository that ships none, nor a sidecar
+        # whose header carries no NextN block at the trunk end.
+        flash = families.named("Qwen3.8-Flash-Next")
+        self.assertIsNone(
+            upstream._mtp_sidecar(repo, header, flash, "Qwen4-35B-A3B-Q4_K_M.gguf")
+        )
+        warnings = io.StringIO()
+        with contextlib.redirect_stderr(warnings):
+            self.assertIsNone(
+                upstream._mtp_sidecar(
+                    self._sidecar_repository(set()),
+                    header,
+                    family,
+                    "Qwen4-35B-A3B-Q4_K_M.gguf",
+                )
+            )
+            self.assertIsNone(
+                upstream._mtp_sidecar(
+                    self._sidecar_repository(targets, sidecar_nextn=False),
+                    header,
+                    family,
+                    "Qwen4-35B-A3B-Q4_K_M.gguf",
+                )
+            )
+            # The planner dequantizes the hyper injection rows of Q8_0/Q4_K
+            # tensors alone: a Q4_0 sidecar is refused at install rather
+            # than failing the serve.
+            self.assertIsNone(
+                upstream._mtp_sidecar(
+                    self._sidecar_repository(
+                        {"mtp-Qwen4-35B-A3B-Q4_0.gguf"}, hc_type=2
+                    ),
+                    header,
+                    family,
+                    "Qwen4-35B-A3B-Q4_K_M.gguf",
+                )
+            )
+        self.assertIn("no MTP sidecar", warnings.getvalue())
+        self.assertEqual(warnings.getvalue().count("no usable MTP sidecar"), 2)
 
     def test_nariq_gguf_selection(self):
         files = {

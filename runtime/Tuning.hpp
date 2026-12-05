@@ -168,6 +168,10 @@ struct Tuning {
   bool preparedCacheOff = false; // RICHENGINE_PREPARED_CACHE_OFF (presence)
   bool opTimings = false;       // RICHENGINE_OP_TIMINGS=1
   bool gpuSpans = false;        // RICHENGINE_GPU_SPANS (presence)
+  bool metalInlineEventSignals = false; // RICHENGINE_METAL_INLINE_EVENT_SIGNALS (presence)
+  bool metalGpuTimeline = false;        // RICHENGINE_METAL_GPU_TIMELINE (presence)
+  bool metalGpuTimelineSplitWaits = false; // RICHENGINE_METAL_GPU_TIMELINE_SPLIT_WAITS (presence)
+  bool metalShaderValidation = false;   // MTL_SHADER_VALIDATION (presence)
   // GGUF decode projections (ops/Linear.cpp's Block32 decode plans) ride
   // GPU-encoded spans by default: the host-baked ICB replay produces no
   // output for these kernels on this driver (ISSUES.md), while the commands
@@ -473,6 +477,11 @@ inline Tuning makeTuning() {
   t.verifySplitR2Off = envFlag("RICHENGINE_VERIFY_SPLIT_R2_OFF");
   t.opTimings = envFlagOn("RICHENGINE_OP_TIMINGS");
   t.gpuSpans = envFlag("RICHENGINE_GPU_SPANS");
+  t.metalInlineEventSignals = envFlag("RICHENGINE_METAL_INLINE_EVENT_SIGNALS");
+  t.metalGpuTimeline = envFlag("RICHENGINE_METAL_GPU_TIMELINE");
+  t.metalGpuTimelineSplitWaits =
+      envFlag("RICHENGINE_METAL_GPU_TIMELINE_SPLIT_WAITS");
+  t.metalShaderValidation = std::getenv("MTL_SHADER_VALIDATION") != nullptr;
   t.ggufDecodeGpuSpans = !envFlag("RICHENGINE_GGUF_DECODE_GPU_SPANS_OFF");
   t.gpuDecodeGrid = !envFlag("RICHENGINE_GPU_DECODE_GRID_OFF");
   t.deviceVerifyParams = !envFlag("RICHENGINE_DEVICE_VERIFY_PARAMS_OFF");

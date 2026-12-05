@@ -181,7 +181,7 @@ inline constexpr size_t kInlineBufferBindings = 28;
 inline constexpr size_t kInlineBytesBindings = 1;
 
 struct ComputeDispatch {
-  std::string pipelineName;
+  std::string_view pipelineName;
   InlineVector<BufferBinding, kInlineBufferBindings> buffers;
   InlineVector<BytesBinding, kInlineBytesBindings> bytes;
   DispatchSize threadgroups;
@@ -260,6 +260,11 @@ struct EventStep {
   SharedEvent event;
   uint64_t value = 0;
   Kind kind = Kind::Signal;
+  // A Wait with splitBefore starts a new Metal command-buffer piece before
+  // the wait. Targeted producer/consumer chains use this when the preceding
+  // piece carries a bounded device-side bridge: encoding the wait into that
+  // same piece can prevent the bridge from running at all.
+  bool splitBefore = false;
   std::function<void()> work{};
   std::function<void(const HostStepTiming &)> timed{};
   HostStepGpu gpu = HostStepGpu::Idle;

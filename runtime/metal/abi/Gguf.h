@@ -223,10 +223,15 @@ static_assert(sizeof(GgufEmbedParams) == 12, "GGUF embedding parameters are 12 b
 // The formats whose native token rows the embedding kernels gather
 // (kernels/shared/embedding.metal, gguf_embed_<kQuantFormats name>): every
 // format llama-quantize gives a token table by default, and Prism's PQ2_0.
+// Q5_0 appears in llama.cpp's Qwen4 PLE tables but has no projection tile
+// here. The native row gather supports it through one embedding-only id;
+// ggml type 6 maps there only in GgufTargetLoader::pleTableRows.
+#define GGUF_FMT_Q50_EMBED 250u
 inline constexpr bool gguf_embedding_format(uint32_t format) {
   return format == GGUF_FMT_Q4K || format == GGUF_FMT_Q5K || format == GGUF_FMT_Q6K || format == GGUF_FMT_Q3K ||
          format == GGUF_FMT_Q2K || format == GGUF_FMT_Q80 || format == GGUF_FMT_Q40 || format == GGUF_FMT_Q41 ||
-         format == GGUF_FMT_IQ4XS || format == GGUF_FMT_IQ4NL || format == GGUF_FMT_IQ3S || format == GGUF_FMT_PQ20;
+         format == GGUF_FMT_IQ4XS || format == GGUF_FMT_IQ4NL || format == GGUF_FMT_IQ3S || format == GGUF_FMT_PQ20 ||
+         format == GGUF_FMT_Q50_EMBED;
 }
 // The oQ (oMLX) formats whose native token rows the gathers read
 // (gguf_embed_af*): the whole private AF id range but AF4P's packed

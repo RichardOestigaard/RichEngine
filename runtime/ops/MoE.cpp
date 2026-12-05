@@ -718,7 +718,7 @@ void addGgufExperts(metal::CommandGraph &graph, const MoeBuffers &buffers,
       const auto padRows = [&](const metal::MetalBuffer &input, uint32_t width,
                                uint32_t inputRegion) {
         if (invariant && ragged)
-          graph.add(std::string(kMoePadRows),
+          graph.add(kMoePadRows,
                     {input, scratch.sharedInput, scratch.tileCount},
                     MoePadRowsParams{rows, width, tileRows, inputRegion},
                     {(width + 255) / 256, tileRows, 1}, {256, 1, 1});
@@ -807,7 +807,7 @@ void addGgufExperts(metal::CommandGraph &graph, const MoeBuffers &buffers,
          kMoeGateUpGridOffset);
   }
   if (table16)
-    graph.add(std::string(kMoePrepareTable16),
+    graph.add(kMoePrepareTable16,
               {scratch.expertIntermediate, scratch.tileCount,
                scratch.groupedInput, scratch.groupedSums},
               intermediate, {tiles, intermediate / 256, 1});
@@ -817,7 +817,7 @@ void addGgufExperts(metal::CommandGraph &graph, const MoeBuffers &buffers,
   // segment reads it.
   if (packed && (weights.down.routed.formatId == GGUF_FMT_MXFP4 ||
                  weights.down.shared.formatId == GGUF_FMT_MXFP4)) {
-    graph.add(std::string(kGgufPackHalf),
+    graph.add(kGgufPackHalf,
               {scratch.expertIntermediate, scratch.groupedPacked,
                scratch.groupedSums, scratch.expertIntermediate,
                scratch.expertIntermediate, scratch.expertIntermediate,
@@ -1477,7 +1477,7 @@ void MoE::add(metal::CommandGraph &graph, const MoeBuffers &buffers,
               {(rows + route.rows - 1) / route.rows,
                (shape.experts + route.experts - 1) / route.experts, 1});
     if (shape.sharedExpert) {
-      graph.add(std::string(kMoeRouteSelectQ8),
+      graph.add(kMoeRouteSelectQ8,
                 {scratch.groupedInput, scratch.selectedExperts,
                  scratch.routingWeights, buffers.input, gatePlanes.weights,
                  gatePlanes.scales, gatePlanes.biases},
@@ -1485,7 +1485,7 @@ void MoE::add(metal::CommandGraph &graph, const MoeBuffers &buffers,
     } else if (fusedRoute) {
       expertBias = affine.expertBias;
     } else {
-      graph.add(std::string(kMoeRouteSelectSigmoid),
+      graph.add(kMoeRouteSelectSigmoid,
                 {scratch.groupedInput, affine.expertBias,
                  scratch.selectedExperts, scratch.routingWeights},
                 routeParams, {rows, 1, 1});
@@ -1501,13 +1501,13 @@ void MoE::add(metal::CommandGraph &graph, const MoeBuffers &buffers,
   if (fusedRoute) {
     // The scores kernel's output feeds the fused select-and-group.
     if (stats)
-      graph.addPatchable(std::string(kMoeRouteGroupSigmoid),
+      graph.addPatchable(kMoeRouteGroupSigmoid,
                          {scratch.groupedInput, expertBias, scratch.selectedExperts,
                           scratch.routingWeights, scratch.tileDescriptors,
                           scratch.tileCount, scratch.groupedRoutes, scratch.routeRows},
                          MoeRouteGroupParams{routeParams, groupParams}, {1, 1, 1});
     else
-      graph.add(std::string(kMoeRouteGroupSigmoid),
+      graph.add(kMoeRouteGroupSigmoid,
                 {scratch.groupedInput, expertBias, scratch.selectedExperts,
                  scratch.routingWeights, scratch.tileDescriptors,
                  scratch.tileCount, scratch.groupedRoutes, scratch.routeRows},
@@ -1588,29 +1588,29 @@ void MoE::add(metal::CommandGraph &graph, const MoeBuffers &buffers,
   const bool int8Experts = block && plan.configuration().int8Passes;
   if ((block && !int8Experts) || (!plan.splitExperts() && !affineIndirect)) {
     if (plan.configuration().ggufTile == MoeGgufTile::Register)
-      graph.add(std::string(kMoeGatherTable16),
+      graph.add(kMoeGatherTable16,
                 {gatherInput, scratch.groupedRoutes, scratch.tileCount,
                  scratch.groupedInput, scratch.groupedSums},
                 gather, {tiles, gatherWidth / 256, 1});
     else if (packed)
-      graph.add(std::string(kMoeGatherPacked),
+      graph.add(kMoeGatherPacked,
                 {gatherInput, scratch.groupedRoutes, scratch.tileDescriptors,
                  scratch.tileCount, scratch.groupedInput, scratch.groupedPacked,
                  scratch.groupedSums},
                 gather, {tiles, gatherColumns, 1});
     else if (ggufIndirect)
-      graph.add(std::string(kMoeGatherRowsGgufSparse),
+      graph.add(kMoeGatherRowsGgufSparse,
                 {gatherInput, scratch.groupedRoutes, scratch.tileDescriptors,
                  scratch.tileCount, scratch.groupedInput},
                 gather, {tiles, gatherColumns, 1});
     else if (!block && !plan.splitExperts() && plan.tileRows() == 8 &&
              tuning().moeSmallRows)
-      graph.add(std::string(kMoeGatherRowsSmall),
+      graph.add(kMoeGatherRowsSmall,
                 {gatherInput, scratch.groupedRoutes, scratch.tileDescriptors,
                  scratch.tileCount, scratch.groupedInput},
                 gather, {tiles, gatherColumns, 1});
     else
-      graph.add(std::string(kMoeGatherRows),
+      graph.add(kMoeGatherRows,
                 {gatherInput, scratch.groupedRoutes, scratch.tileDescriptors,
                  scratch.tileCount, scratch.groupedInput},
                 gather, {tiles, gatherColumns, 1});
@@ -1629,7 +1629,7 @@ void MoE::add(metal::CommandGraph &graph, const MoeBuffers &buffers,
   else
     addAffineExperts(graph, buffers, scratch, weights.affine(), plan);
   if (bakeable && block) graph.resumeBakedSpan();
-  graph.add(std::string(kMoeCombine),
+  graph.add(kMoeCombine,
             {scratch.expertOutput, scratch.routeRows, scratch.routingWeights,
              buffers.residual, buffers.output},
             MoeCombineParams{rows, geometry.outputSize, shape.routesPerToken()},
@@ -1733,7 +1733,7 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
   if (cacheSkip) {
     if (!cacheSkip->slotTable || cacheSkip->threshold <= 0.0F)
       throw std::invalid_argument("invalid MoE cache-skip binding");
-    graph.add(std::string(kMoeRouteCacheSkip),
+    graph.add(kMoeRouteCacheSkip,
               {buffers.scratch.selectedExperts, buffers.scratch.routingWeights,
                cacheSkip->slotTable},
               MoeCacheSkipParams{rows, shape.expertsPerToken,
@@ -1748,7 +1748,7 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
               {1, 1, 1}, {wide ? 512u : 256u, 1, 1});
   if (fusedRoute) {
     if (stats)
-      graph.addPatchable(std::string(kMoeRouteGroupSigmoid),
+      graph.addPatchable(kMoeRouteGroupSigmoid,
                          {buffers.scratch.groupedInput, expertBias,
                           buffers.scratch.selectedExperts,
                           buffers.scratch.routingWeights,
@@ -1758,7 +1758,7 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers,
                           buffers.scratch.routeRows},
                          MoeRouteGroupParams{routeParams, groupParams}, {1, 1, 1});
     else
-      graph.add(std::string(kMoeRouteGroupSigmoid),
+      graph.add(kMoeRouteGroupSigmoid,
                 {buffers.scratch.groupedInput, expertBias,
                  buffers.scratch.selectedExperts,
                  buffers.scratch.routingWeights,
@@ -1859,18 +1859,18 @@ void MoE::addGgufGather(metal::CommandGraph &graph, const MoeBuffers &buffers,
   // ungated shapes' non-256 widths are bounded in the kernels.
   const uint32_t gatherColumns = (gatherWidth + 255) / 256;
   if (choice.table16)
-    graph.add(std::string(kMoeGatherTable16),
+    graph.add(kMoeGatherTable16,
               {gatherInput, scratch.groupedRoutes, scratch.tileCount,
                scratch.groupedInput, scratch.groupedSums},
               gather, {tiles, gatherWidth / 256, 1});
   else if (choice.packed)
-    graph.add(std::string(kMoeGatherPacked),
+    graph.add(kMoeGatherPacked,
               {gatherInput, scratch.groupedRoutes, scratch.tileDescriptors,
                scratch.tileCount, scratch.groupedInput, scratch.groupedPacked,
                scratch.groupedSums},
               gather, {tiles, gatherColumns, 1});
   else
-    graph.add(std::string(kMoeGatherRows),
+    graph.add(kMoeGatherRows,
               {gatherInput, scratch.groupedRoutes, scratch.tileDescriptors,
                scratch.tileCount, scratch.groupedInput},
               gather, {tiles, gatherColumns, 1});
@@ -1914,7 +1914,7 @@ void MoE::addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers,
   if (buffers.residual.sizeBytes() < combineRowBytes ||
       buffers.output.sizeBytes() < combineRowBytes)
     throw std::invalid_argument("MoE combine buffers are smaller than execution shape");
-  graph.add(std::string(kMoeCombine),
+  graph.add(kMoeCombine,
             {buffers.scratch.expertOutput, buffers.scratch.routeRows,
              buffers.scratch.routingWeights, buffers.residual, buffers.output},
             MoeCombineParams{plan.rows(), geometry.outputSize,
@@ -1971,14 +1971,14 @@ void MoE::addGemma(metal::CommandGraph &graph, const MoeBuffers &buffers,
                         : kMoeRouteScoresGemma),
             {routerInput, weights.routerWeights, scratch.groupedInput},
             routeParams, {rows, shape.experts / 8, 1});
-  graph.add(std::string(kMoeRouteSelectGemma),
+  graph.add(kMoeRouteSelectGemma,
             {scratch.groupedInput, weights.perExpertScale,
              scratch.selectedExperts, scratch.routingWeights},
             routeParams, {rows, 1, 1}, {256, 1, 1});
   const uint32_t stats = statsEnabled() ? ++statsSequence() : 0;
   const MoeGroupParams groupParams{rows, shape.expertsPerToken, tileRows,
                                    shape.experts, 0, stats, 0};
-  graph.add(std::string(kMoeGroupRoutes),
+  graph.add(kMoeGroupRoutes,
             {scratch.selectedExperts, scratch.tileDescriptors,
              scratch.tileCount, scratch.groupedRoutes, scratch.routeRows},
             groupParams, {1, 1, 1}, {1024, 1, 1});
@@ -2021,7 +2021,7 @@ void MoE::addGemma(metal::CommandGraph &graph, const MoeBuffers &buffers,
                weights.expertDown.packed, scratch.expertOutput},
               down, {shape.hiddenSize / 256, tiles, 1});
   } else {
-    graph.add(std::string(kMoeGatherRows),
+    graph.add(kMoeGatherRows,
               {buffers.input, scratch.groupedRoutes, scratch.tileDescriptors,
                scratch.tileCount, scratch.groupedInput},
               MoeGatherParams{tileRows, shape.hiddenSize, routesPerRow},
@@ -2047,7 +2047,7 @@ void MoE::addGemma(metal::CommandGraph &graph, const MoeBuffers &buffers,
               down, {shape.hiddenSize / (four ? 256u : 128u), tiles, 1},
               {four ? 128u : 256u, 1, 1});
   }
-  graph.add(std::string(kMoeCombine),
+  graph.add(kMoeCombine,
             {scratch.expertOutput, scratch.routeRows, scratch.routingWeights,
              buffers.residual, buffers.output},
             MoeCombineParams{rows, shape.hiddenSize, routesPerRow},

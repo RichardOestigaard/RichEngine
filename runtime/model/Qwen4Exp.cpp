@@ -145,9 +145,10 @@ void requireQwen4ExpLayout(const TargetLayout &layout) {
           layout.attentionWidth ||
       // The packed GGUF image's expert slabs stride each expert's rows by
       // the packed intermediate width, which its 256-row planes and the
-      // moe_gguf_segment offset math require a whole tile multiple of;
-      // the packer zero-pads the 640-wide intermediate to 768.
-      layout.packedExpertWidth != 768 ||
+      // moe_gguf_segment offset math require a whole tile multiple of.
+      // Flash-Next pads 640 to 768; Qwen4-35B's 512 is already aligned.
+      layout.packedExpertWidth < layout.expertIntermediateSize ||
+      layout.packedExpertWidth % 256 ||
       layout.attentionWidth !=
           layout.attentionQueryHeads * layout.attentionHeadDimension ||
       layout.packedFullWidth !=
@@ -305,8 +306,7 @@ Qwen4IndexerWeights readIndexer(WeightFile &file,
 
 // The MoE block's sections, in the qwen3_6moe order: router, the routed
 // experts' gate, up and down, the shared expert's, and its scalar gate.
-// The routed experts stay resident for verify and decode; prefill chunks
-// stream them when RICHENGINE_QWEN4_EXPERT_STREAM is set (the note at
+// Streamed layouts keep routed experts in the arena (the note at
 // expertStreamingRequested).
 ops::MoeWeights readMoeBlock(WeightFile &file, bool streamed = false) {
   ops::BlockMoeWeights block;
@@ -525,33 +525,15 @@ openPleRowStore(std::shared_ptr<const WeightSource> source,
                                           std::move(options));
 }
 
-// The routed experts' streaming rule (Qwen4Exp.hpp). Off by default: the
-// forward pass's 512 routed experts per layer stay resident. Setting
-// RICHENGINE_QWEN4_EXPERT_STREAM builds the per-layer infrastructure anyway
-// — a PackedExpertStore and an ExpertArena each — validated against the
-// real packed files at load.
-//
-// What the flag changes today: a prefill chunk's MoE block runs the
-// streamed path (addStreamedMoeBlock) — the staged GGUF tiles resolve
-// routed experts through the arena's slot and chunk-address tables
-// (moe_gguf_stream_segment), the host reads the routed union off the
-// CPU-visible selectedExperts between flushed submissions, stages it in
-// arena-sized batches (each batch's passes submit before the next stage
-// can evict it), and the shared expert keeps its resident segment.
-// Verify and decode keep ops::MoE::add and the resident segments: their
-// submissions pass graph.dispatches(), which drops the event/host steps
-// a route-first split needs, and they have no host sync point for the
-// union yet (Runtime.mm, RuntimeImpl.hpp). The resident routed segments
-// therefore stay required while streaming is on; eliding them is the
-// follow-up once verify/decode take the split too. The resident path is
-// unchanged and stays the default.
-[[nodiscard]] bool expertStreamingRequested() {
-  if (const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_STREAM"))
-    return std::string_view(value) != "0" && !std::string_view(value).empty();
-  // Qwen3.8-Flash-Next's routed experts do not fit a 48 GiB production
-  // host as a resident GGUF image. Streaming is the default; zero is an
-  // explicit resident debug plan.
-  return true;
+// The routed experts' streaming rule (Qwen4Exp.hpp). Streaming builds a
+// PackedExpertStore and ExpertArena per layer. Prefill chunks run the
+// streamed path (addStreamedMoeBlock): the staged GGUF tiles resolve routed
+// experts through arena slot and chunk-address tables, while the shared
+// expert stays resident. Verify and decode use the same arena route-first
+// machinery. The policy helper chooses per geometry and host memory; the
+// environment variable remains an explicit override in either direction.
+[[nodiscard]] bool expertStreamingRequested(const TargetLayout &layout) {
+  return qwen4ExpertStreamingEnabled(layout);
 }
 
 [[nodiscard]] uint64_t expertStreamBytes(const char *name, uint64_t fallback) {
@@ -560,6 +542,17 @@ openPleRowStore(std::shared_ptr<const WeightSource> source,
     if (bytes) return bytes;
   }
   return fallback;
+}
+
+[[nodiscard]] uint64_t defaultQwen4ExpertArenaBytes(
+    const metal::MetalBackend &backend) {
+  // Forty-eight-gigabyte hosts have enough headroom for the wider streamed
+  // expert working set; thirty-six-gigabyte hosts keep the smaller floor.
+  // Replicated 32-token A/B at 48 GiB: 128 MiB beat 96 MiB by 18.8%
+  // (21.67 vs 18.24 tok/s); 160 MiB added only 2.0% for 1.5 GiB more RSS.
+  return backend.capabilities().physicalMemoryBytes >= (uint64_t{40} << 30)
+             ? uint64_t{128} << 20
+             : uint64_t{64} << 20;
 }
 
 [[nodiscard]] uint64_t expertStreamMiB(const char *name, uint64_t fallback) {
@@ -592,7 +585,7 @@ openPleRowStore(std::shared_ptr<const WeightSource> source,
   const std::lock_guard lock(mutex);
   const auto now = AwakeClock::now();
   if (!cached || now - sampled >= std::chrono::milliseconds(25)) {
-    cached = richengine::engine::queryHostAvailableMemory();
+    cached = richengine::engine::queryHotAvailableMemory();
     sampled = now;
   }
   return cached;
@@ -615,10 +608,14 @@ void configureQwen4ExpertWaterfill(ExpertArenaOptions &options) {
       options.waterfillMinimumSlots =
           static_cast<uint32_t>(std::min<unsigned long>(parsed, 512));
   }
+  // The 12/20 GiB high-water marks are the sustained frontier policy. The
+  // older 8/14 marks filled every layer's arena whenever large file-backed
+  // reclaimable memory made the host look empty; at width two that monotonic
+  // growth collided with the routed working set and compressed the host.
   options.waterfillFreezeAvailableBytes = expertStreamMiB(
-      "RICHENGINE_QWEN4_EXPERT_WATERFILL_FREEZE_MIB", uint64_t{8} << 30);
+      "RICHENGINE_QWEN4_EXPERT_WATERFILL_FREEZE_MIB", uint64_t{12} << 30);
   options.waterfillFullAvailableBytes = expertStreamMiB(
-      "RICHENGINE_QWEN4_EXPERT_WATERFILL_FULL_MIB", uint64_t{14} << 30);
+      "RICHENGINE_QWEN4_EXPERT_WATERFILL_FULL_MIB", uint64_t{20} << 30);
   options.hostAvailableMemory = qwen4ExpertHostAvailableMemory;
 }
 
@@ -876,9 +873,11 @@ Qwen4PleScratch pleScratch(metal::MetalBackend &backend,
   return enabled;
 }
 
-// One spin thread beside a stageReady wait keeps the GPU clocked while exact
-// expert bytes stage. Replicated 10G measurement showed a small quality win
-// and much less run-to-run variance; set the escape hatch to 0 to disable it.
+// One bounded spin thread beside a stageReady wait keeps the GPU clocked
+// while exact expert bytes stage. The wait remains the correctness fallback;
+// the spin bridges the host-publication window so that fallback is normally
+// already satisfied when its command piece starts. Set the escape hatch to 0
+// to disable the bridge and restore the plain shared-event ordering.
 [[nodiscard]] bool qwen4ExpertStageSpinEnabled() {
   static const bool enabled = [] {
     const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_STAGE_SPIN");
@@ -888,35 +887,47 @@ Qwen4PleScratch pleScratch(metal::MetalBackend &backend,
   return enabled;
 }
 
+// Large finite bridge budget. One system-scope polling iteration is far
+// cheaper than a compute pass; 2^20 iterations is long enough to cover the
+// normal exact-staging window and the timer-coalesced wake range, while a
+// SIGKILL-adjacent wedge still drains without relying on host teardown code.
 [[nodiscard]] uint32_t qwen4ExpertStageSpinLoads() {
   static const uint32_t loads = [] {
     const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_STAGE_SPIN_LOADS");
-    if (!value || !*value) return 4096u;
+    if (!value || !*value) return 1u << 20;
     char *end = nullptr;
     const unsigned long parsed = std::strtoul(value, &end, 10);
     return end != value && parsed > 0 && parsed <= UINT32_MAX
                ? static_cast<uint32_t>(parsed)
-               : 4096u;
+               : 1u << 20;
   }();
   return loads;
 }
 
-// Experimental diagnostic: poll even when the device snapshot classifies the
-// step as resident-owned. This covers the host round trip the still-encoded
-// shared event otherwise waits on, but remains opt-in until sustained
-// replication separates it from memory-pressure noise.
+// Poll even when the device snapshot classifies the step as resident-owned.
+// That is the canonical bubble case: exact staging has no bytes to copy, but
+// the fallback event still needs the CPU publication to have happened before
+// the wait piece can consume it without entering the driver's slow wake path.
+// Disable only as an A/B diagnostic.
 [[nodiscard]] bool qwen4ExpertStageSpinAllResident() {
   static const bool enabled = [] {
     const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_STAGE_SPIN_ALLRESIDENT");
-    return value && *value && std::string_view(value) != "0";
+    if (!value) return true;
+    return *value && std::string_view(value) != "0";
   }();
   return enabled;
 }
 
-[[nodiscard]] bool qwen4ExpertStageSpinAuthoritative() {
+// Publish exact staging as soon as stageSplit has made the demand bytes and
+// slot tables visible. Speculative launches and bookkeeping then overlap the
+// GPU pass instead of extending its host-side readiness latency. Default on;
+// either spelling is accepted as the measurement kill-switch.
+[[nodiscard]] bool qwen4ExpertReadyFirstEnabled() {
   static const bool enabled = [] {
-    const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_STAGE_SPIN_AUTHORITATIVE");
-    return value && *value && std::string_view(value) != "0";
+    const char *value = std::getenv("RICHENENGINE_EXPERT_READY_FIRST");
+    if (!value) value = std::getenv("RICHENGINE_QWEN4_EXPERT_READY_FIRST");
+    if (!value) return true;
+    return *value && std::string_view(value) != "0";
   }();
   return enabled;
 }
@@ -933,26 +944,38 @@ Qwen4PleScratch pleScratch(metal::MetalBackend &backend,
   return enabled;
 }
 
-// Publishes completion to the GPU spin. The release store orders every slot
-// table write stageSplit already made; the shared-event signal after it remains
-// the correctness synchronization consumed by the following compute pass.
+// Publishes completion to the GPU spin. The release store orders every byte
+// and slot-table write stageSplit already made. The shared event remains the
+// correctness fallback; this device-visible release is what lets the bounded
+// bridge finish after that fallback has already been signaled.
 void publishExpertStageSpin(const metal::MetalBuffer &buffer, uint64_t value) {
   if (!buffer) return;
-  auto *released = static_cast<uint32_t *>(buffer.contents());
+  auto *released = static_cast<uint64_t *>(buffer.contents());
   if (!released) return;
-  std::atomic_ref<uint32_t>(*released).store(static_cast<uint32_t>(value),
-                                             std::memory_order_release);
+  std::atomic_ref<uint64_t>(*released).store(value, std::memory_order_release);
+}
+
+// Publishes teardown/error cancellation independently of data release. The
+// second device-visible word is generation-tagged so stale cancellation from an
+// older step cannot release a future spin; equality (or a later generation in
+// modular order) names exactly the in-flight job being abandoned.
+void cancelExpertStageSpin(const metal::MetalBuffer &buffer, uint64_t value) {
+  if (!buffer) return;
+  auto *words = static_cast<uint64_t *>(buffer.contents());
+  if (!words) return;
+  std::atomic_ref<uint64_t>(words[1]).store(value, std::memory_order_release);
 }
 
 struct ExpertStageSpinParams final {
-  uint32_t value = 0;
-  uint32_t loads = 0;
+  uint64_t value = 0;
+  uint64_t loads = 0;
 };
 
 struct ExpertStageConditionalSpinParams final {
-  uint32_t value = 0;
+  uint64_t value = 0;
   uint32_t control = 0;
   uint32_t spins = 0;
+  uint32_t flags = 0;
   uint32_t reserved = 0;
 };
 
@@ -1034,6 +1057,7 @@ struct Qwen4ExpExpertStreamAsync {
     metal::MetalBuffer hitSpin;
     metal::MetalBuffer stageSpin;
     uint64_t value = 0;
+    uint64_t spinSyncId = 0;
     // Publication token of exact-staging completion for this layer. R3 uses
     // it to let a late speculative-router callback launch without jumping
     // ahead of exact demand while exact staging is still active.
@@ -1747,6 +1771,82 @@ struct Qwen4ExpExpertStreamAsync {
         scores[expert] += static_cast<float>(table[row + expert]);
     }
   }
+  // Live exact-stage synchronization endpoints. Registration starts before
+  // a job can reach a worker and ends only after its normal publication, so
+  // teardown can release both the shared-event fallback and the device spin
+  // even while the worker is still inside an SSD read. Copies are deliberate:
+  // unregistering concurrently must not invalidate the endpoints teardown is
+  // publishing.
+  struct ActiveStageSync final {
+    uint64_t id = 0;
+    uint32_t layer = 0;
+    uint32_t tableIndex = 0;
+    uint64_t value = 0;
+    metal::SharedEvent hitsReady;
+    metal::SharedEvent ready;
+    metal::SharedEvent missChunkReady;
+    metal::SharedEvent guReady;
+    metal::MetalBuffer hitSpin;
+    metal::MetalBuffer stageSpin;
+  };
+
+  static void publishCancelledStageSync(const ActiveStageSync &sync) {
+    // Signal first, then publish the device words. A spin that observes the
+    // cancellation therefore has its fallback event already satisfied, just
+    // as on the normal ready path. The output of an abandoned stage is not
+    // meaningful; these publications exist only to make GPU teardown finite.
+    if (sync.hitsReady) sync.hitsReady.signal(sync.value);
+    if (sync.missChunkReady) sync.missChunkReady.signal(sync.value);
+    if (sync.guReady) sync.guReady.signal(sync.value);
+    if (sync.ready) sync.ready.signal(sync.value);
+    publishExpertStageSpin(sync.hitSpin, sync.value);
+    publishExpertStageSpin(sync.stageSpin, sync.value);
+    cancelExpertStageSpin(sync.hitSpin, sync.value);
+    cancelExpertStageSpin(sync.stageSpin, sync.value);
+  }
+
+  uint64_t registerStageSync(const AsyncStageJob &job) {
+    const std::lock_guard lock(stageSyncMutex);
+    const uint64_t id = ++nextStageSyncId;
+    activeStageSyncs.push_back({id, job.layer, job.tableIndex, job.value,
+                                job.hitsReady, job.ready, job.missChunkReady,
+                                job.guReady, job.hitSpin, job.stageSpin});
+    return id;
+  }
+
+  void unregisterStageSync(uint64_t id) {
+    if (!id) return;
+    const std::lock_guard lock(stageSyncMutex);
+    for (size_t index = 0; index < activeStageSyncs.size(); ++index) {
+      if (activeStageSyncs[index].id != id) continue;
+      activeStageSyncs.erase(activeStageSyncs.begin() + ptrdiff_t(index));
+      return;
+    }
+  }
+
+  void cancelStageSyncs(uint32_t layer, uint64_t value) {
+    std::vector<ActiveStageSync> matches;
+    {
+      const std::lock_guard lock(stageSyncMutex);
+      for (const ActiveStageSync &sync : activeStageSyncs)
+        if (sync.layer == layer && sync.value == value) matches.push_back(sync);
+    }
+    for (const ActiveStageSync &sync : matches) publishCancelledStageSync(sync);
+  }
+
+  void cancelAllStageSyncs() {
+    std::vector<ActiveStageSync> matches;
+    {
+      const std::lock_guard lock(stageSyncMutex);
+      matches = activeStageSyncs;
+    }
+    for (const ActiveStageSync &sync : matches) publishCancelledStageSync(sync);
+  }
+
+  std::mutex stageSyncMutex;
+  std::vector<ActiveStageSync> activeStageSyncs;
+  uint64_t nextStageSyncId = 0;
+
   Qwen4ExpExpertStreamAsync() : lookaheadWorker([this] { lookaheadMain(); }) {
     for (uint32_t worker = 0; worker < kStageWorkers; ++worker)
       workers[worker] = std::thread([this, worker] { workerMain(worker); });
@@ -1759,12 +1859,18 @@ struct Qwen4ExpExpertStreamAsync {
       }
       workerWakes[worker].notify_all();
     }
+    // Publish abandonment before joining. A worker can legitimately be inside
+    // a slow or faulting SSD read; waiting for it first would leave both the
+    // bounded spin and its shared-event fallback armed with no publisher.
+    // Cancellation is generation-tagged, so these writes cannot release a
+    // later step that reuses the same per-layer buffers.
+    cancelAllStageSyncs();
     for (std::thread &worker : workers)
       if (worker.joinable()) worker.join();
-    // Authoritative stage spins have no shared-event fallback. A job still
-    // queued behind an active staging job must therefore be completed or
-    // abandoned with every release published; simply dropping it during
-    // teardown could leave its already-encoded GPU wait spinning forever.
+    // Jobs still queued behind an active staging job never reached the
+    // worker's normal publication path. Their teardown cancellation was in
+    // the registry snapshot above; signal the events again here as well so
+    // even a job registered after that snapshot cannot leave a queue wait.
     for (uint32_t worker = 0; worker < kStageWorkers; ++worker) {
       const std::lock_guard lock(workerMutexes[worker]);
       for (AsyncStageJob &job : workerJobs[worker]) {
@@ -1774,6 +1880,8 @@ struct Qwen4ExpExpertStreamAsync {
         job.ready.signal(job.value);
         publishExpertStageSpin(job.hitSpin, job.value);
         publishExpertStageSpin(job.stageSpin, job.value);
+        cancelExpertStageSpin(job.hitSpin, job.value);
+        cancelExpertStageSpin(job.stageSpin, job.value);
       }
       workerJobs[worker].clear();
     }
@@ -1789,11 +1897,16 @@ struct Qwen4ExpExpertStreamAsync {
 
   void enqueueStage(AsyncStageJob job) {
     const uint32_t worker = job.layer % kStageWorkers;
-    {
+    const uint64_t syncId = registerStageSync(job);
+    try {
       const std::lock_guard lock(workerMutexes[worker]);
       if (workerStopping[worker])
         throw std::logic_error("qwen4exp expert staging worker stopped");
+      job.spinSyncId = syncId;
       workerJobs[worker].push_back(std::move(job));
+    } catch (...) {
+      unregisterStageSync(syncId);
+      throw;
     }
     workerWakes[worker].notify_one();
   }
@@ -1839,7 +1952,10 @@ struct Qwen4ExpExpertStreamAsync {
         workerWakes[worker].wait(lock, [&] {
           return workerStopping[worker] || !workerJobs[worker].empty();
         });
-        if (workerJobs[worker].empty()) return;
+        // Teardown abandons queued stages rather than performing every slow
+        // read before the destructor may drain them. The destructor publishes
+        // their cancellation and fallback events directly.
+        if (workerStopping[worker] || workerJobs[worker].empty()) return;
         job = std::move(workerJobs[worker].front());
         workerJobs[worker].pop_front();
       }
@@ -1887,6 +2003,69 @@ struct Qwen4ExpExpertStreamAsync {
                 "qwen4exp asynchronous expert staging failed on layer %u\n",
                 job.layer);
       }
+      uint64_t readyUs = 0;
+      const bool readyFirst = qwen4ExpertReadyFirstEnabled();
+      const auto signalReady = [&] {
+        // Signal even after failure. The store is poisoned and beginVerify
+        // rejects the next step; an unsatisfied GPU wait would otherwise hide
+        // the original SSD failure behind a command timeout. The repeated
+        // event signals are harmless in the success path because shared-event
+        // values move monotonically to the same generation.
+        const uint64_t readyWorkUs = qwen4ExpertTraceUs();
+        job.hitsReady.signal(job.value);
+        job.missChunkReady.signal(job.value);
+        job.guReady.signal(job.value);
+        job.ready.signal(job.value);
+        publishExpertStageSpin(job.hitSpin, job.value);
+        publishExpertStageSpin(job.stageSpin, job.value);
+        if (!stageSucceeded) {
+          cancelExpertStageSpin(job.hitSpin, job.value);
+          cancelExpertStageSpin(job.stageSpin, job.value);
+        }
+        const uint64_t readyPublishedUs = qwen4ExpertTraceUs();
+        unregisterStageSync(job.spinSyncId);
+        job.spinSyncId = 0;
+        readyUs = readyWorkUs;
+        if (trace) {
+          const double stageDestinationNonresidentMiB =
+              (stageTiming.stageDestinationScannedBytes >
+               stageTiming.stageDestinationIncoreBytes
+                   ? double(stageTiming.stageDestinationScannedBytes -
+                            stageTiming.stageDestinationIncoreBytes)
+                   : 0.0) /
+              (1024.0 * 1024.0);
+          const double stageDestinationIncoreRatio =
+              stageTiming.stageDestinationScannedBytes
+                  ? double(stageTiming.stageDestinationIncoreBytes) /
+                        double(stageTiming.stageDestinationScannedBytes)
+                  : 0.0;
+          // The timestamp is intentionally post-publication. Until the safe
+          // spin design this line was emitted before ready.signal(), making
+          // host readiness look earlier than the GPU-visible edge it caused.
+          fprintf(stderr,
+                  "qwen4expert-stage-event type=ready layer=%u batch=%u value=%llu t=%llu stage-us=%llu lock-wait-us=%llu lock-hold-us=%llu claim-us=%llu store-us=%llu publish-us=%llu hits=%u miss=%u store-hit=%u store-read=%u readahead-demand=%u staged-exp=%u staged-piece=%u staged-kib=%.1f copy-us=%llu joined-piece=%u join-us=%llu stage-dest-nonresident-mib=%.2f stage-dest-incore-ratio=%.3f\n",
+                  job.layer, job.tableIndex,
+                  static_cast<unsigned long long>(job.value),
+                  static_cast<unsigned long long>(readyPublishedUs),
+                  static_cast<unsigned long long>(readyWorkUs - workerStartUs),
+                  static_cast<unsigned long long>(stageTiming.mutexWaitNanoseconds / 1000),
+                  static_cast<unsigned long long>(stageTiming.mutexHoldNanoseconds / 1000),
+                  static_cast<unsigned long long>(stageTiming.claimNanoseconds / 1000),
+                  static_cast<unsigned long long>(stageTiming.storeNanoseconds / 1000),
+                  static_cast<unsigned long long>(stageTiming.publishNanoseconds / 1000),
+                  stageTiming.residentHits, stageTiming.missingExperts,
+                  stageTiming.storeHitExperts, stageTiming.storeReadExperts,
+                  stageTiming.readaheadDemandHits,
+                  stageTiming.stagingAdoptedExperts,
+                  stageTiming.stagingAdoptedPieces,
+                  double(stageTiming.stagingAdoptedBytes) / 1024.0,
+                  static_cast<unsigned long long>(stageTiming.copyNanoseconds / 1000),
+                  stageTiming.stagingJoinedPieces,
+                  static_cast<unsigned long long>(stageTiming.stagingWaitNanoseconds / 1000),
+                  stageDestinationNonresidentMiB, stageDestinationIncoreRatio);
+        }
+      };
+      if (readyFirst) signalReady();
       if (stageSucceeded && job.finalBatch && job.stagingPool &&
           !qwen4ExpertR3PipelineEnabled() && job.horizonOrder &&
           job.horizonWidth && job.horizonTargetStep) {
@@ -1936,9 +2115,9 @@ struct Qwen4ExpExpertStreamAsync {
             job.exactStaged->store(job.value, std::memory_order_release);
           // R3's synchronous startAhead point: exact demand has just been
           // claimed, staged, published and pruned in this worker activation.
-          // Fill the unified deep queue's free staging capacity before the
-          // GPU-visible ready event, rather than enqueueing a later callback
-          // whose timing depends on downstream pass completion.
+          // Fill the unified deep queue's free staging capacity immediately
+          // after the GPU-visible ready event, rather than enqueueing a later
+          // callback whose timing depends on downstream pass completion.
           admitR3Speculation(job.stagingPool.get());
         } catch (...) {
           // Speculation is a hint; exact routed demand has already completed.
@@ -1953,36 +2132,7 @@ struct Qwen4ExpExpertStreamAsync {
         } catch (...) {
         }
       }
-      // Signal even after failure. The store is poisoned and beginVerify
-      // rejects the next step; an unsatisfied GPU wait would otherwise hide
-      // the original SSD failure behind a command timeout.
-      const uint64_t readyUs = qwen4ExpertTraceUs();
-      if (trace) {
-        fprintf(stderr,
-                "qwen4expert-stage-event type=ready layer=%u batch=%u value=%llu t=%llu stage-us=%llu claim-us=%llu store-us=%llu publish-us=%llu hits=%u miss=%u store-hit=%u store-read=%u readahead-demand=%u staged-exp=%u staged-piece=%u staged-kib=%.1f copy-us=%llu joined-piece=%u join-us=%llu\n",
-                job.layer, job.tableIndex,
-                static_cast<unsigned long long>(job.value),
-                static_cast<unsigned long long>(readyUs),
-                static_cast<unsigned long long>(readyUs - workerStartUs),
-                static_cast<unsigned long long>(stageTiming.claimNanoseconds / 1000),
-                static_cast<unsigned long long>(stageTiming.storeNanoseconds / 1000),
-                static_cast<unsigned long long>(stageTiming.publishNanoseconds / 1000),
-                stageTiming.residentHits, stageTiming.missingExperts,
-                stageTiming.storeHitExperts, stageTiming.storeReadExperts,
-                stageTiming.readaheadDemandHits,
-                stageTiming.stagingAdoptedExperts,
-                stageTiming.stagingAdoptedPieces,
-                double(stageTiming.stagingAdoptedBytes) / 1024.0,
-                static_cast<unsigned long long>(stageTiming.copyNanoseconds / 1000),
-                stageTiming.stagingJoinedPieces,
-                static_cast<unsigned long long>(stageTiming.stagingWaitNanoseconds / 1000));
-      }
-      // Failure before the normal hit publication must still release a
-      // device-side fallback wait; the poisoned store rejects the next step.
-      if (job.hitSpin)
-        publishExpertStageSpin(job.hitSpin, job.value);
-      job.ready.signal(job.value);
-      publishExpertStageSpin(job.stageSpin, job.value);
+      if (!readyFirst) signalReady();
       const uint64_t batches =
           stageBatches.fetch_add(1, std::memory_order_relaxed) + 1;
       residentHits.fetch_add(stageTiming.residentHits,
@@ -2021,6 +2171,10 @@ struct Qwen4ExpExpertStreamAsync {
                                        std::memory_order_relaxed);
       stageCopyMicroseconds.fetch_add(stageTiming.copyNanoseconds / 1000,
                                       std::memory_order_relaxed);
+      stageMutexWaitMicroseconds.fetch_add(
+          stageTiming.mutexWaitNanoseconds / 1000, std::memory_order_relaxed);
+      stageMutexHoldMicroseconds.fetch_add(
+          stageTiming.mutexHoldNanoseconds / 1000, std::memory_order_relaxed);
       if (qwen4ExpertStreamStatsEnabled() && batches % 96 == 0) {
         const double total =
             double(residentHits.load(std::memory_order_relaxed) +
@@ -2032,11 +2186,40 @@ struct Qwen4ExpExpertStreamAsync {
         uint64_t waterfillMandatorySlots = 0;
         uint64_t waterfillFrozen = 0;
         uint64_t waterfillHostAvailable = 0;
+        uint64_t waterfillReleasedChunks = 0;
+        uint64_t waterfillReleasedBytes = 0;
+        uint64_t waterfillCompactionMoved = 0;
+        uint64_t waterfillCompactionEvicted = 0;
+        uint64_t waterfillReleaseDeferred = 0;
         uint64_t waterfillArenas = 0;
+        uint64_t arenaMaterializedBytes = 0;
+        uint64_t arenaScannedBytes = 0;
+        uint64_t arenaIncoreBytes = 0;
+        uint64_t arenaPhysicalSamples = 0;
+        uint64_t arenaCommandInFlightSkips = 0;
+        uint64_t arenaMutexBusySkips = 0;
+        uint64_t slotLookupCalls = 0;
+        uint64_t slotLookupWaitNanoseconds = 0;
+        uint64_t slotLookupMaxNanoseconds = 0;
         {
           const std::lock_guard lock(r3Mutex);
           for (const auto &arena : r3Arenas) {
             if (!arena) continue;
+            const ExpertArenaContentionStats contention =
+                arena->contentionStats();
+            slotLookupCalls += contention.slotLookupCalls;
+            slotLookupWaitNanoseconds +=
+                contention.slotLookupWaitNanoseconds;
+            slotLookupMaxNanoseconds = std::max(
+                slotLookupMaxNanoseconds, contention.slotLookupMaxNanoseconds);
+            const ExpertArenaPhysicalStats physical =
+                arena->cachedPhysicalStats();
+            arenaMaterializedBytes += physical.materializedBytes;
+            arenaScannedBytes += physical.scannedBytes;
+            arenaIncoreBytes += physical.incoreBytes;
+            arenaPhysicalSamples += physical.samples;
+            arenaCommandInFlightSkips += physical.commandInFlightSkips;
+            arenaMutexBusySkips += physical.mutexBusySkips;
             const ExpertArenaWaterfillStats stats = arena->waterfillStats();
             waterfillActive += stats.activeSlots;
             waterfillCapacity += stats.capacitySlots;
@@ -2044,6 +2227,11 @@ struct Qwen4ExpExpertStreamAsync {
             waterfillGrownSlots += stats.grownSlots;
             waterfillMandatorySlots += stats.mandatoryGrownSlots;
             waterfillFrozen += stats.frozenSamples;
+            waterfillReleasedChunks += stats.releasedChunks;
+            waterfillReleasedBytes += stats.releasedBytes;
+            waterfillCompactionMoved += stats.compactionMovedExperts;
+            waterfillCompactionEvicted += stats.compactionEvictedExperts;
+            waterfillReleaseDeferred += stats.releaseDeferred;
             waterfillHostAvailable =
                 std::max(waterfillHostAvailable, stats.hostAvailableBytes);
             ++waterfillArenas;
@@ -2055,7 +2243,8 @@ struct Qwen4ExpExpertStreamAsync {
                 "qwen4expert-stats batches=%llu arena-hit=%.3f miss/batch=%.2f "
                 "store-hit=%.3f store-read/batch=%.2f predictions=%llu experts/pred=%.2f "
                 "readahead-adopted/batch=%.2f readahead-published/batch=%.2f "
-                "readahead-demand/batch=%.2f stage-ms/batch=%.2f store-ms/batch=%.2f copy-ms/batch=%.2f "
+                "readahead-demand/batch=%.2f stage-ms/batch=%.2f lock-wait-ms/batch=%.2f lock-hold-ms/batch=%.2f "
+                "store-ms/batch=%.2f copy-ms/batch=%.2f slotlookups/batch=%.1f slotwait-us/call=%.2f slotwait-max-ms=%.2f "
                 "spec-victim/batch=%.2f ra-started/batch=%.2f ra-free/batch=%.2f "
                 "ra-reuse/batch=%.2f ra-noslot/batch=%.2f ra-demand-evict/batch=%.2f "
                 "staged-start/batch=%.2f staged-adopt/batch=%.2f staged-present/batch=%.2f "
@@ -2064,11 +2253,14 @@ struct Qwen4ExpExpertStreamAsync {
                 "horizon-retarget/batch=%.2f r3-admit/batch=%.2f "
                 "r3-evict/batch=%.2f wf-active=%.1f wf-cap=%.1f wf-events=%llu "
                 "wf-grown=%llu wf-mandatory=%llu wf-frozen=%llu wf-host-gib=%.2f "
+                "wf-rel-chunks=%llu wf-rel-mib=%.1f wf-compact=%llu wf-evict=%llu wf-rel-defer=%llu "
                 "rprobe=%llu r4=%.3f r8=%.3f r16=%.3f r32=%.3f u=%.1f n32=%.3f rp32=%.3f "
                 "tprobe=%llu t4=%.3f t8=%.3f t16=%.3f trep=%.3f "
                 "tn8=%.3f tn16=%.3f tr8=%.3f tr16=%.3f "
                 "te4=%.3f te8=%.3f te16=%.3f ts2=%.3f ts4=%.3f tc2=%.1f tc4=%.1f "
-                "tm16=%.3f trn16=%.3f tf16=%.3f\n",
+                "tm16=%.3f trn16=%.3f tf16=%.3f "
+                "arena-incore-mib=%.1f arena-materialized-mib=%.1f arena-incore-ratio=%.3f "
+                "arena-scan-samples=%llu arena-scan-cmd-skip=%llu arena-scan-mutex-skip=%llu\n",
                 static_cast<unsigned long long>(batches),
                 total ? residentHits.load(std::memory_order_relaxed) / total : 0.0,
                 missingExperts.load(std::memory_order_relaxed) / double(batches),
@@ -2091,10 +2283,19 @@ struct Qwen4ExpExpertStreamAsync {
                     double(batches),
                 stageWallMicroseconds.load(std::memory_order_relaxed) /
                     (1000.0 * double(batches)),
+                stageMutexWaitMicroseconds.load(std::memory_order_relaxed) /
+                    (1000.0 * double(batches)),
+                stageMutexHoldMicroseconds.load(std::memory_order_relaxed) /
+                    (1000.0 * double(batches)),
                 stageStoreMicroseconds.load(std::memory_order_relaxed) /
                     (1000.0 * double(batches)),
                 stageCopyMicroseconds.load(std::memory_order_relaxed) /
                     (1000.0 * double(batches)),
+                slotLookupCalls / double(batches),
+                slotLookupCalls
+                    ? slotLookupWaitNanoseconds / (1000.0 * double(slotLookupCalls))
+                    : 0.0,
+                slotLookupMaxNanoseconds / 1000000.0,
                 speculativeVictimReclaims.load(std::memory_order_relaxed) /
                     double(batches),
                 readaheadStartedExperts.load(std::memory_order_relaxed) /
@@ -2134,6 +2335,11 @@ struct Qwen4ExpExpertStreamAsync {
                 static_cast<unsigned long long>(waterfillMandatorySlots),
                 static_cast<unsigned long long>(waterfillFrozen),
                 double(waterfillHostAvailable) / double(uint64_t{1} << 30),
+                static_cast<unsigned long long>(waterfillReleasedChunks),
+                double(waterfillReleasedBytes) / (1024.0 * 1024.0),
+                static_cast<unsigned long long>(waterfillCompactionMoved),
+                static_cast<unsigned long long>(waterfillCompactionEvicted),
+                static_cast<unsigned long long>(waterfillReleaseDeferred),
                 static_cast<unsigned long long>(
                     probeBatches.load(std::memory_order_relaxed)),
                 probeUnionExperts.load(std::memory_order_relaxed)
@@ -2237,7 +2443,15 @@ struct Qwen4ExpExpertStreamAsync {
                 temporalProbeNovelExperts.load(std::memory_order_relaxed)
                     ? double(temporalProbeFrequencyHits16.load(std::memory_order_relaxed)) /
                           temporalProbeNovelExperts.load(std::memory_order_relaxed)
-                    : 0.0);
+                    : 0.0,
+                double(arenaIncoreBytes) / (1024.0 * 1024.0),
+                double(arenaMaterializedBytes) / (1024.0 * 1024.0),
+                arenaScannedBytes
+                    ? double(arenaIncoreBytes) / double(arenaScannedBytes)
+                    : 0.0,
+                static_cast<unsigned long long>(arenaPhysicalSamples),
+                static_cast<unsigned long long>(arenaCommandInFlightSkips),
+                static_cast<unsigned long long>(arenaMutexBusySkips));
       }
     }
   }
@@ -2312,6 +2526,8 @@ struct Qwen4ExpExpertStreamAsync {
   std::atomic<uint64_t> stageWallMicroseconds{0};
   std::atomic<uint64_t> stageCopyMicroseconds{0};
   std::atomic<uint64_t> stageStoreMicroseconds{0};
+  std::atomic<uint64_t> stageMutexWaitMicroseconds{0};
+  std::atomic<uint64_t> stageMutexHoldMicroseconds{0};
   std::atomic<uint64_t> readaheadStartedExperts{0};
   std::atomic<uint64_t> readaheadFreeSlotClaims{0};
   std::atomic<uint64_t> readaheadSpeculativeSlotReuses{0};
@@ -2610,7 +2826,9 @@ void ensureCompactBatchBuffers(
 // pool's byte budget remains the physical truncation point.
 [[nodiscard]] uint32_t qwen4ExpertHorizonWidth() {
   static const uint32_t width = [] {
-    uint32_t experts = 8;
+    // Width 16 replicated positively at quality width (+1.66 tok/s median,
+    // 3/3 rounds) and remained positive in the 32-token interleaved probe.
+    uint32_t experts = 16;
     if (const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_HORIZON_WIDTH")) {
       char *end = nullptr;
       const unsigned long parsed = std::strtoul(value, &end, 10);
@@ -2947,7 +3165,7 @@ void openExpertStreaming(metal::MetalBackend &backend,
       "RICHENGINE_QWEN4_EXPERT_CACHE_BYTES", uint64_t{128} << 20);
   stream.arenaBytes =
       expertStreamBytes("RICHENGINE_QWEN4_EXPERT_ARENA_BYTES",
-                        uint64_t{64} << 20);
+                        defaultQwen4ExpertArenaBytes(backend));
   auto readers = std::make_shared<SsdReaders>(kSsdReaders);
   stream.stores.reserve(layout.layers);
   stream.arenas.reserve(layout.layers);
@@ -3201,7 +3419,7 @@ void openGgufExpertStreaming(metal::MetalBackend &backend,
       "RICHENGINE_QWEN4_EXPERT_CACHE_BYTES", uint64_t{128} << 20);
   stream.arenaBytes =
       expertStreamBytes("RICHENGINE_QWEN4_EXPERT_ARENA_BYTES",
-                        uint64_t{64} << 20);
+                        defaultQwen4ExpertArenaBytes(backend));
   auto readers = std::make_shared<SsdReaders>(kSsdReaders);
   stream.compactNative = qwen4ExpertCompactNativeEnabled();
   stream.stores.reserve(layout.layers);
@@ -3216,7 +3434,11 @@ void openGgufExpertStreaming(metal::MetalBackend &backend,
     table.name = "layer-" + std::to_string(index) + "-experts";
     std::unique_ptr<RowReader> reader;
     if (stream.compactNative) {
-      if (!sidecar.compaction.enabled)
+      // An unpadded width needs no compaction pass: the physical expert-major
+      // spans already are the compact-native layout.
+      const bool compactIdentity =
+          sidecar.compaction.validExpertWidth == layout.packedExpertWidth;
+      if (!sidecar.compaction.enabled && !compactIdentity)
         throw WeightStoreError(
             "compact-native experts require a compacted expert-stream sidecar");
       table.regions = sidecar.compaction.regions;
@@ -3300,7 +3522,7 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend,
         readMixer(file, format, layout.mixerGeometry(), fullAttention);
     if (fullAttention) extra.indexer = readIndexer(file, format, layout);
     extra.ffnHyper = readHyper(file, format, layout, true, "ffn-hyper");
-    layer.ffn = readMoeBlock(file, gguf && expertStreamingRequested());
+    layer.ffn = readMoeBlock(file, gguf && expertStreamingRequested(layout));
     if (index == layout.pleLayer)
       extra.ple = readPle(file, format, layout);
     file.finish();
@@ -3353,6 +3575,10 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend,
     // second memory layout.
     result.pleHash = readGgufPleHash(*gguf, layout, result);
     const GgufPleTableRows table = gguf->pleTableRows();
+    // Split-GGUF writers may pad the physical table; rows past the hash's
+    // logical end are never read.
+    if (table.rows.rows < result.pleHash.tableRows)
+      throw WeightStoreError("GGUF PLE table is smaller than its hash metadata");
     if (!pleTableStreams(table.planeBytes))
       throw WeightStoreError("resident qwen4exp GGUF PLE tables are unsupported");
     PleTableSource source;
@@ -3365,7 +3591,7 @@ Qwen4ExpWeights loadQwen4ExpWeights(metal::MetalBackend &backend,
     result.pleFormat = table.format;
     result.files.push_back(table.record);
   }
-  if (expertStreamingRequested()) {
+  if (expertStreamingRequested(layout)) {
     if (packed) openExpertStreaming(backend, layout, *packed, result);
     else openGgufExpertStreaming(backend, layout, *gguf, result);
   }
@@ -4575,6 +4801,7 @@ public:
     if (extra.ple && !pleSkipped())
       addPrefillPle(step, *extra.ple, prefill_.streams);
     addPrefillMix(step, extra.mixerHyper);
+    addPrefillBlockInputCapture(step, index);
     if (std::holds_alternative<GdnMixerWeights>(layer.mixer))
       addGdnMixer(step, std::get<GdnMixerWeights>(layer.mixer));
     else
@@ -4612,6 +4839,7 @@ public:
     }, layer.mixer);
     const ops::PreparedInput mixInput =
         addVerifyMix(step, extra.mixerHyper, inputProjection);
+    addVerifyBlockInputCapture(step, index);
     if (std::holds_alternative<GdnMixerWeights>(layer.mixer))
       addGdnMixer(step, std::get<GdnMixerWeights>(layer.mixer), mixInput);
     else
@@ -5441,37 +5669,90 @@ private:
     addStreamedMoeBlock(step, buffers, weights, *step.moe, index);
   }
 
-  // The draft's read of a capture layer's output: the mean of the row's
-  // streams into the capture slot (upstream addStreamCapture).
-  void addPrefillCapture(TargetModel::PrefillStep &step,
-                         uint32_t index) const {
-    const auto slot = model_.geometry_.captureSlot(index);
+  // A SpecForge/SGLang DFlash2 tap: target layer k reads the gated stream
+  // mix that is layer k + 1's attention input, so layer index captures slot
+  // index - 1 immediately after its mixer mix lands in step.buffers.normalized.
+  void addPrefillBlockInputCapture(TargetModel::PrefillStep &step,
+                                   uint32_t index) const {
+    if (!weights_.layout.captureBlockInput || !index) return;
+    const auto slot = model_.geometry_.captureSlot(index - 1);
     if (!slot) return;
     const uint32_t width = model_.geometry_.hiddenSize;
     const uint32_t captured = model_.geometry_.capturedHiddenSize();
     for (const TargetModelPrefillSequence &sequence : step.sequences)
       for (uint32_t c = 0; c < sequence.captureCount; ++c) {
         const TargetModelPrefillCapture &capture = sequence.captures[c];
-        ops::HyperConnection::addStreamMean(
-            step.graph,
-            rowsOf<float>(model_.backend_, prefill_.streams,
-                          capture.sourceStart, capture.rows,
-                          weights_.layout.streamWidth()),
-            step.buffers.captured,
-            {capture.destinationStart, captured, *slot * width},
-            hyperShape(), capture.rows);
+        ops::RowCopy::add(step.graph, step.buffers.normalized,
+                          {capture.sourceStart, width, 0},
+                          step.buffers.captured,
+                          {capture.destinationStart, captured, *slot * width},
+                          capture.rows, width);
+      }
+  }
+  void addVerifyBlockInputCapture(TargetModel::VerifyStep &step,
+                                  uint32_t index) const {
+    if (!weights_.layout.captureBlockInput || !index) return;
+    const auto slot = model_.geometry_.captureSlot(index - 1);
+    if (!slot) return;
+    const uint32_t width = model_.geometry_.hiddenSize;
+    const metal::MetalBuffer captured =
+        step.tree ? step.buffers.capturedPath
+                  : step.buffers.capturedTargetHidden;
+    ops::RowCopy::add(step.graph, step.buffers.normalized, {0, width, 0},
+                      captured,
+                      {0, model_.geometry_.capturedHiddenSize(), *slot * width},
+                      step.rows, width);
+  }
+
+  // The draft's read of a capture layer's output: the stream mean, or the
+  // full stream state when the layout marks an MTP capture.
+  void addPrefillCapture(TargetModel::PrefillStep &step,
+                         uint32_t index) const {
+    if (weights_.layout.captureBlockInput) return;
+    const auto slot = model_.geometry_.captureSlot(index);
+    if (!slot) return;
+    const uint32_t width = model_.geometry_.captureStreamWidth
+                               ? model_.geometry_.captureStreamWidth
+                               : model_.geometry_.hiddenSize;
+    const uint32_t captured = model_.geometry_.capturedHiddenSize();
+    for (const TargetModelPrefillSequence &sequence : step.sequences)
+      for (uint32_t c = 0; c < sequence.captureCount; ++c) {
+        const TargetModelPrefillCapture &capture = sequence.captures[c];
+        const metal::MetalBuffer rows = rowsOf<float>(
+            model_.backend_, prefill_.streams, capture.sourceStart,
+            capture.rows, weights_.layout.streamWidth());
+        if (model_.geometry_.captureStreamWidth)
+          ops::HyperConnection::addStreamCapture(
+              step.graph, rows, step.buffers.captured,
+              {capture.destinationStart, captured, *slot * width},
+              hyperShape(), capture.rows);
+        else
+          ops::HyperConnection::addStreamMean(
+              step.graph, rows, step.buffers.captured,
+              {capture.destinationStart, captured, *slot * width},
+              hyperShape(), capture.rows);
       }
   }
   void addVerifyCapture(TargetModel::VerifyStep &step, uint32_t index) const {
+    if (weights_.layout.captureBlockInput) return;
     const auto slot = model_.geometry_.captureSlot(index);
     if (!slot) return;
-    const uint32_t width = model_.geometry_.hiddenSize;
-    ops::HyperConnection::addStreamMean(
-        step.graph, verify_.streams,
+    const uint32_t width = model_.geometry_.captureStreamWidth
+                               ? model_.geometry_.captureStreamWidth
+                               : model_.geometry_.hiddenSize;
+    const metal::MetalBuffer captured =
         step.tree ? step.buffers.capturedPath
-                  : step.buffers.capturedTargetHidden,
-        {0, model_.geometry_.capturedHiddenSize(), *slot * width},
-        hyperShape(), step.rows);
+                  : step.buffers.capturedTargetHidden;
+    if (model_.geometry_.captureStreamWidth)
+      ops::HyperConnection::addStreamCapture(
+          step.graph, verify_.streams, captured,
+          {0, model_.geometry_.capturedHiddenSize(), *slot * width},
+          hyperShape(), step.rows);
+    else
+      ops::HyperConnection::addStreamMean(
+          step.graph, verify_.streams, captured,
+          {0, model_.geometry_.capturedHiddenSize(), *slot * width},
+          hyperShape(), step.rows);
   }
 
   // Whether layer `index`'s MoE block streams its routed experts: the flag
@@ -5617,10 +5898,24 @@ private:
           static_cast<uint32_t>(std::strtoul(value, nullptr, 10));
       if (overrideSlots) asyncSlots = std::min(capacitySlots, overrideSlots);
     }
+    // Batch for the live-row upper bound, not the lane's whole padded
+    // stride. Adaptive and capped verifies often route only half of that
+    // stride; sizing the event chain for dead rows otherwise appends empty
+    // staging rounds behind the real batch, most visibly at width two.
+    // Exact routing can only shrink the union further, never grow past this
+    // host-known live-row ceiling.
+    const uint32_t routedUpperRows = [&] {
+      if (step.tree || step.liveRows.empty()) return routeRows;
+      uint64_t rows = 0;
+      for (uint32_t lane = 0; lane < step.planLanes; ++lane)
+        rows += std::min(step.liveRows[lane], plan.laneRows());
+      return static_cast<uint32_t>(
+          std::min<uint64_t>(routeRows, rows ? rows : routeRows));
+    }();
     const uint32_t asyncBatches =
         asyncSlots
             ? static_cast<uint32_t>(
-                  (uint64_t{routeRows} * routesPerToken + asyncSlots - 1) /
+                  (uint64_t{routedUpperRows} * routesPerToken + asyncSlots - 1) /
                   asyncSlots)
             : 0;
     const bool asyncEventsReady = [&] {
@@ -6006,9 +6301,14 @@ private:
                   async->asyncStageFailures.fetch_add(
                       1, std::memory_order_relaxed);
                   hitsReady[batch].signal(eventValue);
+                  missChunkReady[batch].signal(eventValue);
                   stageReady[batch].signal(eventValue);
                   guReady[batch].signal(eventValue);
+                  publishExpertStageSpin(hitSpin[batch], eventValue);
                   publishExpertStageSpin(stageSpin[batch], eventValue);
+                  cancelExpertStageSpin(hitSpin[batch], eventValue);
+                  cancelExpertStageSpin(stageSpin[batch], eventValue);
+                  async->cancelStageSyncs(index, eventValue);
                 }
               };
               (*enqueueBatch)(0);
@@ -6034,10 +6334,15 @@ private:
                                                   std::memory_order_relaxed);
               for (uint32_t batch = 0; batch < asyncBatches; ++batch) {
                 hitsReady[batch].signal(eventValue);
+                missChunkReady[batch].signal(eventValue);
                 stageReady[batch].signal(eventValue);
                 guReady[batch].signal(eventValue);
+                publishExpertStageSpin(hitSpin[batch], eventValue);
                 publishExpertStageSpin(stageSpin[batch], eventValue);
+                cancelExpertStageSpin(hitSpin[batch], eventValue);
+                cancelExpertStageSpin(stageSpin[batch], eventValue);
               }
+              async->cancelStageSyncs(index, eventValue);
             }
           });
       ops::MoE::addGgufGather(step.graph, buffers, weights, plan);
@@ -6442,23 +6747,27 @@ private:
               {1, 1, 1}, {32, 1, 1});
         };
         const bool unifiedHitCovers = residentFastPath && asyncBatches == 1;
-        const bool authoritativeStageSpin =
-            qwen4ExpertStageSpinAuthoritative() && residentFastPath &&
-            unifiedHitCovers;
+        const bool spinBridgeEnabled = qwen4ExpertStageSpinEnabled();
         for (uint32_t batch = 0; batch < asyncBatches; ++batch) {
           if (!unifiedHitCovers) {
-          if (residentFastPath) {
+          const bool hitSpinBridge = spinBridgeEnabled && residentFastPath &&
+                                     events.hitSpin[batch];
+          if (hitSpinBridge) {
             step.graph.addPatchable(
                 std::string("expert_stage_wait_conditional"),
                 {events.hitSpin[batch], events.residentControl},
-                ExpertStageConditionalSpinParams{static_cast<uint32_t>(eventValue), 1u,
-                                             qwen4ExpertStageSpinLoads(), qwen4ExpertStageSpinAllResident() ? 1u : 0u},
+                ExpertStageConditionalSpinParams{eventValue, 1u,
+                                             qwen4ExpertStageSpinLoads(), qwen4ExpertStageSpinAllResident() ? 1u : 0u, 0u},
                 {1, 1, 1}, {1, 1, 1});
           }
-          // The conditional spin is only a bounded latency optimization. The
-          // shared event remains the authoritative correctness dependency so
-          // process teardown can never leave the GPU in an unbounded wait.
-          step.graph.wait(events.hitsReady[batch], eventValue);
+          // The bounded conditional spin bridges normal publication latency;
+          // hitsReady remains the correctness dependency. When the bridge is
+          // present the fallback starts at the next command boundary, never
+          // inside the piece that must run the bridge itself.
+          if (hitSpinBridge)
+            step.graph.waitSplit(events.hitsReady[batch], eventValue);
+          else
+            step.graph.wait(events.hitsReady[batch], eventValue);
           if (qwen4AsyncExpertSplitSerializeEnabled())
             step.graph.wait(events.stageReady[batch], eventValue);
           addCompaction(batch, true);
@@ -6511,34 +6820,38 @@ private:
               // stream underneath.
               step.graph.wait(events.guReady[batch], eventValue);
             } else {
+              const bool stageSpinBridge =
+                  spinBridgeEnabled && events.stageSpin[batch];
               if (residentFastPath) {
-                step.graph.addPatchable(
-                    std::string("expert_stage_wait_conditional"),
-                    {events.stageSpin[batch], events.residentControl},
-                    ExpertStageConditionalSpinParams{static_cast<uint32_t>(eventValue), 0,
-                                             authoritativeStageSpin ? 0u : qwen4ExpertStageSpinLoads(),
-                                             qwen4ExpertStageSpinAllResident() ? 1u : 0u},
-                    {1, 1, 1}, {1, 1, 1});
-                // As with hitsReady above, this bounded spin is optimization
-                // only; stageReady remains the authoritative dependency.
-                if (!authoritativeStageSpin || !events.stageSpin[batch])
-                  step.graph.wait(events.stageReady[batch], eventValue);
-              } else {
-                if (qwen4ExpertStageSpinEnabled() && events.stageSpin[batch]) {
-                  // The stageReady boundary commits the hit-pass command before
-                  // the queue/event wait. This trailing one-thread spin belongs
-                  // to that commit: hit tiles still overlap the SSD read first,
-                  // then the spin keeps the GPU clocked through whatever exact
-                  // staging tail remains.
+                if (stageSpinBridge) {
                   step.graph.addPatchable(
-                      std::string("expert_stage_wait"),
-                      {events.stageSpin[batch]},
-                      ExpertStageSpinParams{static_cast<uint32_t>(eventValue),
-                                            qwen4ExpertStageSpinLoads()},
+                      std::string("expert_stage_wait_conditional"),
+                      {events.stageSpin[batch], events.residentControl},
+                      ExpertStageConditionalSpinParams{eventValue, 0,
+                                             qwen4ExpertStageSpinLoads(),
+                                             qwen4ExpertStageSpinAllResident() ? 1u : 0u, 0u},
                       {1, 1, 1}, {1, 1, 1});
                 }
-                step.graph.wait(events.stageReady[batch], eventValue);
+              } else if (stageSpinBridge) {
+                // Hit tiles overlap the SSD read first; this trailing
+                // one-thread bounded spin belongs to the same piece and keeps
+                // the GPU clocked through the normal staging tail.
+                step.graph.addPatchable(
+                    std::string("expert_stage_wait"),
+                    {events.stageSpin[batch]},
+                    ExpertStageSpinParams{eventValue,
+                                          qwen4ExpertStageSpinLoads()},
+                    {1, 1, 1}, {1, 1, 1});
               }
+              // stageReady is always encoded as the correctness fallback.
+              // In the normal path the bridge remains active until the worker
+              // signals and publishes, so this wait is already satisfied when
+              // its own command piece begins. Only budget overrun or teardown
+              // exposes the wait to a real host delay.
+              if (stageSpinBridge)
+                step.graph.waitSplit(events.stageReady[batch], eventValue);
+              else
+                step.graph.wait(events.stageReady[batch], eventValue);
             }
           }
           addCompaction(batch, false);
@@ -6555,22 +6868,25 @@ private:
                   ? std::function<void()>()
                   : std::function<void()>(
               [&step, &events, batch, eventValue] {
-                if (!qwen4AsyncExpertSplitSerializeEnabled() &&
-                    qwen4ExpertStageSpinEnabled() && events.stageSpin[batch]) {
-                  // The stageReady boundary commits the gate/up command
-                  // before the queue/event wait. This trailing one-thread
-                  // spin belongs to that commit: gate/up tiles overlap the
-                  // SSD reads first, then the spin keeps the GPU clocked
-                  // through whatever down-region staging tail remains.
+                const bool downSpinBridge =
+                    !qwen4AsyncExpertSplitSerializeEnabled() &&
+                    qwen4ExpertStageSpinEnabled() && events.stageSpin[batch];
+                if (downSpinBridge) {
+                  // Gate/up tiles overlap the SSD reads first; this trailing
+                  // bounded spin covers the normal down-region staging tail.
                   step.graph.addPatchable(
                       std::string("expert_stage_wait"),
                       {events.stageSpin[batch]},
-                      ExpertStageSpinParams{static_cast<uint32_t>(eventValue),
+                      ExpertStageSpinParams{eventValue,
                                             qwen4ExpertStageSpinLoads()},
                       {1, 1, 1}, {1, 1, 1});
                 }
-                if (!qwen4AsyncExpertSplitSerializeEnabled())
-                  step.graph.wait(events.stageReady[batch], eventValue);
+                if (!qwen4AsyncExpertSplitSerializeEnabled()) {
+                  if (downSpinBridge)
+                    step.graph.waitSplit(events.stageReady[batch], eventValue);
+                  else
+                    step.graph.wait(events.stageReady[batch], eventValue);
+                }
               });
           ops::MoE::addGgufPasses(step.graph, buffers,
                                   streamedPassWeights(weights, index), plan,

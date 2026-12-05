@@ -142,7 +142,7 @@ void NemotronVision::addGemm(CommandGraph &graph, const char *pipeline,
 void NemotronVision::addNorm(CommandGraph &graph, const MetalBuffer &input,
                              const VisionNorm &weights,
                              const MetalBuffer &output, uint32_t rows) const {
-  graph.add(std::string(kVisionLayerNorm),
+  graph.add(kVisionLayerNorm,
             {input, weights.weight, weights.bias, output},
             VisionNormParams{model_.layout.hiddenSize}, {rows, 1, 1});
 }
@@ -188,10 +188,10 @@ void NemotronVision::encode(CommandGraph &graph, ImageGrid grid,
       hidden.subview(registerBytes,
                      uint64_t{rowsGemm} * layout.hiddenSize * kFloatBytes - registerBytes);
 
-  graph.add(std::string(kNemotronVisionPatchify),
+  graph.add(kNemotronVisionPatchify,
             {pixels, scratch(Scratch::Patches)}, patchifyParams,
             {patches, 1, 1});
-  graph.add(std::string(kNemotronVisionPrepare),
+  graph.add(kNemotronVisionPrepare,
             {model_.positionTable, model_.classEmbedding, hidden}, prepareParams,
             {rowsGemm, 1, 1});
   const bool pair = grid.frames == 2;
@@ -215,17 +215,17 @@ void NemotronVision::encode(CommandGraph &graph, ImageGrid grid,
             block.value.bias, scratch(Scratch::Value), context,
             layout.hiddenSize, layout.hiddenSize, tokens, kGemmRowTile,
             kGemmColumnTile);
-    graph.add(std::string(kNemotronVisionQkvPrepare),
+    graph.add(kNemotronVisionQkvPrepare,
               {scratch(Scratch::Query), scratch(Scratch::Key),
                scratch(Scratch::Value), scratch(Scratch::Queries),
                scratch(Scratch::Keys), scratch(Scratch::Values)},
               qkvParams, {padded, 1, 1});
-    graph.add(std::string(kNemotronVisionAttention),
+    graph.add(kNemotronVisionAttention,
               {scratch(Scratch::Queries), scratch(Scratch::Keys),
                scratch(Scratch::Values), scratch(Scratch::Attention)},
               attentionParams,
               {(tokens + kQueryTile - 1) / kQueryTile, layout.heads, 1});
-    graph.add(std::string(kNemotronVisionAttentionPack),
+    graph.add(kNemotronVisionAttentionPack,
               {scratch(Scratch::Attention), context}, qkvParams,
               {tokens, 1, 1});
     addGemm(graph, kVisionGemmM64n128Residual.data(), context,
@@ -248,10 +248,10 @@ void NemotronVision::encode(CommandGraph &graph, ImageGrid grid,
   // a view beginning after them, gathers the 2x2 blocks in Nemotron's
   // channel/horizontal/vertical feature order, then the projector applies
   // RMSNorm(1e-5) -> up -> relu(x)^2 -> down.
-  graph.add(std::string(kNemotronVisionMerge),
+  graph.add(kNemotronVisionMerge,
             {hiddenPatch, scratch(Scratch::Merged)}, gridParams,
             {merged, 1, 1});
-  graph.add(std::string(kLfmVisionRmsnorm),
+  graph.add(kLfmVisionRmsnorm,
             {scratch(Scratch::Merged), model_.projectorNorm,
              scratch(Scratch::ProjectorInput)},
             VisionNormParams{layout.mergedHiddenSize}, {merged, 1, 1});

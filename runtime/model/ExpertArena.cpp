@@ -2,6 +2,7 @@
 
 #include "model/ExpertArena.hpp"
 #include "model/ExpertStagingPool.hpp"
+#include "engine/memory/MemoryTelemetry.hpp"
 #include "AwakeClock.hpp"
 
 #include <algorithm>
@@ -35,6 +36,19 @@ struct BeladyVictimScoreContext final {
   static const bool enabled = [] {
     const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_MLOCK");
     return value && *value && std::string_view(value) != "0";
+  }();
+  return enabled;
+}
+
+// Waterfill chunks are elastic physical memory: pressure releases whole
+// materialized chunks at command-free points, while exact demand lazily
+// restores them later. Default-on; zero keeps the historical monotonic
+// footprint for comparison and rollback.
+[[nodiscard]] bool expertWaterfillReleaseEnabled() {
+  static const bool enabled = [] {
+    const char *value =
+        std::getenv("RICHENGINE_QWEN4_EXPERT_WATERFILL_RELEASE");
+    return !value || !*value || std::string_view(value) != "0";
   }();
   return enabled;
 }
@@ -90,6 +104,32 @@ uint64_t nanosecondsSince(AwakeClock::time_point start) {
   return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                       AwakeClock::now() - start)
                       .count());
+}
+
+bool expertContentionEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("RICHENGINE_EXPERT_CONTENTION");
+    return value && *value && std::string_view(value) != "0";
+  }();
+  return enabled;
+}
+
+// Stage-destination mincore is measurement-only and rides the existing
+// qwen4exp stage-trace gate, so production staging has no added syscall.
+bool expertStageResidencyEnabled() {
+  static const bool enabled = [] {
+    const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_STAGE_TRACE");
+    return value && *value && std::string_view(value) != "0";
+  }();
+  return enabled;
+}
+
+void recordMax(std::atomic<uint64_t> &atomic, uint64_t value) {
+  uint64_t observed = atomic.load(std::memory_order_relaxed);
+  while (observed < value &&
+         !atomic.compare_exchange_weak(observed, value,
+                                       std::memory_order_relaxed)) {
+  }
 }
 
 bool splitTableValidateEnabled() {
@@ -386,7 +426,7 @@ void ExpertArena::publishReadaheadLocked(ReadaheadJob &job) {
 }
 
 void ExpertArena::noteDemandUseLocked(
-    const std::unordered_set<uint32_t> &distinct, uint64_t load) {
+    std::span<const uint32_t> distinct, uint64_t load) {
   if (demandUseWeight() <= 0.0F || demandUseScores_.empty()) return;
   if (load != demandUseLoad_) {
     const float decay = demandUseDecay();
@@ -427,6 +467,12 @@ ExpertArenaWaterfillStats ExpertArena::waterfillStats() const {
   stats.mandatoryGrownSlots = waterfillMandatoryGrownSlots_;
   stats.frozenSamples = waterfillFrozenSamples_;
   stats.hostAvailableBytes = waterfillHostAvailableBytes_;
+  stats.releaseEvents = waterfillReleaseEvents_;
+  stats.releasedChunks = waterfillReleasedChunks_;
+  stats.releasedBytes = waterfillReleasedBytes_;
+  stats.compactionMovedExperts = waterfillCompactionMovedExperts_;
+  stats.compactionEvictedExperts = waterfillCompactionEvictedExperts_;
+  stats.releaseDeferred = waterfillReleaseDeferred_;
   return stats;
 }
 
@@ -460,9 +506,10 @@ void ExpertArena::updateWaterfillLocked(uint32_t requiredSlots,
       target = capacity;
     } else {
       // Linear host-memory waterfill between the minimum safe cache and the
-      // tier's capacity. The estimate is raw reclaimable host memory, so the
-      // freeze/full marks must leave additional headroom against compression
-      // and paging; they are deliberately far above the machine reserve.
+      // tier's capacity. The estimate is hot availability: compression credit
+      // and compressor-held bytes are already excluded, while the freeze/full
+      // marks still leave headroom against non-compressor paging and foreign
+      // allocations; they are deliberately far above the machine reserve.
       const double fraction =
           double(*available - freeze) / double(full - freeze);
       const uint32_t spanning = capacity > minimum ? capacity - minimum : 0;
@@ -531,6 +578,225 @@ void ExpertArena::ensureChunkMaterializedLocked(uint32_t slot) {
               addresses_.data() + size_t{chunk} * kExpertChunkAddresses,
               kExpertChunkAddresses * sizeof(uint64_t));
   chunkMaterialized_[chunk] = 1;
+}
+
+bool ExpertArena::chunkEmptyLocked(uint32_t chunk) const noexcept {
+  if (chunk >= layout_.chunks) return false;
+  const uint32_t first = layout_.first(chunk);
+  const uint32_t end = layout_.first(chunk + 1);
+  for (uint32_t slot = first; slot < end; ++slot)
+    if (slot < expertOfSlot_.size() && expertOfSlot_[slot] != kNoSlot)
+      return false;
+  return true;
+}
+
+uint64_t ExpertArena::releaseEmptyChunkLocked(uint32_t chunk) {
+  if (chunk < layout_.floorChunks || chunk >= layout_.chunks ||
+      chunk >= chunkMaterialized_.size() || !chunkMaterialized_[chunk] ||
+      !chunkEmptyLocked(chunk))
+    return 0;
+  const uint64_t bytes = regions_[chunk].allocatedBytes();
+  if (!bytes) {
+    chunkMaterialized_[chunk] = 0;
+    return 0;
+  }
+  if (expertChunkMlockEnabled() && regions_[chunk].contents())
+    static_cast<void>(::munlock(regions_[chunk].contents(), bytes));
+  try {
+    backend_->releaseMemory(regions_[chunk]);
+  } catch (...) {
+    // A concurrent submission makes the backing unsafe to detach. Compaction
+    // state remains correct; the next command-free pass can try again.
+    ++waterfillReleaseDeferred_;
+    return 0;
+  }
+  allocatedBytes_ -= bytes;
+  if (materializedAccounting_)
+    materializedAccounting_->fetch_sub(bytes, std::memory_order_relaxed);
+  for (uint32_t r = 0; r < kExpertChunkAddresses; ++r)
+    addresses_[size_t{chunk} * kExpertChunkAddresses + r] = 0;
+  std::memset(static_cast<uint8_t *>(chunkAddresses_.contents()) +
+                  size_t{chunk} * kExpertChunkAddresses * sizeof(uint64_t),
+              0, kExpertChunkAddresses * sizeof(uint64_t));
+  chunkMaterialized_[chunk] = 0;
+  ++waterfillReleaseEvents_;
+  ++waterfillReleasedChunks_;
+  waterfillReleasedBytes_ += bytes;
+  return bytes;
+}
+
+uint64_t ExpertArena::releaseEmptyChunksLocked(uint32_t maximumChunks) {
+  uint64_t released = 0;
+  uint32_t count = 0;
+  for (uint32_t chunk = layout_.chunks;
+       chunk > layout_.floorChunks && count < maximumChunks;) {
+    --chunk;
+    const uint64_t bytes = releaseEmptyChunkLocked(chunk);
+    if (!bytes) continue;
+    released += bytes;
+    ++count;
+  }
+  return released;
+}
+
+bool ExpertArena::retireReadaheadAboveLocked(uint32_t firstSlot) {
+  // Speculative direct writes own their slots until every taken slice ends.
+  // Pressure may discard them, but only after stop() drains the taken prefix;
+  // releasing or compacting earlier would write into memory Metal no longer
+  // owns. Untaken slices never write.
+  for (const auto &[expert, held] : readahead_) {
+    (void)expert;
+    if (held->slot < firstSlot || !held->batch) continue;
+    try {
+      held->store->stopDirectRead(*held->batch);
+    } catch (...) {
+      return false;
+    }
+    held->retired = true;
+  }
+  for (auto it = readahead_.begin(); it != readahead_.end();) {
+    ReadaheadJob &job = *it->second;
+    if (job.slot < firstSlot) {
+      ++it;
+      continue;
+    }
+    if (!readaheadWritesEnded(job)) return false;
+    discardReadaheadLocked(job);
+    it = readahead_.erase(it);
+  }
+  return true;
+}
+
+void ExpertArena::dropSpeculativeAboveLocked(uint32_t firstSlot) {
+  // Completed reserve residents are cache only. Exact-demand residents live
+  // in the recycler and compactDemandLocked() handles them; reserve slots do
+  // not, so pressure explicitly forfeits their speculative bytes here.
+  for (uint32_t slot = firstSlot; slot < layout_.slots; ++slot) {
+    if (!reservedSpeculativeSlot(slot) || slot >= expertOfSlot_.size())
+      continue;
+    const uint32_t expert = expertOfSlot_[slot];
+    if (expert == kNoSlot || readahead_.count(expert)) continue;
+    clearResidentLocked(expert);
+    expertOfSlot_[slot] = kNoSlot;
+    releaseReservedSpeculativeSlotLocked(slot);
+  }
+}
+
+bool ExpertArena::demandReadaheadInFlightLocked() const noexcept {
+  // Reserved mode keeps direct speculation outside exact-demand slots. The
+  // legacy unified experiment can place unresolved writes inside the recycler;
+  // compaction cannot move or evict those slots safely, so it defers until
+  // exact demand reconciles or retires them.
+  for (const auto &[expert, job] : readahead_) {
+    (void)expert;
+    if (!reservedSpeculativeSlot(job->slot)) return true;
+  }
+  return false;
+}
+
+bool ExpertArena::compactDemandLocked(uint32_t slots) {
+  if (!recycler_ || recycler_->size() <= slots) return false;
+  // Compact mutates the recycler irrevocably. Materialize every destination
+  // chunk first so an allocation failure cannot leave ownership and bytes
+  // half-moved; in the common steady state these lower chunks already exist.
+  const uint32_t chunksNeeded =
+      slots ? layout_.chunkOf(slots - 1) + 1 : 0;
+  for (uint32_t chunk = 0; chunk < chunksNeeded; ++chunk)
+    if (!chunkMaterialized_[chunk])
+      ensureChunkMaterializedLocked(layout_.first(chunk));
+
+  uint64_t movedExperts = 0;
+  uint64_t evictedExperts = 0;
+  recycler_->compact(
+      slots,
+      [&](uint32_t slot) {
+        if (slot < expertOfSlot_.size()) {
+          const uint32_t expert = expertOfSlot_[slot];
+          if (expert != kNoSlot) clearResidentLocked(expert);
+          expertOfSlot_[slot] = kNoSlot;
+        }
+        if (slot < demandProtection_.size()) demandProtection_[slot] = 0;
+        ++evictedExperts;
+      },
+      [&](uint32_t from, uint32_t to) {
+        const uint32_t expert = from < expertOfSlot_.size()
+                                    ? expertOfSlot_[from]
+                                    : kNoSlot;
+        if (expert == kNoSlot)
+          throw std::logic_error("expert compaction moved an empty slot");
+        const uint32_t fromChunk = layout_.chunkOf(from);
+        const uint32_t fromLocal = from - layout_.first(fromChunk);
+        const uint32_t toChunk = layout_.chunkOf(to);
+        const uint32_t toLocal = to - layout_.first(toChunk);
+        std::memmove(static_cast<uint8_t *>(regions_[toChunk].contents()) +
+                         uint64_t{toLocal} * spanBytes_,
+                     static_cast<const uint8_t *>(regions_[fromChunk].contents()) +
+                         uint64_t{fromLocal} * spanBytes_,
+                     static_cast<size_t>(spanBytes_));
+        expertOfSlot_[to] = expert;
+        expertOfSlot_[from] = kNoSlot;
+        publishResidentLocked(expert, to);
+        if (to < demandProtection_.size() && from < demandProtection_.size()) {
+          demandProtection_[to] = demandProtection_[from];
+          demandProtection_[from] = 0;
+        }
+        ++movedExperts;
+      });
+  waterfillActiveSlots_ = slots;
+  waterfillCompactionMovedExperts_ += movedExperts;
+  waterfillCompactionEvictedExperts_ += evictedExperts;
+  return true;
+}
+
+uint64_t ExpertArena::releaseAboveFloorLocked() {
+  if (layout_.chunks <= layout_.floorChunks) return 0;
+  if (backend_->commandInFlight()) {
+    ++waterfillReleaseDeferred_;
+    return 0;
+  }
+  static_cast<void>(pruneReadaheadLocked());
+  if (const uint64_t bytes = releaseEmptyChunksLocked(1)) return bytes;
+
+  uint32_t victim = layout_.chunks;
+  for (uint32_t chunk = layout_.chunks; chunk-- > layout_.floorChunks;) {
+    if (chunkMaterialized_[chunk]) {
+      victim = chunk;
+      break;
+    }
+  }
+  if (victim == layout_.chunks) return 0;
+  const uint32_t boundary = layout_.first(victim);
+  if (!retireReadaheadAboveLocked(boundary)) {
+    ++waterfillReleaseDeferred_;
+    return 0;
+  }
+  dropSpeculativeAboveLocked(boundary);
+  if (demandReadaheadInFlightLocked()) {
+    ++waterfillReleaseDeferred_;
+    return 0;
+  }
+  if (recycler_ && recycler_->size() > boundary)
+    compactDemandLocked(boundary);
+  return releaseEmptyChunksLocked(1);
+}
+
+uint64_t ExpertArena::releaseAboveFloor() {
+  if (!options_.waterfill || !expertWaterfillReleaseEnabled()) return 0;
+  const std::lock_guard lock(mutex_);
+  return releaseAboveFloorLocked();
+}
+
+uint64_t ExpertArena::releaseToFloor() {
+  if (!options_.waterfill || !expertWaterfillReleaseEnabled()) return 0;
+  const std::lock_guard lock(mutex_);
+  uint64_t released = 0;
+  const uint32_t attempts = layout_.chunks - layout_.floorChunks;
+  for (uint32_t attempt = 0; attempt < attempts; ++attempt) {
+    const uint64_t bytes = releaseAboveFloorLocked();
+    if (!bytes) break;
+    released += bytes;
+  }
+  return released;
 }
 
 uint32_t ExpertArena::claimDemandSlotLocked(uint32_t expert, uint64_t load,
@@ -975,8 +1241,89 @@ const metal::MetalBuffer &ExpertArena::region(uint32_t chunk, uint32_t,
   return regions_[chunk];
 }
 
+ExpertArenaContentionStats ExpertArena::contentionStats() const noexcept {
+  ExpertArenaContentionStats stats;
+  stats.slotLookupCalls = slotLookupCalls_.load(std::memory_order_relaxed);
+  stats.slotLookupWaitNanoseconds =
+      slotLookupWaitNanoseconds_.load(std::memory_order_relaxed);
+  stats.slotLookupMaxNanoseconds =
+      slotLookupMaxNanoseconds_.load(std::memory_order_relaxed);
+  return stats;
+}
+
+ExpertArenaPhysicalStats ExpertArena::physicalStats() const noexcept {
+  ExpertArenaPhysicalStats stats;
+  if (!backend_ || backend_->commandInFlight()) {
+    stats.commandInFlight = true;
+    physicalCommandInFlightSkips_.fetch_add(1, std::memory_order_relaxed);
+    return stats;
+  }
+  std::unique_lock lock(mutex_, std::try_to_lock);
+  if (!lock.owns_lock()) {
+    stats.mutexBusy = true;
+    physicalMutexBusySkips_.fetch_add(1, std::memory_order_relaxed);
+    return stats;
+  }
+  for (uint32_t chunk = 0; chunk < layout_.chunks; ++chunk) {
+    const bool materialized =
+        chunkMaterialized_.empty() || chunkMaterialized_[chunk];
+    if (!materialized || chunk >= regions_.size() ||
+        !regions_[chunk].contents())
+      continue;
+    const uint64_t bytes = regions_[chunk].sizeBytes();
+    stats.materializedBytes += bytes;
+    ++stats.materializedChunks;
+    const engine::MemoryResidencySample sample =
+        engine::sampleMemoryResidency(regions_[chunk].contents(), bytes);
+    if (!sample.valid()) {
+      ++stats.failedChunks;
+      continue;
+    }
+    stats.scannedBytes += sample.bytes;
+    stats.incoreBytes += sample.incoreBytes;
+  }
+  stats.samples = physicalSamples_.load(std::memory_order_relaxed) + 1;
+  physicalMaterializedBytes_.store(stats.materializedBytes,
+                                   std::memory_order_relaxed);
+  physicalScannedBytes_.store(stats.scannedBytes, std::memory_order_relaxed);
+  physicalIncoreBytes_.store(stats.incoreBytes, std::memory_order_relaxed);
+  physicalMaterializedChunks_.store(stats.materializedChunks,
+                                    std::memory_order_relaxed);
+  physicalFailedChunks_.store(stats.failedChunks, std::memory_order_relaxed);
+  physicalSamples_.store(stats.samples, std::memory_order_relaxed);
+  return stats;
+}
+
+ExpertArenaPhysicalStats ExpertArena::cachedPhysicalStats() const noexcept {
+  ExpertArenaPhysicalStats stats;
+  stats.materializedBytes =
+      physicalMaterializedBytes_.load(std::memory_order_relaxed);
+  stats.scannedBytes = physicalScannedBytes_.load(std::memory_order_relaxed);
+  stats.incoreBytes = physicalIncoreBytes_.load(std::memory_order_relaxed);
+  stats.materializedChunks = static_cast<uint32_t>(
+      physicalMaterializedChunks_.load(std::memory_order_relaxed));
+  stats.failedChunks = static_cast<uint32_t>(
+      physicalFailedChunks_.load(std::memory_order_relaxed));
+  stats.samples = physicalSamples_.load(std::memory_order_relaxed);
+  stats.commandInFlightSkips =
+      physicalCommandInFlightSkips_.load(std::memory_order_relaxed);
+  stats.mutexBusySkips =
+      physicalMutexBusySkips_.load(std::memory_order_relaxed);
+  return stats;
+}
+
 uint32_t ExpertArena::slotOf(uint32_t expert) const {
-  const std::lock_guard lock(mutex_);
+  const bool instrumented = expertContentionEnabled();
+  const auto waitStart = instrumented ? AwakeClock::now()
+                                      : AwakeClock::time_point{};
+  mutex_.lock();
+  if (instrumented) {
+    const uint64_t wait = nanosecondsSince(waitStart);
+    slotLookupCalls_.fetch_add(1, std::memory_order_relaxed);
+    slotLookupWaitNanoseconds_.fetch_add(wait, std::memory_order_relaxed);
+    recordMax(slotLookupMaxNanoseconds_, wait);
+  }
+  const std::lock_guard lock(mutex_, std::adopt_lock);
   return expert < slotOfExpert_.size() ? slotOfExpert_[expert] : kNoSlot;
 }
 
@@ -997,6 +1344,31 @@ void ExpertArena::protectDemand(std::span<const uint32_t> ids, uint64_t load) {
   }
 }
 
+void ExpertArena::sampleStageDestinationResidencyLocked(
+    std::span<const uint32_t> slots, ExpertArenaStageTiming &timing) const noexcept {
+  if (!expertStageResidencyEnabled()) return;
+  for (const uint32_t slot : slots) {
+    if (slot == kNoSlot || slot >= layout_.slots) continue;
+    const uint32_t chunk = layout_.chunkOf(slot);
+    if (chunk >= regions_.size() || !regions_[chunk].contents()) {
+      ++timing.stageDestinationErrors;
+      continue;
+    }
+    const uint32_t local = slot - layout_.first(chunk);
+    uint8_t *address = static_cast<uint8_t *>(regions_[chunk].contents()) +
+                       uint64_t{local} * spanBytes_;
+    const engine::MemoryResidencySample sample =
+        engine::sampleMemoryResidency(address, spanBytes_);
+    ++timing.stageDestinationSlots;
+    if (!sample.valid()) {
+      ++timing.stageDestinationErrors;
+      continue;
+    }
+    timing.stageDestinationScannedBytes += sample.bytes;
+    timing.stageDestinationIncoreBytes += sample.incoreBytes;
+  }
+}
+
 std::vector<uint32_t> ExpertArena::stage(PackedExpertStore &store,
                                          std::span<const uint32_t> ids,
                                          uint64_t load,
@@ -1006,29 +1378,28 @@ std::vector<uint32_t> ExpertArena::stage(PackedExpertStore &store,
   const auto stageStart = AwakeClock::now();
   ExpertArenaStageTiming timing{};
   timing.requestedExperts = static_cast<uint32_t>(ids.size());
-  const std::lock_guard lock(mutex_);
+  const auto mutexWaitStart = AwakeClock::now();
+  mutex_.lock();
+  timing.mutexWaitNanoseconds = nanosecondsSince(mutexWaitStart);
+  const auto mutexHoldStart = AwakeClock::now();
+  const std::lock_guard lock(mutex_, std::adopt_lock);
+  stageScratch_.begin(table_.experts);
   reconcileReadaheadLocked(store, ids, load, &timing.readaheadAdoptedExperts,
                            &timing.readaheadPublishedExperts);
   std::vector<uint32_t> slots(ids.size(), kNoSlot);
   std::vector<uint32_t> missing;
   std::vector<uint32_t> missingSlots;
-  std::unordered_map<uint32_t, uint32_t> claimed;
   missing.reserve(ids.size());
-  claimed.reserve(ids.size());
   // Touch every hit before claiming any miss. Claiming as the ids are first
   // scanned can evict a resident expert that appears later in the same
   // union: it is not pinned yet, even though this load is about to use it.
-  std::unordered_map<uint32_t, uint32_t> missingIndex;
-  missingIndex.reserve(ids.size());
-  std::unordered_set<uint32_t> distinct;
-  distinct.reserve(ids.size());
   // Reserve hits are tracked directly through slotOfExpert_ and the reserve's
   // recency list; they migrate lazily only under reserve replacement pressure.
   for (size_t i = 0; i < ids.size(); ++i) {
     const uint32_t expert = ids[i];
     if (expert >= table_.experts)
       throw std::invalid_argument("an expert id is past the arena's table");
-    distinct.insert(expert);
+    stageScratch_.markDistinct(expert);
     const uint32_t held = slotOfExpert_[expert];
     if (held != kNoSlot) {
       if (readaheadResident_[expert]) {
@@ -1044,13 +1415,14 @@ std::vector<uint32_t> ExpertArena::stage(PackedExpertStore &store,
       ++timing.residentHits;
       continue;
     }
-    if (missingIndex.emplace(expert, static_cast<uint32_t>(missing.size())).second) {
+    if (!stageScratch_.hasMissingIndex(expert)) {
+      stageScratch_.setMissingIndex(expert, static_cast<uint32_t>(missing.size()));
       missing.push_back(expert);
       missingSlots.push_back(kNoSlot);
     }
   }
-  noteDemandUseLocked(distinct, load);
-  updateWaterfillLocked(static_cast<uint32_t>(distinct.size()),
+  noteDemandUseLocked(stageScratch_.distinct, load);
+  updateWaterfillLocked(static_cast<uint32_t>(stageScratch_.distinct.size()),
                         static_cast<uint32_t>(missing.size()));
   // Correct reserve hits intentionally stay in the reserve until replacement
   // pressure. That uses the reserve as extra residency without the proactive
@@ -1075,11 +1447,16 @@ std::vector<uint32_t> ExpertArena::stage(PackedExpertStore &store,
     if (evicted != kNoSlot) clearResidentLocked(evicted);
     ensureChunkMaterializedLocked(fresh);
     expertOfSlot_[fresh] = expert;
-    claimed.emplace(expert, fresh);
+    stageScratch_.claim(expert, fresh);
     missingSlots[i] = fresh;
   }
-  for (size_t i = 0; i < ids.size(); ++i)
-    if (slots[i] == kNoSlot) slots[i] = claimed.at(ids[i]);
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (slots[i] != kNoSlot) continue;
+    const uint32_t claimedSlot = stageScratch_.claimed(ids[i]);
+    if (claimedSlot == kNoSlot)
+      throw std::logic_error("claimed expert lost its arena slot");
+    slots[i] = claimedSlot;
+  }
   timing.missingExperts = static_cast<uint32_t>(missing.size());
   timing.claimNanoseconds = nanosecondsSince(stageStart);
   if (missing.empty()) {
@@ -1094,7 +1471,9 @@ std::vector<uint32_t> ExpertArena::stage(PackedExpertStore &store,
   const uint64_t expertBytes = store.table().expertBytes();
   const auto destination = [&](uint32_t expert,
                                uint32_t r) -> std::span<uint8_t> {
-    const uint32_t slot = claimed.at(expert);
+    const uint32_t slot = stageScratch_.claimed(expert);
+    if (slot == kNoSlot)
+      throw std::logic_error("claimed expert lost its destination slot");
     const uint32_t chunk = layout_.chunkOf(slot);
     const uint32_t local = slot - layout_.first(chunk);
     const uint64_t sliceBytes = table_.regions[r].sliceBytes;
@@ -1102,6 +1481,7 @@ std::vector<uint32_t> ExpertArena::stage(PackedExpertStore &store,
                    uint64_t{local} * spanBytes_ + planeOffsets_[r];
     return {dst, static_cast<size_t>(sliceBytes)};
   };
+  sampleStageDestinationResidencyLocked(missingSlots, timing);
   try {
     const auto storeStart = AwakeClock::now();
     PackedExpertStageResult storeResult;
@@ -1146,6 +1526,7 @@ std::vector<uint32_t> ExpertArena::stage(PackedExpertStore &store,
   }
   timing.publishNanoseconds = nanosecondsSince(publishStart);
   timing.copyBytes = uint64_t{timing.missingExperts} * expertBytes;
+  timing.mutexHoldNanoseconds = nanosecondsSince(mutexHoldStart);
   if (timingOut) *timingOut = timing;
   return slots;
 }
@@ -1171,7 +1552,12 @@ std::vector<uint32_t> ExpertArena::stageSplit(
   const auto stageStart = AwakeClock::now();
   ExpertArenaStageTiming timing{};
   timing.requestedExperts = static_cast<uint32_t>(ids.size());
-  const std::lock_guard lock(mutex_);
+  const auto mutexWaitStart = AwakeClock::now();
+  mutex_.lock();
+  timing.mutexWaitNanoseconds = nanosecondsSince(mutexWaitStart);
+  const auto mutexHoldStart = AwakeClock::now();
+  const std::lock_guard lock(mutex_, std::adopt_lock);
+  stageScratch_.begin(table_.experts);
   reconcileReadaheadLocked(store, ids, load, &timing.readaheadAdoptedExperts,
                            &timing.readaheadPublishedExperts);
   if (ids.empty()) {
@@ -1192,19 +1578,14 @@ std::vector<uint32_t> ExpertArena::stageSplit(
     hitsPublished();
     if (chunkPublished) chunkPublished();
     if (earlyPublished) earlyPublished();
+    timing.mutexHoldNanoseconds = nanosecondsSince(mutexHoldStart);
     if (timingOut) *timingOut = timing;
     return {};
   }
   std::vector<uint32_t> slots(ids.size(), kNoSlot);
   std::vector<uint32_t> missing;
   std::vector<uint32_t> missingSlots;
-  std::unordered_map<uint32_t, uint32_t> claimed;
   missing.reserve(ids.size());
-  claimed.reserve(ids.size());
-  std::unordered_map<uint32_t, uint32_t> missingIndex;
-  missingIndex.reserve(ids.size());
-  std::unordered_set<uint32_t> distinct;
-  distinct.reserve(ids.size());
   std::vector<std::shared_ptr<ExpertStagingPool::Claim>> stagingClaims;
   // Reserve hits are tracked directly through slotOfExpert_ and the reserve's
   // recency list; they migrate lazily only under reserve replacement pressure.
@@ -1212,7 +1593,7 @@ std::vector<uint32_t> ExpertArena::stageSplit(
     const uint32_t expert = ids[i];
     if (expert >= table_.experts)
       throw std::invalid_argument("an expert id is past the arena's table");
-    distinct.insert(expert);
+    stageScratch_.markDistinct(expert);
     const uint32_t held = slotOfExpert_[expert];
     if (held != kNoSlot) {
       if (readaheadResident_[expert]) {
@@ -1228,13 +1609,14 @@ std::vector<uint32_t> ExpertArena::stageSplit(
       ++timing.residentHits;
       continue;
     }
-    if (missingIndex.emplace(expert, static_cast<uint32_t>(missing.size())).second) {
+    if (!stageScratch_.hasMissingIndex(expert)) {
+      stageScratch_.setMissingIndex(expert, static_cast<uint32_t>(missing.size()));
       missing.push_back(expert);
       missingSlots.push_back(kNoSlot);
     }
   }
-  noteDemandUseLocked(distinct, load);
-  updateWaterfillLocked(static_cast<uint32_t>(distinct.size()),
+  noteDemandUseLocked(stageScratch_.distinct, load);
+  updateWaterfillLocked(static_cast<uint32_t>(stageScratch_.distinct.size()),
                         static_cast<uint32_t>(missing.size()));
   if (stagingPool) {
     // Pin exact-demand staging entries before retiring them. Retirement makes
@@ -1285,11 +1667,16 @@ std::vector<uint32_t> ExpertArena::stageSplit(
     if (evicted != kNoSlot) clearResidentLocked(evicted);
     ensureChunkMaterializedLocked(fresh);
     expertOfSlot_[fresh] = expert;
-    claimed.emplace(expert, fresh);
+    stageScratch_.claim(expert, fresh);
     missingSlots[i] = fresh;
   }
-  for (size_t i = 0; i < ids.size(); ++i)
-    if (slots[i] == kNoSlot) slots[i] = claimed.at(ids[i]);
+  for (size_t i = 0; i < ids.size(); ++i) {
+    if (slots[i] != kNoSlot) continue;
+    const uint32_t claimedSlot = stageScratch_.claimed(ids[i]);
+    if (claimedSlot == kNoSlot)
+      throw std::logic_error("claimed expert lost its arena slot");
+    slots[i] = claimedSlot;
+  }
   timing.missingExperts = static_cast<uint32_t>(missing.size());
   // Publish the pre-read table. Newly claimed experts are absent from
   // slotOfExpert_ until their bytes complete, while slots evicted by those
@@ -1303,10 +1690,8 @@ std::vector<uint32_t> ExpertArena::stageSplit(
     if (tableMode == SplitTableMode::Miss) break;
     if (tableMode == SplitTableMode::Hit) {
       const uint32_t held = slotOfExpert_[expert];
-      const auto claimedAt = claimed.find(expert);
       hitTable[expert] = held != kNoSlot ? held
-                          : claimedAt != claimed.end() ? claimedAt->second
-                                                       : kNoSlot;
+                                          : stageScratch_.claimed(expert);
     } else {
       hitTable[expert] = slotOfExpert_[expert];
     }
@@ -1368,7 +1753,9 @@ std::vector<uint32_t> ExpertArena::stageSplit(
   if (!missing.empty()) {
     const auto destination = [&](uint32_t expert,
                                  uint32_t r) -> std::span<uint8_t> {
-      const uint32_t slot = claimed.at(expert);
+      const uint32_t slot = stageScratch_.claimed(expert);
+      if (slot == kNoSlot)
+        throw std::logic_error("claimed expert lost its destination slot");
       const uint32_t chunk = layout_.chunkOf(slot);
       const uint32_t local = slot - layout_.first(chunk);
       const uint64_t sliceBytes = table_.regions[r].sliceBytes;
@@ -1376,6 +1763,7 @@ std::vector<uint32_t> ExpertArena::stageSplit(
                      uint64_t{local} * spanBytes_ + planeOffsets_[r];
       return {dst, static_cast<size_t>(sliceBytes)};
     };
+    sampleStageDestinationResidencyLocked(missingSlots, timing);
     std::vector<std::shared_ptr<ExpertStagingPool::CopyTicket>> copyTickets;
     const auto waitCopyTickets = [&] {
       for (const std::shared_ptr<ExpertStagingPool::CopyTicket> &ticket : copyTickets)
@@ -1396,7 +1784,13 @@ std::vector<uint32_t> ExpertArena::stageSplit(
             foregroundMasks[i] |= uint32_t{1} << r;
       uint64_t stagingPieceBytes = 0;
       uint32_t maxPieces = 0;
-      std::vector<std::vector<uint8_t>> foregroundPieces;
+      std::vector<uint8_t> foregroundPieces;
+      size_t foregroundPieceStride = 0;
+      const auto foregroundPiece = [&](size_t i, uint32_t region,
+                                       uint32_t piece) -> uint8_t & {
+        return foregroundPieces[i * foregroundPieceStride +
+                                size_t{region} * maxPieces + piece];
+      };
       if (stagingPool) {
         stagingPieceBytes = stagingPool->pieceBytes();
         if (!stagingPieceBytes)
@@ -1408,9 +1802,9 @@ std::vector<uint32_t> ExpertArena::stageSplit(
               (sliceBytes + stagingPieceBytes - 1) / stagingPieceBytes);
           maxPieces = std::max(maxPieces, pieces);
         }
-        foregroundPieces.assign(
-            missing.size(),
-            std::vector<uint8_t>(kPackedExpertRegions * maxPieces, 1));
+        foregroundPieceStride = size_t{kPackedExpertRegions} * maxPieces;
+        foregroundPieces.assign(missing.size() * foregroundPieceStride,
+                                uint8_t{1});
         struct ReadingPiece final {
           size_t missingIndex = 0;
           uint32_t expert = 0;
@@ -1430,7 +1824,7 @@ std::vector<uint32_t> ExpertArena::stageSplit(
                                        std::vector<ExpertStagingPool::CopyJob> &copies,
                                        bool joined) {
           const uint64_t sliceBytes = table_.regions[r].sliceBytes;
-          foregroundPieces[i][r * maxPieces + piece] = 0;
+          foregroundPiece(i, r, piece) = 0;
           const uint64_t offset = uint64_t{piece} * stagingPieceBytes;
           const uint64_t bytes =
               std::min(stagingPieceBytes, sliceBytes - offset);
@@ -1497,7 +1891,7 @@ std::vector<uint32_t> ExpertArena::stageSplit(
             const uint32_t pieces = static_cast<uint32_t>(
                 (sliceBytes + stagingPieceBytes - 1) / stagingPieceBytes);
             for (uint32_t piece = 0; piece < pieces; ++piece) {
-              if (!foregroundPieces[i][r * maxPieces + piece]) continue;
+              if (!foregroundPiece(i, r, piece)) continue;
               completeExpert = false;
               break;
             }
@@ -1512,12 +1906,11 @@ std::vector<uint32_t> ExpertArena::stageSplit(
           const auto neededPiece = [&](uint32_t expert, uint32_t region,
                                        uint64_t offset, uint64_t bytes) {
             (void)bytes;
-            const auto at = missingIndex.find(expert);
-            if (at == missingIndex.end()) return true;
+            if (!stageScratch_.hasMissingIndex(expert)) return true;
             const uint32_t piece =
                 static_cast<uint32_t>(offset / stagingPieceBytes);
-            return foregroundPieces[at->second]
-                                   [region * maxPieces + piece] != 0;
+            return foregroundPiece(stageScratch_.missingAt(expert), region,
+                                   piece) != 0;
           };
           store.readDirectPieces(spanIds, use, destination, neededPiece,
                                  stagingPieceBytes, &storeResult,
@@ -1528,9 +1921,9 @@ std::vector<uint32_t> ExpertArena::stageSplit(
                                      : nullptr);
         } else {
           const auto needed = [&](uint32_t expert, uint32_t region) {
-            const auto at = missingIndex.find(expert);
-            if (at == missingIndex.end()) return true;
-            return (foregroundMasks[at->second] & (uint32_t{1} << region)) != 0;
+            if (!stageScratch_.hasMissingIndex(expert)) return true;
+            return (foregroundMasks[stageScratch_.missingAt(expert)] &
+                    (uint32_t{1} << region)) != 0;
           };
           store.readDirectRegions(spanIds, use, destination, needed, &storeResult);
         }
@@ -1690,6 +2083,7 @@ std::vector<uint32_t> ExpertArena::stageSplit(
   }
   timing.publishNanoseconds = nanosecondsSince(publishStart);
   timing.copyBytes = uint64_t{timing.missingExperts} * expertBytes;
+  timing.mutexHoldNanoseconds = nanosecondsSince(mutexHoldStart);
   if (timingOut) *timingOut = timing;
   return slots;
 }

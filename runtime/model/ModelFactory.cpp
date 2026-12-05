@@ -11,8 +11,11 @@
 #include "model/NemotronStreaming.hpp"
 #include "model/ModelRegistry.hpp"
 #include "model/OqTarget.hpp"
+#include "model/Qwen4Exp.hpp"
+#include "model/Qwen4MtpDraft.hpp"
 #include "model/TargetLoader.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <functional>
 #include <limits>
@@ -83,6 +86,7 @@ ModelPackage loadModelPackage(metal::MetalBackend &backend,
   const bool dspineDraft = result.descriptor.draft.kind == DraftKind::DSpline;
   const bool lilicorrDraft = result.descriptor.draft.kind == DraftKind::LiLiCorr;
   const bool mtpDraft = result.descriptor.draft.kind == DraftKind::Mtp;
+  bool embeddedMtpMissing = false;
   // Maxwell's MTP reads its block out of the target GGUF; nemotron's is a
   // checkpoint dir like the other drafts.
   const bool nemotronMtpDraft =
@@ -151,26 +155,50 @@ ModelPackage loadModelPackage(metal::MetalBackend &backend,
       // explicit override, including zero for the fully resident GGUF path.
       if (nemotronExpertOffloadFraction(layout) > 0.0F)
         ggufGeometry.streamExperts = true;
-      if (layout.ggufArch == "qwen4exp") {
-        // The production IQ3_XXS experts are tens of gigabytes. Streaming is
-        // therefore the GGUF default; zero is an explicit resident-plan debug
-        // escape, not a supported 48 GiB serving configuration.
-        const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_STREAM");
-        ggufGeometry.streamExperts = !value || std::string_view(value) != "0";
-      }
+      if (layout.ggufArch == "qwen4exp")
+        ggufGeometry.streamExperts = qwen4ExpertStreamingEnabled(layout);
       GgufTargetLoader loader(backend, images, findTargetGgufs(directory),
                               ggufGeometry);
+      // A qwen4exp variant whose GGUF ships no embedded NextN block can
+      // still bind the MTP draft when the installation linked the
+      // publisher's mtp-*.gguf sidecar into draft/; the block keeps the
+      // trunk's blk.<layers> numbering there, so the same image plan reads
+      // it. The embedded block stays preferred where both exist.
+      std::filesystem::path mtpSidecar;
+      if (mtpDraft && !nemotronMtpDraft &&
+          result.descriptor.target.arch == "qwen4exp" && !loader.hasMtp()) {
+        mtpSidecar = findMtpSidecarGguf(root / "draft");
+        if (mtpSidecar.empty()) {
+          embeddedMtpMissing = true;
+          result.descriptor.draft.kind = DraftKind::Null;
+          result.descriptor.stateLayout.draft =
+              result.descriptor.draft.stateLayout();
+          std::fprintf(stderr,
+                       "warning: qwen4exp GGUF has no embedded NextN MTP block; "
+                       "the MTP draft is unavailable for this variant, so the "
+                       "Null draft and n-gram predraft are active\n");
+        }
+      }
       targetBlock = true;
       result.target = readTarget(backend, layout, std::ref(loader));
       // The MTP draft's weights are sections of the same GGUF's mtp.bin
       // image — open it while the loader lives. Nemotron's MTP block is a
       // checkpoint dir like the other drafts, not a target-GGUF section.
-      if (mtpDraft && !nemotronMtpDraft) {
+      if (mtpDraft && !nemotronMtpDraft && !embeddedMtpMissing) {
         // Capture the baseline before the image's buffer allocates — the
         // draft weights' sections are views of it, so their own delta is
         // zero.
         mtpBaseline = backend.memoryStats().allocatedBytes;
-        mtpImage = loader.mtp();
+        if (mtpSidecar.empty()) {
+          mtpImage = loader.mtp();
+        } else {
+          std::fprintf(stderr,
+                       "qwen4exp MTP draft: using the sidecar %s (the target "
+                       "GGUF ships no embedded NextN block)\n",
+                       mtpSidecar.filename().c_str());
+          mtpImage = loadGgufMtpSidecarImage(backend, images, mtpSidecar,
+                                             ggufGeometry);
+        }
       }
     }
     break;
@@ -184,7 +212,7 @@ ModelPackage loadModelPackage(metal::MetalBackend &backend,
   // corruption from plain decode-state corruption.
   if (std::getenv("RICHENGINE_NO_DRAFT")) {
     result.draft = NullDraftWeights{result.descriptor.draft, {}, 1};
-  } else if (nullDraft) {
+  } else if (nullDraft || embeddedMtpMissing) {
     result.draft = NullDraftWeights{result.descriptor.draft, {}, 0};
   } else if (dflashV1Draft) {
     result.draft = loadDFlashV1DraftWeights(
@@ -217,7 +245,7 @@ ModelPackage loadModelPackage(metal::MetalBackend &backend,
   } else if (lilicorrDraft) {
     result.draft = loadLiLiCorrGgufDraftWeights(
         backend, images, root / "draft", result.descriptor.draft);
-  } else if (mtpDraft) {
+  } else if (mtpDraft && !embeddedMtpMissing) {
     if (nemotronMtpDraft) {
       result.draft = loadNemotronMtpDraftWeights(
           backend,
@@ -229,12 +257,17 @@ ModelPackage loadModelPackage(metal::MetalBackend &backend,
           result.descriptor.draft,
           std::get<TargetModelWeights>(result.target));
     } else {
-    if (!mtpImage)
-      throw std::invalid_argument(
-          "the maxwell MTP draft requires a GGUF target");
-    result.draft = loadMaxwellMtpDraftWeights(
-        backend, result.descriptor.draft, std::move(*mtpImage),
-        std::get<MaxwellMoeWeights>(result.target), mtpBaseline);
+      if (!mtpImage)
+        throw std::invalid_argument(
+            "the GGUF MTP draft requires a GGUF target");
+      if (result.descriptor.target.arch == "qwen4exp")
+        result.draft = loadQwen4MtpDraftWeights(
+            backend, result.descriptor.draft, std::move(*mtpImage),
+            std::get<Qwen4ExpWeights>(result.target), mtpBaseline);
+      else
+        result.draft = loadMaxwellMtpDraftWeights(
+            backend, result.descriptor.draft, std::move(*mtpImage),
+            std::get<MaxwellMoeWeights>(result.target), mtpBaseline);
     }
   } else {
     result.draft = loadDFlashDraftWeights(
@@ -320,10 +353,8 @@ gguf::TargetGeometry ggufBootGeometry(const TargetLayout &layout) {
   gguf::TargetGeometry ggufGeometry = ggufTargetGeometry(layout);
   if (nemotronExpertOffloadFraction(layout) > 0.0F)
     ggufGeometry.streamExperts = true;
-  if (layout.ggufArch == "qwen4exp") {
-    const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_STREAM");
-    ggufGeometry.streamExperts = !value || std::string_view(value) != "0";
-  }
+  if (layout.ggufArch == "qwen4exp")
+    ggufGeometry.streamExperts = qwen4ExpertStreamingEnabled(layout);
   return ggufGeometry;
 }
 

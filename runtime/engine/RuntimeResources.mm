@@ -131,9 +131,9 @@ void requireStartupHeadroom(
     std::ostringstream message;
     message << "not enough free memory to start: ";
     if (!available)
-      message << "reclaimable host memory cannot be measured";
+      message << "host memory availability cannot be measured";
     else
-      message << mebibytes(*available) << " MiB reclaimable, "
+      message << mebibytes(*available) << " MiB available for hot memory, "
               << mebibytes(reserveBytes) << " MiB protected for macOS, system "
               << "pressure " << memoryPressureName(pressure);
     message << "; close memory-heavy applications and retry";
@@ -397,7 +397,7 @@ RuntimeResources::create(const RuntimeResourcesConfig &config,
 
   const uint64_t hostReserveBytes =
       EngineMemoryPolicy::hostAvailableReserveBytes(device.physicalMemoryBytes);
-  // Reclaimable host memory, sampled at every Metal operation during startup
+  // Hot host availability, sampled at every Metal operation during startup
   // and by the governor afterwards.
   const MemoryGovernor::HostAvailableMemoryProvider &hostAvailableMemory =
       testConfig().hostAvailableMemory ? testConfig().hostAvailableMemory

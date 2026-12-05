@@ -6,8 +6,11 @@
 #include "model/CompositeStateStorage.hpp"
 #include "model/TargetModel.hpp"
 #include "model/RuntimeArenas.hpp"
+#include "model/MtpPassLimit.hpp"
 #include "model/SpeculativeRows.hpp"
 
+#include "engine/memory/ElasticMemory.hpp"
+#include "engine/memory/MemoryTelemetry.hpp"
 #include "metal/CommandGraph.hpp"
 #include "ops/AneFfn.hpp"
 #include "ops/Embedding.hpp"
@@ -44,10 +47,184 @@
 #include <variant>
 #include <vector>
 
+#include "model/ExpertArena.hpp"
 #include "model/RuntimeImpl.hpp"
 #include "model/impl/DiffusionState.hpp"
 
 namespace richengine::model {
+
+// qwen4exp streamed-expert arenas grow under exact demand. They deliberately
+// do not implement elastic growth here: waterfill already performs mandatory,
+// host-watermarked growth inside stage(). Memory control owns only the
+// inverse command-free operation. Round-robin release avoids starving one
+// layer while pressure remains.
+class ExpertArenaElasticMemory final : public engine::ElasticMemory {
+public:
+  explicit ExpertArenaElasticMemory(
+      std::vector<std::shared_ptr<ExpertArena>> arenas)
+      : arenas_(std::move(arenas)) {}
+
+  [[nodiscard]] uint64_t growthBytes() const noexcept override { return 0; }
+
+  uint64_t releaseAboveFloor() override {
+    if (arenas_.empty()) return 0;
+    for (size_t offset = 0; offset < arenas_.size(); ++offset) {
+      const size_t index = (cursor_ + offset) % arenas_.size();
+      if (const uint64_t bytes = arenas_[index]->releaseAboveFloor()) {
+        cursor_ = (index + 1) % arenas_.size();
+        return bytes;
+      }
+    }
+    return 0;
+  }
+
+  uint64_t releaseToFloor() override {
+    uint64_t released = 0;
+    for (const std::shared_ptr<ExpertArena> &arena : arenas_)
+      released += arena->releaseToFloor();
+    return released;
+  }
+
+  metal::AllocationResult
+  growTowardCap(const metal::AllocationAdmission &) override {
+    return metal::AllocationResult(metal::AllocationFailure::DriverRejected);
+  }
+
+  [[nodiscard]] uint64_t shrinkCount() const noexcept override {
+    uint64_t count = 0;
+    for (const std::shared_ptr<ExpertArena> &arena : arenas_)
+      count += arena->waterfillStats().releasedChunks;
+    return count;
+  }
+
+private:
+  std::vector<std::shared_ptr<ExpertArena>> arenas_;
+  size_t cursor_ = 0;
+};
+
+namespace {
+
+uint64_t memoryCounterDelta(uint64_t now, uint64_t before) noexcept {
+  return now >= before ? now - before : 0;
+}
+
+// Rotating single-arena scan: a full sweep of every arena's pages costs
+// ~15ms/GiB (~220ms at the 15G tier) and must never run synchronously in
+// the decode finalize path. One arena per probe cycle bounds the cost to
+// a few milliseconds; a complete sweep spans arenas.size() probe cycles.
+void sampleArenaPhysicalTelemetry(const ModelPackage &package) noexcept {
+  const auto *qwen4 = std::get_if<Qwen4ExpWeights>(&package.target);
+  if (!qwen4 || !qwen4->expertStreaming.requested) return;
+  const auto &arenas = qwen4->expertStreaming.arenas;
+  if (arenas.empty()) return;
+  static size_t cursor = 0;
+  for (size_t offset = 0; offset < arenas.size(); ++offset) {
+    const size_t index = (cursor + offset) % arenas.size();
+    if (arenas[index]) {
+      static_cast<void>(arenas[index]->physicalStats());
+      cursor = (index + 1) % arenas.size();
+      return;
+    }
+  }
+}
+
+engine::MemoryResidencySample probeWeightImages(const ModelPackage &package) noexcept {
+  engine::MemoryResidencySample total;
+  if (!package.images) return total;
+  try {
+    const std::vector<WeightImages::Contents> images = package.images->contents();
+    for (const WeightImages::Contents &image : images) {
+      if (image.bytes.empty()) continue;
+      const engine::MemoryResidencySample sample = engine::probeMemoryResidency(
+          image.bytes.data(), image.bytes.size(), uint64_t{1} << 30);
+      total.bytes += sample.bytes;
+      total.pages += sample.pages;
+      total.incorePages += sample.incorePages;
+      total.incoreBytes += sample.incoreBytes;
+      total.errors += sample.errors;
+    }
+  } catch (...) {
+    ++total.errors;
+  }
+  return total;
+}
+
+void updateDecodeMemoryTelemetry(const ModelPackage &package, bool emitLine) noexcept {
+  struct State final {
+    bool initialized = false;
+    uint64_t cycle = 0;
+    engine::HostVmSnapshot vm;
+    engine::ProcessMemorySnapshot process;
+    double weightsProbeIncoreRatio = 0.0;
+  };
+  static std::mutex telemetryMutex;
+  static State state;
+  try {
+    std::lock_guard lock(telemetryMutex);
+    const std::optional<engine::HostVmSnapshot> vm =
+        engine::queryHostVmSnapshot();
+    const std::optional<engine::ProcessMemorySnapshot> process =
+        engine::queryProcessMemorySnapshot();
+    if (!vm || !process) return;
+    ++state.cycle;
+    // mincore residency probes are measurement-only and cost real time even
+    // with the rotating single-arena scan: they run only when explicitly
+    // requested, never as a side effect of the counter/stats streams.
+    static const bool physicalProbe = [] {
+      const char *value = std::getenv("RICHENGINE_ARENA_PHYSICAL_PROBE");
+      return value && *value && std::string_view(value) != "0";
+    }();
+    if (physicalProbe && (state.cycle - 1) % 32 == 0) {
+      const engine::MemoryResidencySample weights = probeWeightImages(package);
+      if (weights.valid()) state.weightsProbeIncoreRatio = weights.incoreRatio();
+      sampleArenaPhysicalTelemetry(package);
+    }
+    if (emitLine) {
+      const engine::HostVmSnapshot beforeVm = state.vm;
+      const engine::ProcessMemorySnapshot beforeProcess = state.process;
+      const bool initialized = state.initialized;
+      const auto delta = [&](uint64_t engine::HostVmSnapshot::*field) {
+        return initialized ? memoryCounterDelta((*vm).*field, beforeVm.*field) : 0;
+      };
+      const double mib = 1024.0 * 1024.0;
+      const double compressedDeltaKiB =
+          initialized
+              ? (double(process->compressed) - double(beforeProcess.compressed)) /
+                    1024.0
+              : 0.0;
+      fprintf(stderr,
+              "decode-memory-stats cycle=%llu dc=%llu dd=%llu dpi=%llu dpo=%llu "
+              "dswi=%llu dswo=%llu flt=%llu react=%llu "
+              "proc-compressed-mib=%.2f dproc-compressed-kib=%+.1f "
+              "compressor-mib=%.2f compressed-held-mib=%.2f wired-mib=%.2f "
+              "free-mib=%.2f proc-resident-mib=%.2f proc-footprint-mib=%.2f "
+              "weights-probe-incore-ratio=%.4f\n",
+              static_cast<unsigned long long>(state.cycle),
+              static_cast<unsigned long long>(delta(&engine::HostVmSnapshot::compressions)),
+              static_cast<unsigned long long>(delta(&engine::HostVmSnapshot::decompressions)),
+              static_cast<unsigned long long>(delta(&engine::HostVmSnapshot::pageins)),
+              static_cast<unsigned long long>(delta(&engine::HostVmSnapshot::pageouts)),
+              static_cast<unsigned long long>(delta(&engine::HostVmSnapshot::swapins)),
+              static_cast<unsigned long long>(delta(&engine::HostVmSnapshot::swapouts)),
+              static_cast<unsigned long long>(delta(&engine::HostVmSnapshot::faults)),
+              static_cast<unsigned long long>(delta(&engine::HostVmSnapshot::reactivations)),
+              double(process->compressed) / mib, compressedDeltaKiB,
+              double(vm->compressorPageCount) * double(vm->pageSize) / mib,
+              double(vm->totalUncompressedPagesInCompressor) * double(vm->pageSize) / mib,
+              double(vm->wireCount) * double(vm->pageSize) / mib,
+              double(vm->freeCount) * double(vm->pageSize) / mib,
+              double(process->residentSize) / mib,
+              double(process->physFootprint) / mib,
+              state.weightsProbeIncoreRatio);
+    }
+    state.vm = *vm;
+    state.process = *process;
+    state.initialized = true;
+  } catch (...) {
+  }
+}
+
+} // namespace
 
 Runtime::Runtime(RuntimeContext context)
     // A serving process binds one model: install its declared policy before
@@ -102,6 +279,11 @@ Runtime::Impl::Impl(RuntimeContext value)
       seeded.intercepts = geometry.tuning.verifyPrior->intercepts;
       verifyBudget_.seedAcceptance(seeded);
     }
+    if (const auto *qwen4 =
+            std::get_if<Qwen4ExpWeights>(&package.target);
+        qwen4 && !qwen4->expertStreaming.arenas.empty())
+      expertElasticMemory = std::make_unique<ExpertArenaElasticMemory>(
+          qwen4->expertStreaming.arenas);
     prefillArena = std::make_unique<PrefillArena>(backend, geometry, operators);
     decodeArena = std::make_unique<DecodeArena>(backend, geometry, operators);
     penaltyTable = decodeArena->packed(DecodeTensor::PenaltyState, kLaneCount);
@@ -1385,6 +1567,32 @@ Runtime::decodeAsync(const BatchPlan &plan,
   if (!tree && !(predrafted && !gpuPredrafted) && !draftBypassed &&
       !spanSkipDraft && impl_->ngram_.mixMask_)
     impl_->applyNgramMix(commandGraph, entries, width);
+  // A chained MTP table has real logits only through the lane's pass count.
+  // Cap the offered chain there as well as masking the selector: positions
+  // beyond it are never proposals, whatever the adaptive verify budget says.
+  // N-gram displacement and forced spans own their rows instead, so they
+  // keep their own width.
+  const bool chainedMtp =
+      impl_->draftModel->draftKind() == DraftKind::Mtp ||
+      impl_->draftModel->draftKind() == DraftKind::NemotronMtp;
+  if (chainedMtp && !tree) {
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      const uint32_t bit = uint32_t{1} << lane;
+      const bool mtpRows =
+          ((!predrafted && !draftBypassed && !spanSkipDraft) ||
+           gpuPredrafted) &&
+          !(impl_->ngram_.mixMask_ & bit);
+      if (!mtpRows) continue;
+      const uint32_t passLimit = mtpRuntimePassLimit(
+          impl_->geometry.draft.proposalLimit(), impl_->adaptiveProposals_,
+          entries[lane]->proposalBudget);
+      if (proposals[lane] > passLimit) {
+        proposals[lane] = passLimit;
+        liveRows[lane] = passLimit + 1;
+        lanes[lane].proposals = passLimit;
+      }
+    }
+  }
   // Every chain batch chooses its verify rows: a MoE target's by expected
   // tokens per cost (model::VerifyBudget, the selector's confidences), every
   // other cycle's to its live rows (every_row), which keeps dead rows out of
@@ -1621,6 +1829,14 @@ Runtime::decodeAsync(const BatchPlan &plan,
   Impl *impl = impl_.get();
   static const bool decodeTiming = envFlag("RICHENGINE_DECODE_TIMING");
   static const bool verifyShapeTiming = envFlag("RICHENGINE_VERIFY_SHAPE_TIMING");
+  static const bool decodeMemoryStats = [] {
+    const char *value = std::getenv("RICHENGINE_DECODE_MEMORY_STATS");
+    return value && *value && std::string_view(value) != "0";
+  }();
+  static const bool expertStreamStats = [] {
+    const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_STREAM_STATS");
+    return value && *value && std::string_view(value) != "0";
+  }();
   const uint32_t verifyLiveMax = *std::max_element(liveRows.begin(), liveRows.begin() + width);
   const auto encodeEnd = richengine::AwakeClock::now();
   auto finish = [impl, lanes = std::move(lanes),
@@ -1636,6 +1852,11 @@ Runtime::decodeAsync(const BatchPlan &plan,
     impl->settleGpuPredraft();
     if (dbg) fprintf(stderr, "probe settle-done\n");
     auto result = impl->finalizeDecode(lanes, items, timing, tree);
+    // Command-free decode boundary: Mach counters are cheap every cycle;
+    // mincore residency probes inside this helper are throttled to cycle 1
+    // mod 32 and never run unless a measurement stream asked for them.
+    if (decodeMemoryStats || expertStreamStats)
+      updateDecodeMemoryTelemetry(impl->package, decodeMemoryStats);
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       impl->logStateHash(*lanes[lane].request, items[lane], lane,
                          lanes[lane].retained, tree ? "tree" : "decode");
@@ -1795,7 +2016,8 @@ Runtime::decodeAsync(const BatchPlan &plan,
       for (const metal::ComputeDispatch &dispatch : commandGraph.dispatches()) {
         const size_t phase = static_cast<size_t>(dispatch.encodePhase);
         PipelineStats &stats =
-            pipelines[std::string(phaseNames[phase]) + "|" + dispatch.pipelineName];
+            pipelines[std::string(phaseNames[phase]) + "|" +
+                std::string(dispatch.pipelineName)];
         ++stats.dispatches;
         stats.bakeable += dispatch.bakeable ? 1 : 0;
         stats.gpuSpan += dispatch.gpuSpan ? 1 : 0;
@@ -2433,6 +2655,10 @@ ModelTelemetry Runtime::telemetry() const noexcept {
       result.imageRowsBytes += rows->pixels.sizeBytes() + rows->embeddings.sizeBytes();
   }
   return result;
+}
+
+engine::ElasticMemory *Runtime::elasticMemory() noexcept {
+  return impl_->expertElasticMemory.get();
 }
 
 uint32_t Runtime::draftWindow() const noexcept {

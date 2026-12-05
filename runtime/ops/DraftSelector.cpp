@@ -93,12 +93,12 @@ void DraftSelector::add(metal::CommandGraph &graph,
     if (policies[lane].samples())
       params.sampling_mask |= uint32_t{1} << lane;
   }
-  graph.addTail(std::string(kDraftSelectTop16Sharded),
+  graph.addTail(kDraftSelectTop16Sharded,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, 1}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
   if (dflashFusedSelect()) {
-    graph.add(std::string(kDraftSelectDflashFused),
+    graph.add(kDraftSelectDflashFused,
               {buffers.partialIds, buffers.partialValues, buffers.candidates,
                buffers.unary, buffers.selectorHidden, codebooks.predecessor,
                codebooks.successor, buffers.draftInput, buffers.uniforms,
@@ -107,13 +107,13 @@ void DraftSelector::add(metal::CommandGraph &graph,
               params, {lanes, 1, 1}, {kFusedWalkThreads, 1, 1});
     return;
   }
-  graph.add(std::string(kDraftSelectEdges),
+  graph.add(kDraftSelectEdges,
             {buffers.partialIds, buffers.partialValues, buffers.candidates,
              buffers.unary, buffers.selectorHidden, codebooks.predecessor,
              codebooks.successor, buffers.draftInput},
             params, {uint64_t{lanes} * kPositions, 1, 1},
             {kEdgeThreads, 1, 1});
-  graph.add(std::string(kDraftSelectDflash),
+  graph.add(kDraftSelectDflash,
             {buffers.candidates, buffers.unary, buffers.partialValues,
              buffers.uniforms, buffers.proposedTokens,
              buffers.proposalProbabilities, buffers.confidence},
@@ -144,11 +144,11 @@ void DraftSelector::addDmtp(
   // walk's dmtp mode consumes slots p at proposal p+1 and forces proposal 0
   // from draft input row 1. DMTP always uses the fused walk; the unfused
   // table path has no shifted-output mode.
-  graph.addTail(std::string(kDraftSelectTop16Sharded),
+  graph.addTail(kDraftSelectTop16Sharded,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, 1}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
-  graph.add(std::string(kDraftSelectDflashFused),
+  graph.add(kDraftSelectDflashFused,
             {buffers.partialIds, buffers.partialValues, buffers.candidates,
              buffers.unary, buffers.selectorHidden, codebooks.predecessor,
              codebooks.successor, buffers.draftInput, buffers.uniforms,
@@ -178,12 +178,12 @@ void DraftSelector::addTree(metal::CommandGraph &graph,
     if (policies[lane].samples())
       params.sampling_mask |= uint32_t{1} << lane;
   }
-  graph.addTail(std::string(kDraftSelectTop16Sharded),
+  graph.addTail(kDraftSelectTop16Sharded,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, 1}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
   if (dflashFusedSelect()) {
-    graph.add(std::string(kDraftSelectTreeFused),
+    graph.add(kDraftSelectTreeFused,
               {buffers.partialIds, buffers.partialValues, buffers.candidates,
                buffers.unary, buffers.selectorHidden, codebooks.predecessor,
                codebooks.successor, buffers.draftInput, buffers.uniforms,
@@ -192,7 +192,7 @@ void DraftSelector::addTree(metal::CommandGraph &graph,
               params, {lanes, 1, 1}, {kFusedWalkThreads, 1, 1});
     return;
   }
-  graph.add(std::string(kDraftSelectEdges),
+  graph.add(kDraftSelectEdges,
             {buffers.partialIds, buffers.partialValues, buffers.candidates,
              buffers.unary, buffers.selectorHidden, codebooks.predecessor,
              codebooks.successor, buffers.draftInput},
@@ -201,7 +201,7 @@ void DraftSelector::addTree(metal::CommandGraph &graph,
   // The tree comb always emits kDraftQueryRows-deep nodes; on a draft
   // with queryRows() < kDraftQueryRows the rows past its live span are
   // dead compute — clamped and never retained, but still verified.
-  graph.add(std::string(kDraftSelectTree),
+  graph.add(kDraftSelectTree,
             {buffers.candidates, buffers.unary, buffers.partialValues,
              buffers.uniforms, buffers.proposedTokens,
              buffers.proposalProbabilities, buffers.treeTokens,
@@ -228,11 +228,11 @@ void DraftSelector::addPlain(metal::CommandGraph &graph,
     if (policies[lane].samples())
       params.sampling_mask |= uint32_t{1} << lane;
   }
-  graph.addTail(std::string(kDraftSelectTop16Sharded),
+  graph.addTail(kDraftSelectTop16Sharded,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, rowOffset}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
-  graph.add(std::string(kDraftSelectPlain),
+  graph.add(kDraftSelectPlain,
             {buffers.partialIds, buffers.partialValues, buffers.uniforms,
              buffers.candidates, buffers.proposalProbabilities,
              buffers.proposedTokens, buffers.confidence},
@@ -260,11 +260,11 @@ void DraftSelector::addPlainTree(metal::CommandGraph &graph,
     if (policies[lane].samples())
       params.sampling_mask |= uint32_t{1} << lane;
   }
-  graph.addTail(std::string(kDraftSelectTop16Sharded),
+  graph.addTail(kDraftSelectTop16Sharded,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, rowOffset}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
-  graph.add(std::string(kDraftSelectPlainTree),
+  graph.add(kDraftSelectPlainTree,
             {buffers.partialIds, buffers.partialValues, buffers.uniforms,
              buffers.candidates, buffers.proposalProbabilities,
              buffers.proposedTokens, buffers.treeTokens, buffers.treeNodes,
@@ -299,11 +299,11 @@ void DraftSelector::addDSpark(metal::CommandGraph &graph,
     if (policies[lane].samples())
       params.sampling_mask |= uint32_t{1} << lane;
   }
-  graph.addTail(std::string(kDsparkSelectTop16Sharded),
+  graph.addTail(kDsparkSelectTop16Sharded,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, rowOffset}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
-  graph.add(std::string(kDraftSelectDsparkMarkov),
+  graph.add(kDraftSelectDsparkMarkov,
             {buffers.partialIds, buffers.partialValues, buffers.uniforms,
              buffers.proposalProbabilities, buffers.proposedTokens,
              buffers.confidence, markov.embedding, markov.projection,
@@ -340,11 +340,11 @@ void DraftSelector::addDSparkTree(metal::CommandGraph &graph,
     if (policies[lane].samples())
       params.sampling_mask |= uint32_t{1} << lane;
   }
-  graph.addTail(std::string(kDsparkSelectTop16Sharded),
+  graph.addTail(kDsparkSelectTop16Sharded,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, rowOffset}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
-  graph.add(std::string(kDraftSelectDsparkMarkovTree),
+  graph.add(kDraftSelectDsparkMarkovTree,
             {buffers.partialIds, buffers.partialValues, buffers.uniforms,
              buffers.proposalProbabilities, buffers.proposedTokens,
              buffers.treeTokens, buffers.treeNodes, buffers.treeCounts,
@@ -372,12 +372,12 @@ void DraftSelector::addPool(metal::CommandGraph &graph,
     if (policies[lane].samples())
       params.sampling_mask |= uint32_t{1} << lane;
   }
-  graph.addTail(std::string(kDraftSelectTop16Sharded),
+  graph.addTail(kDraftSelectTop16Sharded,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, 1}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
   if (dflashFusedSelect()) {
-    graph.add(std::string(kDflashSelectPoolFused),
+    graph.add(kDflashSelectPoolFused,
               {buffers.partialIds, buffers.partialValues,
                buffers.selectorHidden, codebooks.predecessor,
                codebooks.successor, buffers.draftInput, buffers.uniforms,
@@ -386,7 +386,7 @@ void DraftSelector::addPool(metal::CommandGraph &graph,
               params, {uint64_t{lanes}, 1, 1}, {kFusedWalkThreads, 1, 1});
     return;
   }
-  graph.add(std::string(kDflashSelectPoolEdges),
+  graph.add(kDflashSelectPoolEdges,
             {buffers.partialIds, buffers.partialValues, buffers.selectorHidden,
              codebooks.predecessor, codebooks.successor, buffers.draftInput},
             params, {uint64_t{lanes} * kPositions, 1, 1},
@@ -394,7 +394,7 @@ void DraftSelector::addPool(metal::CommandGraph &graph,
   // The DSpark walk carries no Markov logic of its own — it only reads the
   // pool's shard scores and the edge table — so it walks the DFlash pool
   // table unchanged.
-  graph.add(std::string(kDraftSelectDspark),
+  graph.add(kDraftSelectDspark,
             {buffers.partialIds, buffers.partialValues, buffers.uniforms,
              buffers.proposalProbabilities, buffers.proposedTokens,
              buffers.confidence},
@@ -422,12 +422,12 @@ void DraftSelector::addPoolTree(metal::CommandGraph &graph,
     if (policies[lane].samples())
       params.sampling_mask |= uint32_t{1} << lane;
   }
-  graph.addTail(std::string(kDraftSelectTop16Sharded),
+  graph.addTail(kDraftSelectTop16Sharded,
             {buffers.logits, buffers.partialIds, buffers.partialValues},
             DraftTop16Params{vocabulary_, logitsStride_, 1}, queryRows,
             {uint64_t{lanes} * kPositions * kShards, 1, 1});
   if (dflashFusedSelect()) {
-    graph.add(std::string(kDflashSelectPoolTreeFused),
+    graph.add(kDflashSelectPoolTreeFused,
               {buffers.partialIds, buffers.partialValues,
                buffers.selectorHidden, codebooks.predecessor,
                codebooks.successor, buffers.draftInput, buffers.uniforms,
@@ -436,12 +436,12 @@ void DraftSelector::addPoolTree(metal::CommandGraph &graph,
               params, {uint64_t{lanes}, 1, 1}, {kFusedWalkThreads, 1, 1});
     return;
   }
-  graph.add(std::string(kDflashSelectPoolEdges),
+  graph.add(kDflashSelectPoolEdges,
             {buffers.partialIds, buffers.partialValues, buffers.selectorHidden,
              codebooks.predecessor, codebooks.successor, buffers.draftInput},
             params, {uint64_t{lanes} * kPositions, 1, 1},
             {kEdgeThreads, 1, 1});
-  graph.add(std::string(kDraftSelectDsparkTree),
+  graph.add(kDraftSelectDsparkTree,
             {buffers.partialIds, buffers.partialValues, buffers.uniforms,
              buffers.proposalProbabilities, buffers.proposedTokens,
              buffers.treeTokens, buffers.treeNodes, buffers.treeCounts,
@@ -488,7 +488,7 @@ void DraftSelector::addVerifyRows(metal::CommandGraph &graph,
     throw std::invalid_argument("invalid draft proposal confidence");
   if (verifyRows.sizeBytes() < uint64_t{lanes} * sizeof(uint32_t))
     throw std::invalid_argument("invalid draft verify rows buffer");
-  graph.add(std::string(kDraftVerifyRows), {confidence, verifyRows}, params,
+  graph.add(kDraftVerifyRows, {confidence, verifyRows}, params,
             {1, 1, 1}, {1, 1, 1});
 }
 

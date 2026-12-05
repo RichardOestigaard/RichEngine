@@ -7,8 +7,10 @@
 #include <sys/sysctl.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace richengine::engine {
@@ -22,6 +24,49 @@ uint64_t compressionSavings(const HostMemoryPages &pages) noexcept {
   if (pages.compressed <= pages.compressor) return 0;
   return pages.anonymous -
          static_cast<uint64_t>(static_cast<unsigned __int128>(pages.anonymous) * pages.compressor / pages.compressed);
+}
+
+struct HostMemoryStatistics {
+  HostMemoryPages pages;
+  uint64_t pageSize = 0;
+};
+
+std::optional<HostMemoryStatistics> queryHostMemoryStatistics() noexcept {
+  mach_port_t host = mach_host_self();
+  vm_size_t pageSize = 0;
+  vm_statistics64_data_t statistics{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  kern_return_t pageResult = host_page_size(host, &pageSize);
+  kern_return_t statisticsResult = pageResult == KERN_SUCCESS
+      ? host_statistics64(host, HOST_VM_INFO64,
+                          reinterpret_cast<host_info64_t>(&statistics),
+                          &count)
+      : pageResult;
+  mach_port_deallocate(mach_task_self(), host);
+  if (statisticsResult != KERN_SUCCESS || !pageSize) return std::nullopt;
+  return HostMemoryStatistics{
+      {.free = statistics.free_count,
+       .speculative = statistics.speculative_count,
+       .fileBacked = statistics.external_page_count,
+       .purgeable = statistics.purgeable_count,
+       .anonymous = statistics.internal_page_count,
+       .compressor = statistics.compressor_page_count,
+       .compressed = statistics.total_uncompressed_pages_in_compressor},
+      pageSize,
+  };
+}
+
+bool compressionCreditAllowed() noexcept {
+  return querySystemMemoryPressure().value_or(MemoryPressure::Critical) !=
+         MemoryPressure::Critical;
+}
+
+bool hotAccountingEnabled() noexcept {
+  static const bool enabled = [] {
+    const char *value = std::getenv("RICHENGINE_MEMORY_HOT_ACCOUNTING");
+    return !value || !*value || std::string_view(value) != "0";
+  }();
+  return enabled;
 }
 
 } // namespace
@@ -41,29 +86,30 @@ uint64_t estimateHostAvailableMemory(const HostMemoryPages &statistics,
   return pages <= maximum / pageSize ? pages * pageSize : 0;
 }
 
-std::optional<uint64_t> queryHostAvailableMemory() noexcept {
-  mach_port_t host = mach_host_self();
-  vm_size_t pageSize = 0;
-  vm_statistics64_data_t statistics{};
-  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-  kern_return_t pageResult = host_page_size(host, &pageSize);
-  kern_return_t statisticsResult = pageResult == KERN_SUCCESS
-      ? host_statistics64(host, HOST_VM_INFO64,
-                          reinterpret_cast<host_info64_t>(&statistics),
-                          &count)
-      : pageResult;
-  mach_port_deallocate(mach_task_self(), host);
-  if (statisticsResult != KERN_SUCCESS || !pageSize) return std::nullopt;
+uint64_t estimateHotAvailableMemory(const HostMemoryPages &statistics,
+                                    uint64_t pageSize) noexcept {
+  const uint64_t available =
+      estimateHostAvailableMemory(statistics, pageSize, false);
+  const uint64_t maximum = std::numeric_limits<uint64_t>::max();
+  if (!pageSize || statistics.compressor > maximum / pageSize) return 0;
+  const uint64_t compressorBytes = statistics.compressor * pageSize;
+  return compressorBytes < available ? available - compressorBytes : 0;
+}
 
-  return estimateHostAvailableMemory(
-      {.free = statistics.free_count,
-       .speculative = statistics.speculative_count,
-       .fileBacked = statistics.external_page_count,
-       .purgeable = statistics.purgeable_count,
-       .anonymous = statistics.internal_page_count,
-       .compressor = statistics.compressor_page_count,
-       .compressed = statistics.total_uncompressed_pages_in_compressor},
-      pageSize, querySystemMemoryPressure().value_or(MemoryPressure::Critical) != MemoryPressure::Critical);
+std::optional<uint64_t> queryHostAvailableMemory() noexcept {
+  const auto statistics = queryHostMemoryStatistics();
+  if (!statistics) return std::nullopt;
+  return estimateHostAvailableMemory(statistics->pages, statistics->pageSize,
+                                     compressionCreditAllowed());
+}
+
+std::optional<uint64_t> queryHotAvailableMemory() noexcept {
+  const auto statistics = queryHostMemoryStatistics();
+  if (!statistics) return std::nullopt;
+  if (!hotAccountingEnabled())
+    return estimateHostAvailableMemory(statistics->pages, statistics->pageSize,
+                                       compressionCreditAllowed());
+  return estimateHotAvailableMemory(statistics->pages, statistics->pageSize);
 }
 
 std::optional<MemoryPressure> querySystemMemoryPressure() noexcept {

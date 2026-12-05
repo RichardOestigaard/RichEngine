@@ -151,6 +151,7 @@ RuntimeBootstrap::RuntimeBootstrap(std::unique_ptr<RuntimeResources> resources,
       memoryControl_(resources_->memoryGovernor(), resources_->backend(),
                      *nativeLoop_),
       report_(std::move(report)) {
+  memoryControl_.setElasticMemory(model_ ? model_->elasticMemory() : nullptr);
   // The expert lookahead's regime control is the model's policy; the
   // engine's memory control only reports what it measured. Its dwell
   // reshapes decode, so the transition trace keeps the pressure detail the

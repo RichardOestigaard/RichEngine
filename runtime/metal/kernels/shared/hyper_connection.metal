@@ -60,14 +60,14 @@ inline void hyper_table16_write(device bfloat *table, device float *sums,
 // span and row over the whole GPU). A threadgroup per row writing its row's
 // table stores two bytes at a time into a lane's eight-row tiles from one
 // core.
-constant constexpr uint kNormHidden = RICHENGINE_HYPER_CONNECTION_NORM_HIDDEN;
-constant constexpr uint kNormValues =
-    kNormHidden / kRowThreads; // per thread and stream
-static_assert(kNormHidden % kRowThreads == 0,
+static_assert(RICHENGINE_HYPER_CONNECTION_NORM_HIDDEN % kRowThreads == 0,
               "a thread's values per stream are whole");
+static_assert(2048 % kRowThreads == 0,
+              "the h2048 variant's values per stream are whole");
 
 // Prefill's rows, and a mix that injects nothing: a threadgroup of
 // kRowThreads threads per row; each thread holds its values of every stream.
+template <uint NormHidden>
 inline void hyper_norm_loaded_row(device const float *streams,
                                   device const float *norm,
                                   device const float *inject,
@@ -78,28 +78,29 @@ inline void hyper_norm_loaded_row(device const float *streams,
                                   threadgroup float *scratch) {
   if (row >= p.rows)
     return;
-  const uint width = kStreams * kNormHidden;
+  constexpr uint NormValues = NormHidden / kRowThreads;
+  const uint width = kStreams * NormHidden;
   device const float *x = streams + ulong(row) * width;
-  float xs[kStreams][kNormValues];
+  float xs[kStreams][NormValues];
   for (uint s = 0; s < kStreams; ++s)
-    for (uint i = 0; i < kNormValues; ++i)
-      xs[s][i] = x[s * kNormHidden + tid + i * kRowThreads];
+    for (uint i = 0; i < NormValues; ++i)
+      xs[s][i] = x[s * NormHidden + tid + i * kRowThreads];
   float sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (uint s = 0; s < kStreams; ++s)
-    for (uint i = 0; i < kNormValues; ++i)
+    for (uint i = 0; i < NormValues; ++i)
       sums[s] += xs[s][i] * xs[s][i];
   reduce_streams(sums, kStreams, scratch, lane, sg);
   float scale[kStreams];
   for (uint s = 0; s < kStreams; ++s)
-    scale[s] = rsqrt(sums[s] / kNormHidden + kRmsEpsilon);
+    scale[s] = rsqrt(sums[s] / NormHidden + kRmsEpsilon);
   float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
   device bfloat *out = normalized + ulong(row) * width;
   for (uint s = 0; s < kStreams; ++s) {
-    float ns[kNormValues];
-    for (uint i = 0; i < kNormValues; ++i)
-      ns[i] = norm[s * kNormHidden + tid + i * kRowThreads];
-    for (uint i = 0; i < kNormValues; ++i) {
-      const uint c = s * kNormHidden + tid + i * kRowThreads;
+    float ns[NormValues];
+    for (uint i = 0; i < NormValues; ++i)
+      ns[i] = norm[s * NormHidden + tid + i * kRowThreads];
+    for (uint i = 0; i < NormValues; ++i) {
+      const uint c = s * NormHidden + tid + i * kRowThreads;
       const float v = xs[s][i] * scale[s] * ns[i];
       out[c] = bfloat(v);
       if (p.inject)
@@ -121,6 +122,7 @@ inline void hyper_norm_loaded_row(device const float *streams,
 // injection weight q's dot: each of its threads sums its values of stream q,
 // then runs injection dot q over every stream's values in order, and writes
 // stream q's normalized values.
+template <uint NormHidden>
 inline void hyper_norm_quarter_row(device const float *streams,
                                    device const float *norm,
                                    device const float *inject,
@@ -132,14 +134,15 @@ inline void hyper_norm_quarter_row(device const float *streams,
                                    threadgroup float *scales) {
   if (row >= p.rows)
     return;
+  constexpr uint NormValues = NormHidden / kRowThreads;
   const uint q = thread_id / kRowThreads, tid = thread_id % kRowThreads;
-  const uint width = kStreams * kNormHidden;
+  const uint width = kStreams * NormHidden;
   device const float *x = streams + ulong(row) * width;
-  float mine[kNormValues];
-  for (uint i = 0; i < kNormValues; ++i)
-    mine[i] = x[q * kNormHidden + tid + i * kRowThreads];
+  float mine[NormValues];
+  for (uint i = 0; i < NormValues; ++i)
+    mine[i] = x[q * NormHidden + tid + i * kRowThreads];
   float sum = 0.0f;
-  for (uint i = 0; i < kNormValues; ++i)
+  for (uint i = 0; i < NormValues; ++i)
     sum += mine[i] * mine[i];
   // The threadgroup's simdgroup `simdgroup` is quarter q's simdgroup
   // simdgroup % kSimdgroups.
@@ -151,29 +154,29 @@ inline void hyper_norm_quarter_row(device const float *streams,
     float total = 0.0f;
     for (uint g = 0; g < kSimdgroups; ++g)
       total += scratch[q * kSimdgroups + g];
-    scales[q] = rsqrt(total / kNormHidden + kRmsEpsilon);
+    scales[q] = rsqrt(total / NormHidden + kRmsEpsilon);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup, memory_order_acq_rel);
   device bfloat *out = normalized + ulong(row) * width;
   float dot = 0.0f;
   if (!p.inject) {
-    for (uint i = 0; i < kNormValues; ++i) {
-      const uint c = q * kNormHidden + tid + i * kRowThreads;
+    for (uint i = 0; i < NormValues; ++i) {
+      const uint c = q * NormHidden + tid + i * kRowThreads;
       out[c] = bfloat(mine[i] * scales[q] * norm[c]);
     }
   } else {
     device const float *w = inject + ulong(q) * width;
     for (uint s = 0; s < kStreams; ++s) {
       const float scale = scales[s];
-      float xv[kNormValues], ns[kNormValues], ws[kNormValues];
-      for (uint i = 0; i < kNormValues; ++i) {
-        const uint c = s * kNormHidden + tid + i * kRowThreads;
+      float xv[NormValues], ns[NormValues], ws[NormValues];
+      for (uint i = 0; i < NormValues; ++i) {
+        const uint c = s * NormHidden + tid + i * kRowThreads;
         xv[i] = x[c];
         ns[i] = norm[c];
         ws[i] = w[c];
       }
-      for (uint i = 0; i < kNormValues; ++i) {
-        const uint c = s * kNormHidden + tid + i * kRowThreads;
+      for (uint i = 0; i < NormValues; ++i) {
+        const uint c = s * NormHidden + tid + i * kRowThreads;
         const float v = xv[i] * scale * ns[i];
         if (s == q)
           out[c] = bfloat(v);
@@ -211,8 +214,20 @@ kernel void hyper_connection_norm_loaded(
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup float scratch[kSimdgroups * kStreams];
-  hyper_norm_loaded_row(streams, norm, inject, normalized, weights, p, row,
-                        tid, lane, sg, scratch);
+  hyper_norm_loaded_row<RICHENGINE_HYPER_CONNECTION_NORM_HIDDEN>(
+      streams, norm, inject, normalized, weights, p, row, tid, lane, sg,
+      scratch);
+}
+
+kernel void hyper_connection_norm_loaded_h2048(
+    HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kSimdgroups * kStreams];
+  hyper_norm_loaded_row<2048>(streams, norm, inject, normalized, weights, p,
+                              row, tid, lane, sg, scratch);
 }
 
 kernel void hyper_connection_norm_quarters(
@@ -223,8 +238,22 @@ kernel void hyper_connection_norm_quarters(
     uint simdgroup [[simdgroup_index_in_threadgroup]]) {
   threadgroup float scratch[kStreams * kSimdgroups];
   threadgroup float scales[kStreams];
-  hyper_norm_quarter_row(streams, norm, inject, normalized, weights, p, row,
-                         thread_id, lane, simdgroup, scratch, scales);
+  hyper_norm_quarter_row<RICHENGINE_HYPER_CONNECTION_NORM_HIDDEN>(
+      streams, norm, inject, normalized, weights, p, row, thread_id, lane,
+      simdgroup, scratch, scales);
+}
+
+kernel void hyper_connection_norm_quarters_h2048(
+    HYPER_NORM_ARGUMENTS, constant HyperConnectionParams &p [[buffer(5)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint thread_id [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simdgroup [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kStreams * kSimdgroups];
+  threadgroup float scales[kStreams];
+  hyper_norm_quarter_row<2048>(streams, norm, inject, normalized, weights, p,
+                               row, thread_id, lane, simdgroup, scratch,
+                               scales);
 }
 
 #undef HYPER_NORM_ARGUMENTS

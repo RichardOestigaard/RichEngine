@@ -87,9 +87,14 @@ void validateConfiguration(const SafetensorsCheckpoint &source,
   if (!spec || spec->bits != 4 || spec->groupSize != 128 ||
       spec->mode != "affine")
     throw WeightStoreError("MiniCPM5-MoE requires affine Q4 group-128 weights");
-  if (source.quantization("model.embed_tokens") ||
-      source.quantization("lm_head"))
-    throw WeightStoreError("MiniCPM5-MoE embedding and head must stay unquantized");
+  if (source.quantization("model.embed_tokens"))
+    throw WeightStoreError("MiniCPM5-MoE embedding must stay unquantized");
+  // The head may stay bf16 or take the opt-in quantized form of
+  // dev/tools/quantize_lm_head.py: affine group-128, 4 or 8 bits.
+  if (const auto head = source.quantization("lm_head"))
+    if ((head->bits != 4 && head->bits != 8) || head->groupSize != 128 ||
+        head->mode != "affine")
+      throw WeightStoreError("MiniCPM5-MoE head quantization must be affine group-128");
 }
 
 Image layerImage(const TargetLayout &layout, uint32_t layer,

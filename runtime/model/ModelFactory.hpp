@@ -15,6 +15,7 @@
 #include "model/NullDraft.hpp"
 #include "model/MaxwellMtpDraft.hpp"
 #include "model/NemotronMtpDraft.hpp"
+#include "model/Qwen4MtpDraft.hpp"
 #include "VisionLoader.hpp"
 #include "LfmVisionLoader.hpp"
 #include "NemotronVisionLoader.hpp"
@@ -45,7 +46,8 @@ class CompositeStateStorage;
 using DraftWeights =
     std::variant<NullDraftWeights, DFlashDraftWeights, DFlashV1DraftWeights,
                  DSparkDraftWeights, DSplineDraftWeights,
-                 MaxwellMtpDraftWeights, NemotronMtpDraftWeights>;
+                 MaxwellMtpDraftWeights, NemotronMtpDraftWeights,
+                 Qwen4MtpDraftWeights>;
 
 class DraftRuntime;
 

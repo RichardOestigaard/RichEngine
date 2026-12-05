@@ -54,7 +54,8 @@ void HyperConnection::addNorm(metal::CommandGraph &graph,
                               uint32_t rows) {
   requireShape(shape);
   if (shape.streams != RICHENGINE_HYPER_CONNECTION_MAXIMUM_STREAMS ||
-      shape.hidden != RICHENGINE_HYPER_CONNECTION_NORM_HIDDEN)
+      (shape.hidden != RICHENGINE_HYPER_CONNECTION_NORM_HIDDEN &&
+       shape.hidden != 2048))
     throw std::invalid_argument(
         "no hyper-connection norm kernel for the shape");
   // The kernels read fp32 multipliers; GGUF norms are stored unquantized.
@@ -71,9 +72,10 @@ void HyperConnection::addNorm(metal::CommandGraph &graph,
   // (kernels/shared/hyper_connection.metal).
   const bool quarters =
       injects && rows <= RICHENGINE_HYPER_CONNECTION_NORM_QUARTER_ROWS;
-  graph.add(quarters ? "hyper_connection_norm_quarters"
-                     : "hyper_connection_norm_loaded",
-            std::move(bindings), hyperParams(shape, rows, injects),
+  std::string kernel = quarters ? "hyper_connection_norm_quarters"
+                                : "hyper_connection_norm_loaded";
+  if (shape.hidden == 2048) kernel += "_h2048";
+  graph.add(kernel, std::move(bindings), hyperParams(shape, rows, injects),
             {rows, 1, 1},
             {quarters ? RICHENGINE_HYPER_CONNECTION_NORM_QUARTER_THREADS
                       : kThreads,

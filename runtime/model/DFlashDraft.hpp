@@ -97,8 +97,10 @@ inline constexpr std::string_view draftKindName(DraftKind kind) {
 
 struct DFlashDraftLayout final {
   DraftKind kind = DraftKind::DFlashTwo;
-  // Plain drafts: the bitmask of layers whose current block rows attend
-  // causally (sliding_attention layers; bit i is layer i). Zero for DFlash2.
+  // The bitmask of layers whose current block rows attend causally (bit i
+  // is layer i). Plain drafts set it from their sliding_attention layers;
+  // a causal DFlash2 checkpoint sets every bit, while the original
+  // block-bidirectional DFlash2 checkpoints keep zero.
   uint32_t causalLayers = 0;
   uint32_t layers = 5;
   uint32_t hiddenSize = 5120;
@@ -109,6 +111,10 @@ struct DFlashDraftLayout final {
   uint32_t intermediateSize = 17408;
   uint32_t attentionHeadDimension = 128;
   float rotaryTheta = 10'000'000.0F;
+  // Rotated dimension pairs per head; zero selects the full head's
+  // attentionHeadDimension / 2. Qwen4's partial rotary rotates 32 pairs
+  // of its 256-wide heads.
+  uint32_t rotaryPairs = 0;
   uint32_t targetHiddenSize = 25600;
   uint32_t selectorRank = 256;
   uint32_t kvHeads = 8;

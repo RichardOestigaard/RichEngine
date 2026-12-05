@@ -406,16 +406,16 @@ void DraftAttention::addAneInputConversion(
     requireBuffer(buffers.devicePack,
                   uint64_t{lanes} * sizeof(DecodeStepPackLane));
 
-  graph.add(std::string(kDraftAneEmbeddedFp16),
+  graph.add(kDraftAneEmbeddedFp16,
             {std::move(buffers.sourceEmbedded), buffers.embedded},
             embeddedElements, {phaseGroups(embeddedElements), 1, 1});
-  graph.add(std::string(kDraftAneRopeFp16),
+  graph.add(kDraftAneRopeFp16,
             {std::move(buffers.sourceRopeCos), buffers.ropeCos}, ropeElements,
             {phaseGroups(ropeElements), 1, 1});
-  graph.add(std::string(kDraftAneRopeFp16),
+  graph.add(kDraftAneRopeFp16,
             {std::move(buffers.sourceRopeSin), buffers.ropeSin}, ropeElements,
             {phaseGroups(ropeElements), 1, 1});
-  graph.add(std::string(kDraftAneZeroFp16), {buffers.blockMask}, blockElements,
+  graph.add(kDraftAneZeroFp16, {buffers.blockMask}, blockElements,
             {phaseGroups(blockElements), 1, 1});
 
   DraftAneMaskParams params{};
@@ -425,7 +425,7 @@ void DraftAttention::addAneInputConversion(
   params.device_pack = buffers.devicePack ? 1 : 0;
   std::copy(cacheLengths.begin(), cacheLengths.end(),
             std::begin(params.cache_length));
-  graph.add(std::string(kDraftAneContextMask),
+  graph.add(kDraftAneContextMask,
             {std::move(buffers.contextMask),
              buffers.devicePack ? std::move(buffers.devicePack)
                                 : std::move(buffers.embedded)},
@@ -509,7 +509,7 @@ void DraftAttention::addResidual(metal::CommandGraph &graph,
   requireBuffer(input, bytes);
   requireBuffer(residual, bytes);
   requireBuffer(output, bytes);
-  graph.add(std::string(kDraftResidualAdd), {std::move(input), std::move(residual), std::move(output)},
+  graph.add(kDraftResidualAdd, {std::move(input), std::move(residual), std::move(output)},
             static_cast<uint32_t>(elements),
             {phaseGroups(elements), plan.lanes(), 1});
 }
@@ -540,7 +540,7 @@ void DraftAttention::addAneShadowRebuild(
   appendLaneBindings(bindings, persistentKeys, persistentValues);
   bindings.push_back(std::move(shadowKeys));
   bindings.push_back(std::move(shadowValues));
-  graph.add(std::string(kDraftAneShadowRebuild), std::move(bindings), params,
+  graph.add(kDraftAneShadowRebuild, std::move(bindings), params,
             {phaseGroups(uint64_t{elements} * lanes), 1, 1});
 }
 

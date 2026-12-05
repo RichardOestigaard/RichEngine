@@ -377,7 +377,7 @@ void CoreAiFfn::encode(metal::CommandGraph &graph, uint32_t layer, const Prefill
   const uint64_t elements = uint64_t{rows} * shape_.hidden, groups = (elements + 255) / 256;
   // Each command stages layer 0's weights, then each layer the next one's.
   if (!layer) addWeights(graph, 0, 0);
-  graph.add(std::string(kCoreAiFfnCast), {ffn.normalized, memory_.x}, CoreAiFfnParams{shape_.hidden, rows},
+  graph.add(kCoreAiFfnCast, {ffn.normalized, memory_.x}, CoreAiFfnParams{shape_.hidden, rows},
             {groups, 1, 1}, {256, 1, 1});
   const uint64_t ready = ane ? handoff_.next() : 0;
   if (ane) graph.signal(handoff_.event(), ready);
@@ -385,7 +385,7 @@ void CoreAiFfn::encode(metal::CommandGraph &graph, uint32_t layer, const Prefill
   if (layer + 1 < layers_.size()) addWeights(graph, layer + 1, set ^ 1);
   const uint64_t done = ane ? handoff_.next() : 0;
   if (ane) graph.wait(handoff_.event(), done);
-  graph.add(std::string(kCoreAiFfnJoin), {output, memory_.y, memory_.status},
+  graph.add(kCoreAiFfnJoin, {output, memory_.y, memory_.status},
             CoreAiFfnParams{shape_.hidden, rows}, {groups, 1, 1}, {256, 1, 1});
   if (ane) jobs_.push_back({set, rows, ready, done});
   ++nextLayer_;

@@ -1045,7 +1045,7 @@ void runSmoke(const std::string &metallib) {
     if (cut == dispatches.size()) cut = index;
     if (std::find(missing.begin(), missing.end(),
                   dispatches[index].pipelineName) == missing.end())
-      missing.push_back(dispatches[index].pipelineName);
+      missing.push_back(std::string(dispatches[index].pipelineName));
   }
   if (cut < dispatches.size()) {
     const auto timing =

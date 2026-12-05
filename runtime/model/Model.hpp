@@ -27,6 +27,9 @@ namespace ops {
 class FfnSplit;
 struct PrefillFfnBuffers;
 } // namespace ops
+namespace engine {
+class ElasticMemory;
+} // namespace engine
 
 enum class WorkKind : uint8_t { Prefill, Decode };
 
@@ -822,6 +825,11 @@ public:
   virtual WarmupStepResult warmupCompositeStateRestore() = 0;
   [[nodiscard]] virtual ModelMemoryActual actualRuntimeMemory() const = 0;
   [[nodiscard]] virtual ModelTelemetry telemetry() const noexcept = 0;
+  // Optional model-owned elastic memory the engine's command-free memory
+  // control may shrink under pressure. Null for models without one.
+  [[nodiscard]] virtual engine::ElasticMemory *elasticMemory() noexcept {
+    return nullptr;
+  }
   // The prefill FFN's Neural Engine split the runtime's next commands take,
   // set between commands (engine::RuntimeResources::finishAneFfn); none for
   // the GPU alone. A runtime without a dense target's prefill ignores it.

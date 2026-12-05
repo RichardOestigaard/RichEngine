@@ -1281,7 +1281,7 @@ void Qwen4MtpRunner::encodeForward(metal::CommandGraph &graph,
                 debug.moeRouterLogits, tokens, "MoE router");
   graph.add("mtp_router_select",
             {debug.moeRouterLogits, debug.moeRouterProbs,
-             debug.moeSelectedExperts, debug.moeSelectedWeights},
+             debug.moeSelectedExperts, debug.moeSelectedWeights, writeRows},
             forwardParams(tokens, G::experts, G::experts),
             {tokens, 1, 1}, {32, 1, 1});
   if (denseExperts) {
@@ -1401,15 +1401,25 @@ void Qwen4MtpRunner::encodeCommitPass(
         scratchRow * G::hiddenSize * sizeof(float), fp32EmbeddingBytes);
     metal::MetalBuffer residualPlane = state.residualStreams.subview(
         scratchRow * G::hyperWidth * sizeof(float), fp32ResidualBytes);
+    metal::MetalBuffer retained = inputs.retainedCounts.subview(
+        uint64_t{dispatchLane} * sizeof(uint32_t), sizeof(uint32_t));
     addBf16Widen(graph, std::move(embeddingSource), embeddingPlane, rows,
                  G::hiddenSize, "commit embeddings");
     addBf16Widen(graph, std::move(residualSource), residualPlane, rows,
                  G::hyperWidth, "commit residuals");
+    // Production rows past RetainedCount contain real but rejected tokens
+    // (upstream zero-pads them). They are causally invisible to the retained
+    // prefix, so exactness is unaffected; zeroing them here also prevents
+    // their arbitrary values from spreading into rejected-row routing.
+    addElementwise(graph, "mtp_zero_invalid_rows", {embeddingPlane, retained},
+                   forwardParams(rows, G::hiddenSize, G::hiddenSize),
+                   uint64_t{rows} * G::hiddenSize);
+    addElementwise(graph, "mtp_zero_invalid_rows", {residualPlane, retained},
+                   forwardParams(rows, G::hyperWidth, G::hyperWidth),
+                   uint64_t{rows} * G::hyperWidth);
 
     metal::MetalBuffer positionPlane = state.positions.subview(
         scratchRow * sizeof(int32_t), uint64_t{rows} * sizeof(int32_t));
-    metal::MetalBuffer retained = inputs.retainedCounts.subview(
-        uint64_t{dispatchLane} * sizeof(uint32_t), sizeof(uint32_t));
     Qwen4MtpForwardInputs forward;
     forward.tokenEmbeddings = embeddingPlane;
     forward.residualStreams = residualPlane;

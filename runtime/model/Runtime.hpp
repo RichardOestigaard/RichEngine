@@ -80,6 +80,7 @@ public:
 
   [[nodiscard]] ModelTelemetry
   telemetry() const noexcept override;
+  [[nodiscard]] engine::ElasticMemory *elasticMemory() noexcept override;
   void setAneFfn(ops::FfnSplit *split) override;
   void withPrefillFfn(const PrefillFfnUse &use) override;
   [[nodiscard]] uint32_t draftWindow() const noexcept override;

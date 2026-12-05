@@ -87,6 +87,7 @@ using kv::ChunkedPrefillParams;
 struct DiffusionState;
 struct DiffusionCanvasArena;
 struct DiffusionLaneArena;
+class ExpertArenaElasticMemory;
 
 struct Runtime::Impl {  // An image by content: the fields a placement's span identifies it by.
   using ImageKey = richengine::model::RuntimeImageKey;
@@ -343,6 +344,9 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
   void encodeCanvasCommitPrefill(CommandGraph &graph,
                                  std::span<const CommitLane> lanes);
   TargetModel targetModel;
+  // Qwen4Exp waterfill arenas registered with engine memory control. Null
+  // for every other target and when streaming is off.
+  std::unique_ptr<ExpertArenaElasticMemory> expertElasticMemory;
   // The runtime draft, polymorphic behind DraftRuntime: construction
   // (DraftFactory.cpp) is the one place the concrete kinds are named.
   std::unique_ptr<DraftRuntime> draftModel;
@@ -1724,7 +1728,11 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
           p(PrefillTensor::MtpEhOut), p(PrefillTensor::MtpPlane),
           p(PrefillTensor::MtpMappings), p(PrefillTensor::MtpTokens),
           p(PrefillTensor::MtpEmbed), p(PrefillTensor::MtpEmbedNormed),
-          p(PrefillTensor::MtpKeys), p(PrefillTensor::MtpValues)}},
+          p(PrefillTensor::MtpKeys), p(PrefillTensor::MtpValues),
+          p(PrefillTensor::MtpQwenHyperNormalized),
+          p(PrefillTensor::MtpQwenHyperLow),
+          p(PrefillTensor::MtpQwenHyperGate),
+          p(PrefillTensor::MtpQwenHyperWeights)}},
         step.capturedRows, std::span(spans).first(spanCount));
       if (draftModel->asDSpark() && aneDspark_) {
           const auto shape = geometry.draft.attentionShape();
@@ -2922,6 +2930,10 @@ struct Runtime::Impl {  // An image by content: the fields a placement's span id
         dumpTensor(DecodeTensor::MtpEmbedNormed, "embednormed");
         dumpTensor(DecodeTensor::MtpAggregate, "aggregate");
         dumpTensor(DecodeTensor::MtpNormed, "normed");
+        dumpTensor(DecodeTensor::MtpQwenHyperNormalized, "hypernormed");
+        dumpTensor(DecodeTensor::MtpQwenHyperLow, "hyperlow");
+        dumpTensor(DecodeTensor::MtpQwenHyperGate, "hypergate");
+        dumpTensor(DecodeTensor::MtpQwenHyperWeights, "hyperweights");
         dumpTensor(DecodeTensor::MtpQueries, "queries");
         dumpTensor(DecodeTensor::MtpKeys, "keys");
         dumpTensor(DecodeTensor::MtpValues, "values");

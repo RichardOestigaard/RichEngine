@@ -66,7 +66,7 @@ void Mbsa::addProject(metal::CommandGraph &graph, metal::MetalBuffer input,
       queryNorm.buffer, keyNorm.buffer, std::move(ropeCos),
       std::move(ropeSin), std::move(queries)};
   appendLaneBindings(bindings, rows.index.tables);
-  graph.add(std::string(kMbsaIndexProject), std::move(bindings), params,
+  graph.add(kMbsaIndexProject, std::move(bindings), params,
             {rows.rows, MBSA_INDEX_HEADS + 1, lanes},
             {MBSA_INDEX_DIMENSION, 1, 1});
 }
@@ -103,7 +103,7 @@ void Mbsa::addRoute(metal::CommandGraph &graph, metal::MetalBuffer queries,
   metal::BufferList bindings{std::move(queries)};
   appendLaneBindings(bindings, rows.index.tables);
   bindings.insert(bindings.end(), {std::move(lists), std::move(counts)});
-  graph.add(std::string(kMbsaRoute), std::move(bindings), params,
+  graph.add(kMbsaRoute, std::move(bindings), params,
             {rowTiles, MBSA_INDEX_HEADS, lanes}, {MBSA_ROUTE_THREADS, 1, 1});
 }
 

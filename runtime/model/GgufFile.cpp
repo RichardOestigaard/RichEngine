@@ -383,4 +383,12 @@ const GgufTensor &GgufFile::require(std::string_view name) const {
   return *tensor;
 }
 
+bool GgufFile::hasEmbeddedNextn(uint32_t trunkLayers) const {
+  if (!unsignedValue(architecture_ + ".nextn_predict_layers").value_or(0))
+    return false;
+  const std::string name =
+      "blk." + std::to_string(trunkLayers) + ".nextn.eh_proj.weight";
+  return find(name) != nullptr;
+}
+
 } // namespace richengine::model

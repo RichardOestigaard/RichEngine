@@ -384,6 +384,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/engine/EngineFinish.cpp \
 	runtime/engine/EngineReclaim.cpp \
 	runtime/engine/memory/MemoryGovernor.cpp \
+	runtime/engine/memory/MemoryTelemetry.cpp \
 	runtime/engine/memory/MemoryControl.cpp \
 	runtime/engine/cache/KvPool.cpp \
 	runtime/engine/cache/KvCache.cpp \
@@ -428,6 +429,7 @@ ENGINE_CPP_SOURCES := \
 	runtime/model/MaxwellMoe.cpp \
 	runtime/model/MaxwellMtpDraft.cpp \
 	runtime/model/NemotronMtpDraft.cpp \
+	runtime/model/Qwen4MtpDraft.cpp \
 	runtime/model/MiniCpmV47.cpp \
 	runtime/model/Nemotron.cpp \
 	runtime/model/Qwen3_6Moe.cpp \

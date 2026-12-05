@@ -264,6 +264,17 @@ prefillTensorBytes(const RuntimeGeometry &geometry,
     put(PrefillTensor::MtpEmbedNormed, uint64_t{mtpRows} * h * sizeof(uint16_t));
     put(PrefillTensor::MtpKeys, uint64_t{mtpRows} * kv * sizeof(uint16_t));
     put(PrefillTensor::MtpValues, uint64_t{mtpRows} * kv * sizeof(uint16_t));
+    if (geometry.draft.attentionHeadDimension == 256) {
+      const uint32_t streamCount = streams / h;
+      put(PrefillTensor::MtpQwenHyperNormalized,
+          uint64_t{mtpRows} * streams * sizeof(uint16_t));
+      put(PrefillTensor::MtpQwenHyperLow,
+          uint64_t{mtpRows} * mix * sizeof(uint16_t));
+      put(PrefillTensor::MtpQwenHyperGate,
+          uint64_t{mtpRows} * streams * sizeof(uint16_t));
+      put(PrefillTensor::MtpQwenHyperWeights,
+          uint64_t{mtpRows} * streamCount * sizeof(float));
+    }
   }
   return result;
 }

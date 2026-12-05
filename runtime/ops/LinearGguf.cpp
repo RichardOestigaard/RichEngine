@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -36,6 +37,75 @@ std::string decodeKernel(const char *format, uint32_t rows, char epilogue) {
 }
 std::string prefillKernel(const char *format, char epilogue) {
   return std::string(kGgufPrefill) + format + "_" + epilogue;
+}
+
+// Decode kernel names are finite for one model geometry but are encoded once
+// per projection per step. The cache lives in a deque so returned views stay
+// valid for the encode thread's lifetime; no synchronization is needed.
+struct DecodeKernelEntry final {
+  std::string format;
+  uint32_t rows = 0;
+  uint32_t lanes = 0;
+  char epilogue = 0;
+  FloatOutput destination = FloatOutput::BFloat16;
+  bool instance = false;
+  bool grouped = false;
+  std::string name;
+};
+
+template <class Make>
+std::string_view memoizedDecodeKernel(const char *format, uint32_t rows,
+                                      uint32_t lanes, char epilogue,
+                                      FloatOutput destination, bool instance,
+                                      bool grouped, Make &&make) {
+  static thread_local std::deque<DecodeKernelEntry> entries;
+  for (const DecodeKernelEntry &entry : entries) {
+    if (entry.format == format && entry.rows == rows &&
+        entry.lanes == lanes && entry.epilogue == epilogue &&
+        entry.destination == destination && entry.instance == instance &&
+        entry.grouped == grouped)
+      return entry.name;
+  }
+  DecodeKernelEntry entry;
+  entry.format = format;
+  entry.rows = rows;
+  entry.lanes = lanes;
+  entry.epilogue = epilogue;
+  entry.destination = destination;
+  entry.instance = instance;
+  entry.grouped = grouped;
+  entry.name = make();
+  entries.push_back(std::move(entry));
+  return entries.back().name;
+}
+
+std::string_view decodeKernelName(const char *format, uint32_t rows,
+                                  char epilogue) {
+  return memoizedDecodeKernel(
+      format, rows, 0, epilogue, FloatOutput::BFloat16, false, false,
+      [&] { return decodeKernel(format, rows, epilogue); });
+}
+
+std::string_view decodeKernelInstance(const char *format, uint32_t rows,
+                                      char epilogue,
+                                      FloatOutput destination) {
+  return memoizedDecodeKernel(
+      format, rows, 0, epilogue, destination, true, false, [&] {
+        return kernelInstance(decodeKernel(format, rows, epilogue),
+                              destination);
+      });
+}
+
+std::string_view decodeSgKernelInstance(const char *format, uint32_t lanes,
+                                        char epilogue,
+                                        FloatOutput destination) {
+  return memoizedDecodeKernel(
+      format, 0, lanes, epilogue, destination, true, true, [&] {
+        return kernelInstance(
+            std::string(kGgufDecodeSg) + format + "_l" +
+                std::to_string(lanes) + "_" + epilogue,
+            destination);
+      });
 }
 
 // The kernel token of a segment's format, and whether the runtime-format
@@ -685,7 +755,7 @@ void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
                             b.prepared.source.sameView(b.input) &&
                             b.prepared.signs.sameView(p.rotation.signs);
     if (!preRotated)
-      graph.add(std::string(kGgufRotate), {b.input, p.rotation.signs, b.scratch.rotated}, GgufRotationParams{k},
+      graph.add(kGgufRotate, {b.input, p.rotation.signs, b.scratch.rotated}, GgufRotationParams{k},
                 {k / GGUF_ROTATION_BLOCK, w.rows, 1}, {GGUF_ROTATION_THREADS, 1, 1});
     LinearBuffers rotated = b;
     rotated.input = b.scratch.rotated;
@@ -782,7 +852,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
           : metal::BufferList{b.input, s.plane0, s.plane1Slot(), s.meta, output, partials, counters, aux};
       const uint32_t directColumns = s.oqi4b && !std::getenv("MTL_SHADER_VALIDATION") && s.outputSize % 128 == 0 ? 128 : GGUF_TILE_COLUMNS;
       const char *directFormat = s.oqi4b ? (directColumns == 128 ? "oqi4n128" : "oqi4") : "q40i4";
-      graph.add(kernelInstance(decodeKernel(directFormat, tileRows, epilogue), plan.destination()),
+      graph.add(decodeKernelInstance(directFormat, tileRows, epilogue, plan.destination()),
                 bindings,
                 GgufI4bDecodeParams{k, splits, n, s.columnOffset, config.spread,
                                   static_cast<uint32_t>(s.plane0.sizeBytes() * 2 / k), rows},
@@ -790,7 +860,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
       return;
     }
     const bool packed = std::strcmp(format(s), "mxfp4p") == 0;
-    graph.add(kernelInstance(decodeKernel(format(s), tileRows, epilogue), plan.destination()),
+    graph.add(decodeKernelInstance(format(s), tileRows, epilogue, plan.destination()),
               {packed ? b.scratch.input : b.input, s.plane0,
                packed ? b.scratch.sums : s.plane1Slot(), s.meta, output, partials, counters, aux},
               GgufDecodeParams{k, splits, n, s.columnOffset, config.spread}, {s.outputSize / GGUF_TILE_COLUMNS, gridY, 1},
@@ -837,13 +907,13 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
     const bool prePacked =
         b.prepared.layout == LinearInput::Packed && b.prepared.source.sameView(b.input);
     if (packs && !prePacked)
-      graph.add(std::string(kGgufPackHalf),
+      graph.add(kGgufPackHalf,
                 {b.input, b.scratch.input, b.scratch.sums,
                  b.input, b.input, b.input, b.input, b.input},
                 GgufDecodeParams{k, 1, n, 0, 0}, {uint64_t{rows} * k / 32, 1, 1}, {32, 1, 1});
     for (const QuantizedSegment &s : segments) {
       if (packs && s.formatId == GGUF_FMT_MXFP4) {
-        graph.add(decodeKernel("mxfp4p", rows, epilogue),
+        graph.add(decodeKernelName("mxfp4p", rows, epilogue),
                   {b.scratch.input, s.plane0, b.scratch.sums, s.meta, b.output, partials, counters, aux},
                   GgufDecodeParams{k, splits, n, s.columnOffset, config.spread},
                   {s.outputSize / GGUF_TILE_COLUMNS, splits, 1}, {GGUF_STAGED_THREADS, 1, 1});
@@ -877,7 +947,7 @@ void Linear::addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &b,
     const bool prePacked =
         b.prepared.layout == LinearInput::Packed && b.prepared.source.sameView(b.input);
     if (packs && !prePacked)
-      graph.add(std::string(kGgufPackHalf),
+      graph.add(kGgufPackHalf,
                 {b.input, b.scratch.input, b.scratch.sums,
                  b.input, b.input, b.input, b.input, b.input},
                 GgufDecodeParams{k, 1, n, 0, 0}, {uint64_t{rows} * k / 32, 1, 1}, {32, 1, 1});
@@ -923,7 +993,7 @@ bool Linear::addGgufHeadArgmax(metal::CommandGraph &graph, metal::MetalBuffer in
     if (k % GGUF_ROTATION_BLOCK || p.rotation.signs.sizeBytes() < k ||
         scratch.rotated.sizeBytes() < uint64_t{k} * inputRows * 2)
       throw std::invalid_argument("a rotated head takes whole rotation blocks, their signs and rotated rows");
-    graph.add(std::string(kGgufRotate), {input, p.rotation.signs, scratch.rotated}, GgufRotationParams{k},
+    graph.add(kGgufRotate, {input, p.rotation.signs, scratch.rotated}, GgufRotationParams{k},
               {k / GGUF_ROTATION_BLOCK, inputRows, 1}, {GGUF_ROTATION_THREADS, 1, 1});
     input = scratch.rotated;
   }
@@ -1016,7 +1086,7 @@ bool Linear::addGgufHeadColumns(metal::CommandGraph &graph,
       (b.prepared.layout != LinearInput::Table16 ||
        !b.prepared.source.sameView(b.input))) {
     const uint32_t lanes = w.rows / 8;
-    graph.add(std::string(kDecodeLinearGgufPrepare),
+    graph.add(kDecodeLinearGgufPrepare,
               {b.input, b.scratch.input, b.scratch.sums}, k,
               {k / 32, lanes, 1}, {128, 1, 1});
   }
@@ -1030,12 +1100,12 @@ bool Linear::addGgufHeadColumns(metal::CommandGraph &graph,
   // the grid's K partitions, as addGgufStaged does.
   const uint32_t chunks = tile == LinearTile::GgufStaged ? stagedRowChunks(rows) : 1;
   const uint32_t tileRows = chunks > 1 ? 64 : rows;
-  const std::string kernel = kernelInstance(
+  const std::string_view kernel =
       tile == LinearTile::GgufRegister
-          ? std::string(kGgufDecodeSg) + kernelFormat(policy_, s) + "_l" +
-                std::to_string(w.rows / 8) + "_a"
-          : decodeKernel(decodeFormat(policy_, s, rows), tileRows, 'a'),
-      plan.destination());
+          ? decodeSgKernelInstance(kernelFormat(policy_, s), w.rows / 8, 'a',
+                                   plan.destination())
+          : decodeKernelInstance(decodeFormat(policy_, s, rows), tileRows,
+                                 'a', plan.destination());
   const metal::DispatchSize threads =
       tile == LinearTile::GgufRegister
           ? metal::DispatchSize{GGUF_REGISTER_THREADS, 1, 1}
@@ -1146,7 +1216,7 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
     const uint32_t rows =
         (w.rows + GGUF_PREFILL_SIMDGROUP_ROWS - 1) / GGUF_PREFILL_SIMDGROUP_ROWS *
         GGUF_PREFILL_SIMDGROUP_ROWS;
-    graph.add(std::string(kGgufPackHalf),
+    graph.add(kGgufPackHalf,
               {b.input, b.scratch.input, b.scratch.sums,
                b.input, b.input, b.input, b.input, b.input},
               GgufDecodeParams{k, 1, n, 0, 0}, {uint64_t{rows} * k / 32, 1, 1}, {32, 1, 1});
@@ -1255,7 +1325,7 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   const uint32_t lanes = w.rows / 8;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
   if (b.prepared.layout != LinearInput::Table16 || !b.prepared.source.sameView(b.input))
-    graph.add(std::string(kDecodeLinearGgufPrepare), {b.input, b.scratch.input, b.scratch.sums}, k,
+    graph.add(kDecodeLinearGgufPrepare, {b.input, b.scratch.input, b.scratch.sums}, k,
               {k / 32, lanes, 1}, {128, 1, 1});
   const metal::DispatchSize grid{segmentColumns(p) / GGUF_TILE_COLUMNS, config.splits, 1};
   const std::string suffix = "_l" + std::to_string(lanes);
@@ -1271,8 +1341,8 @@ void Linear::addGgufRegister(metal::CommandGraph &graph, const LinearBuffers &b,
   }
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
-    graph.add(kernelInstance(std::string(kGgufDecodeSg) + kernelFormat(policy_, s) + suffix + "_" + epilogue,
-                             plan.destination()),
+    graph.add(decodeSgKernelInstance(kernelFormat(policy_, s), lanes,
+                                     epilogue, plan.destination()),
               {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, output, b.scratch.partials,
                b.scratch.counters, aux},
               GgufDecodeParams{k, config.splits, n, s.columnOffset, 0}, grid, {GGUF_REGISTER_THREADS, 1, 1});

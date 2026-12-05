@@ -632,7 +632,9 @@ void validateQwen4Exp(NSDictionary *manifest,
                     {"sliding_window", draftLayout.slidingWindow},
                     {"target_hidden_size", draftLayout.targetHiddenSize}});
   }
-  validateTokenizer(root, descriptor, "qwen4_exp_text");
+  // Qwen4 trains 1M positions; the family serves the runtime's first
+  // 256K, as Maxwell's 512K/256K split does.
+  validateTokenizer(root, descriptor, "qwen4_exp_text", 1048576);
 }
 
 // The packed maxwell_moe manifest (install/pack.py's
@@ -1061,8 +1063,11 @@ uint32_t validateDraftConfig(NSDictionary *draft, const DFlashDraftLayout &layou
                   {"head_dim", layout.attentionHeadDimension},
                   {"sliding_window", ExecutionLimits::draftContextTokens},
                   {"rms_norm_eps", 1e-6}});
+  const uint32_t allCausal = (uint32_t{1} << layout.layers) - 1;
+  if (layout.causalLayers != 0 && layout.causalLayers != allCausal)
+    throw std::invalid_argument("mixed causal DFlash2 layers are unsupported");
   requireBooleans(draft, "draft config",
-                  {{"is_causal", false},
+                  {{"is_causal", layout.causalLayers == allCausal},
                    {"attention_bias", false},
                    {"tie_word_embeddings", false}});
   requireEqual(requireString(draft, @"hidden_act", "draft config hidden_act"),
@@ -1187,8 +1192,39 @@ ModelDescriptor inspectSourceModel(const std::filesystem::path &root) {
     result.stateLayout.draft = d.stateLayout();
   }
   // A DFlash2 draft's config is the checkpoint's: one rule checks it before
-  // the dialect parsers below read the fields it names.
+  // the dialect parsers below read the fields it names. On qwen4exp the
+  // default target capture is the MTP block's full layer-39 stream state;
+  // a declared DFlash2 checkpoint replaces it with its own hidden taps.
   if (!dflashV1Draft && !dsparkDraft && !nemotronMtp) {
+    if (result.target.arch == "qwen4exp" && result.target.captureStreams) {
+      NSDictionary *flash =
+          requireObject(draft, @"dflash_config", "draft config dflash_config");
+      NSArray *taps =
+          requireArray(flash, @"target_layer_ids", "draft target layers");
+      if (!taps.count || taps.count > result.target.hiddenCaptureLayers.size())
+        throw std::invalid_argument("draft target layer count out of range");
+      result.target.captureLayerCount = static_cast<uint32_t>(taps.count);
+      for (NSUInteger i = 0; i < taps.count; ++i) {
+        id value = taps[i];
+        if (![value isKindOfClass:[NSNumber class]] ||
+            CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID())
+          throw std::invalid_argument("draft target layer must be an integer");
+        const uint64_t layer =
+            static_cast<NSNumber *>(value).unsignedLongLongValue;
+        if (layer >= result.target.layers)
+          throw std::invalid_argument("draft target layer out of range");
+        result.target.hiddenCaptureLayers[i] = static_cast<uint32_t>(layer);
+      }
+      result.target.captureStreams = false;
+      NSDictionary *artifact = draft[@"specforge_artifact"];
+      result.target.captureBlockInput =
+          [artifact isKindOfClass:[NSDictionary class]] &&
+          [static_cast<NSDictionary *>(artifact)[@"format"] isEqual:@"sglang"];
+      if (result.target.captureBlockInput &&
+          result.target.hiddenCaptureLayers[result.target.captureLayerCount - 1] +
+                  1 >= result.target.layers)
+        throw std::invalid_argument("draft block-input target layer out of range");
+    }
     result.draft.blockSize = validateDraftConfig(
         draft, result.draft, result.target.maskToken,
         {result.target.hiddenCaptureLayers.data(),
@@ -1439,7 +1475,8 @@ ModelDescriptor inspectSourceModel(const std::filesystem::path &root) {
         {"num_attention_heads", d.attentionSize / d.attentionHeadDimension},
         {"num_key_value_heads", d.kvHeads}, {"head_dim", d.attentionHeadDimension},
         {"sliding_window", ExecutionLimits::draftContextTokens}});
-    if (![draft[@"is_causal"] isEqual:@NO])
+    const uint32_t allCausal = (uint32_t{1} << d.layers) - 1;
+    if (![draft[@"is_causal"] isEqual:@(d.causalLayers == allCausal)])
       throw std::invalid_argument("unsupported draft attention configuration");
   }
   // The draft norm epsilon follows the target family's (the LFM2 targets'
@@ -1829,7 +1866,8 @@ ModelDescriptor inspectSourceModel(const std::filesystem::path &root) {
   // the record named, as the packed manifest's tokenizer check does.
   if (std::filesystem::exists(root / "tokenizer" / "config.json"))
     validateTokenizer(root, result, type,
-                      type == "maxwell_moe" || type == "minicpm5_moe" ? 524288 : 0);
+                      type == "maxwell_moe" || type == "minicpm5_moe" ? 524288
+                      : type == "qwen4_exp_text" ? 1048576 : 0);
   result.sourceIdentity = std::move(sourceIdentity);
   if (!result.valid()) throw std::invalid_argument("incompatible target and draft model");
   return result;

@@ -43,7 +43,7 @@ void Canvas::addUniformNoise(metal::CommandGraph &graph,
   // canvas_uniform_noise(tokens, {vocabulary, seed, count}): one thread per
   // live position.
   const NoiseParams params{vocabulary, seed, count};
-  graph.add(std::string(kCanvasUniformNoise), {std::move(tokens)}, params, {1, 1, 1},
+  graph.add(kCanvasUniformNoise, {std::move(tokens)}, params, {1, 1, 1},
             {kThreads, 1, 1});
 }
 
@@ -52,7 +52,7 @@ void Canvas::addLogitsScale(metal::CommandGraph &graph,
                             float inverseTemperature, uint64_t count) {
   if (!count || count > UINT32_MAX)
     throw std::invalid_argument("canvas logits scale count out of range");
-  graph.addTail(std::string(kCanvasLogitsScale), {std::move(logits)},
+  graph.addTail(kCanvasLogitsScale, {std::move(logits)},
                 inverseTemperature, static_cast<uint32_t>(count),
                 elementwiseGroups(count));
 }
@@ -62,7 +62,7 @@ void Canvas::addLogitSoftcap(metal::CommandGraph &graph,
                              uint64_t count) {
   if (!count || count > UINT32_MAX)
     throw std::invalid_argument("canvas logit softcap count out of range");
-  graph.addTail(std::string(kCanvasLogitSoftcap), {std::move(logits)}, cap,
+  graph.addTail(kCanvasLogitSoftcap, {std::move(logits)}, cap,
                 static_cast<uint32_t>(count), elementwiseGroups(count));
 }
 
@@ -76,14 +76,14 @@ void Canvas::addRowStats(metal::CommandGraph &graph,
   if (fusedRowStatsEnabled()) {
     const RowStatsFusedParams params{
         vocabulary, seed, {logitSoftcap, inverseTemperature}};
-    graph.add(std::string(kCanvasRowStatsFused),
+    graph.add(kCanvasRowStatsFused,
               {std::move(logits), std::move(sampled), std::move(argmax),
                std::move(entropy)},
               params, {rows, 1, 1}, {kThreads, 1, 1});
     return;
   }
   const RowStatsParams params{vocabulary, seed};
-  graph.add(std::string(kCanvasRowStats),
+  graph.add(kCanvasRowStats,
             {std::move(logits), std::move(sampled), std::move(argmax),
              std::move(entropy)},
             params, {rows, 1, 1}, {kThreads, 1, 1});
@@ -101,7 +101,7 @@ void Canvas::addEntropyAccept(metal::CommandGraph &graph,
                               uint32_t seed, uint32_t rows) {
   const AcceptParams params{entropyBound, vocabulary, seed, rows};
   // Buffer 6 is the constant params; argmax_cur rides at buffer 7 behind it.
-  graph.addParamsAt(std::string(kCanvasEntropyAccept),
+  graph.addParamsAt(kCanvasEntropyAccept,
                     {std::move(entropy), std::move(sampled),
                      std::move(argmaxPrev), std::move(canvasOut),
                      std::move(argmaxOut), std::move(stats),
@@ -120,7 +120,7 @@ void Canvas::addSoftEmbed(metal::CommandGraph &graph,
   if (!exact && histogramEmbedEnabled()) {
     const SoftEmbedHistParams params{
         vocabulary, topK, {logitSoftcap, inverseTemperature}};
-    graph.addTail(std::string(kCanvasSoftEmbedHistogram),
+    graph.addTail(kCanvasSoftEmbedHistogram,
                   {std::move(logits), affine.weights, affine.scales,
                    affine.biases, std::move(output)},
                   params, embeddingScale, {rows, 1, 1}, {kThreads, 1, 1});
@@ -138,7 +138,7 @@ void Canvas::addSelfCondition(metal::CommandGraph &graph,
                               metal::MetalBuffer sc,
                               metal::MetalBuffer output, uint32_t width,
                               uint32_t rows) {
-  graph.add(std::string(kCanvasSelfCondition),
+  graph.add(kCanvasSelfCondition,
             {std::move(inputsEmbeds), std::move(sc), std::move(output)},
             width, {rows, 1, 1}, {kThreads, 1, 1});
 }

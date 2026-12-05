@@ -65,6 +65,28 @@ int main() {
     require(source.dataOffset() + weight.offset + weight.bytes == source.bytes(),
             "valid data must end exactly at EOF");
 
+    // NextN detection is metadata-plus-tensor driven: qwen4exp variants can
+    // declare the architecture's MTP support while shipping the block in a
+    // sidecar rather than embedding it after the trunk.
+    const auto detectionFile = [&](const std::vector<gguf::Key> &extraKeys,
+                                   const std::vector<gguf::Tensor> &tensors) {
+      std::vector<gguf::Key> keys{gguf::stringKey("general.architecture", "qwen4exp")};
+      keys.insert(keys.end(), extraKeys.begin(), extraKeys.end());
+      richengine::test::writeFile(path, gguf::file(keys, tensors));
+      richengine::model::WeightSource detectionSource(path);
+      return richengine::model::GgufFile(detectionSource).hasEmbeddedNextn(2);
+    };
+    const gguf::Tensor dummy{"weight", {1}, kF32, gguf::Bytes(4)};
+    const gguf::Tensor eh{"blk.2.nextn.eh_proj.weight", {1}, kF32, gguf::Bytes(4)};
+    require(!detectionFile({}, {dummy}),
+            "missing NextN metadata detected as embedded");
+    require(!detectionFile({gguf::uint32Key("qwen4exp.nextn_predict_layers", 1)}, {dummy}),
+            "metadata-only NextN detected as embedded");
+    require(!detectionFile({}, {eh}),
+            "tensor-only NextN detected as embedded");
+    require(detectionFile({gguf::uint32Key("qwen4exp.nextn_predict_layers", 1)}, {eh}),
+            "embedded NextN was not detected");
+
     constexpr std::string_view overflow = "GGUF size overflows", pastEnd = "runs past the end of the file";
     rejects("shape overflow", model({256, uint64_t{1} << 60}), overflow);
     rejects("row product overflow", model({256, uint64_t{1} << 63, 2}), overflow);

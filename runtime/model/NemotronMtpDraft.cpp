@@ -12,6 +12,7 @@
 
 #include "Env.hpp"
 #include "model/Model.hpp"
+#include "model/MtpPassLimit.hpp"
 #include "metal/abi/Mtp.h"
 #include "metal/abi/Nmtp.h"
 #include "metal/abi/Sampling.h"
@@ -248,8 +249,7 @@ void NemotronMtpDraft::addDecode(
               MtpGatherTokensParams{0, layout.queryRows(), 0, 0, 1},
               {1, 1, 1}, {32, 1, 1});
     const uint32_t passes =
-        std::min(envCap, passLimits.empty() ? layout.proposalLimit()
-                                            : std::max(passLimits[lane], 1u));
+        mtpDraftPassCount(envCap, layout.proposalLimit(), passLimits, lane);
     for (uint32_t pass = 0; pass < passes; ++pass) {
       ops::Embedding::add(graph, tokenIn, weights_.tokenEmbedding, embed, 1);
       ops::Normalization::addRms(graph, embed, weights_.enorm, embedNormed,
@@ -420,19 +420,27 @@ void NemotronMtpDraft::addSelection(
   params.lanes = lanes;
   params.query_rows = weights_.layout.queryRows();
   params.vocabulary = weights_.layout.vocabularySize;
+  MtpTop16Params top16{};
+  top16.vocabulary = weights_.layout.vocabularySize;
+  top16.stride = paddedVocabularySize(weights_.layout.vocabularySize);
+  top16.lanes = lanes;
+  const uint32_t environmentCap =
+      mtpEnvironmentPassCap(weights_.layout.proposalLimit());
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     params.anchor[lane] = anchors[lane];
     params.temperature[lane] = policies[lane].temperature;
     if (policies[lane].samples())
       params.sampling_mask |= uint32_t{1} << lane;
+    const uint32_t passes =
+        mtpDraftPassCount(environmentCap, weights_.layout.proposalLimit(),
+                          buffers.passLimits, lane);
+    params.pass_count[lane] = passes;
+    top16.pass_count[lane] = passes;
   }
   constexpr uint32_t kPositions = RICHENGINE_DRAFT_PROPOSAL_TOKENS;
   constexpr uint32_t kShards = RICHENGINE_DRAFT_SAMPLING_SHARDS;
   graph.add("mtp_select_top16_sharded",
-            {buffers.logits, buffers.partialIds, buffers.partialValues},
-            MtpTop16Params{weights_.layout.vocabularySize,
-                           paddedVocabularySize(weights_.layout.vocabularySize),
-                           lanes},
+            {buffers.logits, buffers.partialIds, buffers.partialValues}, top16,
             {uint64_t{lanes} * kPositions * kShards, 1, 1}, {256, 1, 1});
   graph.add(std::string(ops::kDraftSelectPlain),
             {buffers.partialIds, buffers.partialValues, buffers.uniforms,

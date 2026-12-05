@@ -112,6 +112,10 @@ enum class PrefillTensor : uint32_t {
   MtpEmbedNormed,
   MtpKeys,
   MtpValues,
+  MtpQwenHyperNormalized,
+  MtpQwenHyperLow,
+  MtpQwenHyperGate,
+  MtpQwenHyperWeights,
   // A command's scratch GDN cell, which carries a straddled lane's state
   // from one step's part to the other's (PrefillArena::groupCell): one
   // layer's convolution and recurrent state, and the auxiliary.

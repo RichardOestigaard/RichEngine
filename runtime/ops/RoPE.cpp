@@ -36,7 +36,7 @@ void RoPE::addTables(
   // to write — dispatching it would encode a zero-size grid.
   if (!elements)
     return;
-  graph.add(std::string(kRopeBuildTables),
+  graph.add(kRopeBuildTables,
             {std::move(targetPositions), std::move(draftPositions),
              std::move(targetInverseFrequencies),
              std::move(draftInverseFrequencies), std::move(targetCosine),

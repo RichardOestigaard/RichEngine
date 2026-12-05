@@ -55,8 +55,11 @@ public:
   [[nodiscard]] WeightFile embedding();
   // qwen4exp's PLE table image, or its source rows for streaming.
   [[nodiscard]] WeightFile pleTable();
-  // The maxwell-moe MTP block's image ("mtp.bin"), planned on demand — it
-  // is not part of the target's layer/head/embedding image list.
+  // Whether the GGUF itself embeds the declared NextN block. A qwen4exp
+  // variant can carry that block only in a sidecar mtp-*.gguf instead.
+  [[nodiscard]] bool hasMtp() const;
+  // The maxwell-moe/qwen4exp MTP block's image ("mtp.bin"), planned on
+  // demand — it is not part of the target's layer/head/embedding images.
   [[nodiscard]] WeightFile mtp();
   // The input rotation of a Prism ML GGUF, which planImages checked names
   // every quantized tensor of the target and its token table.
@@ -95,6 +98,18 @@ private:
   std::shared_ptr<Planned> planned_;
   std::optional<GgufRotation> rotation_;
 };
+
+// The single .gguf in a draft directory, or the empty path when the
+// directory is absent or holds none: the mtp-*.gguf sidecar an
+// installation links for a qwen4exp target whose GGUF ships no embedded
+// NextN block.
+[[nodiscard]] std::filesystem::path findMtpSidecarGguf(const std::filesystem::path &directory);
+// The MTP block's image ("mtp.bin") planned from a sidecar GGUF, for the
+// variants whose target GGUF lacks the embedded block. The source stays
+// open through the image writer it captures.
+[[nodiscard]] WeightFile loadGgufMtpSidecarImage(metal::MetalBackend &backend, WeightImages &images,
+                                                 const std::filesystem::path &path,
+                                                 const gguf::TargetGeometry &geometry);
 
 // The GGUF geometry of a target: the dense ("llama"), Granite ("granite"),
 // LFM2 ("lfm2") and LFM2-MoE ("lfm2moe") targets' metadata schema, or the

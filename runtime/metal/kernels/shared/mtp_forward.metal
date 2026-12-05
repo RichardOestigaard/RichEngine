@@ -668,11 +668,26 @@ kernel void mtp_router_select(device const float *logits [[buffer(0)]],
                               device float *probs [[buffer(1)]],
                               device uint *experts [[buffer(2)]],
                               device float *weights [[buffer(3)]],
-                              constant MtpForwardParams &p [[buffer(4)]],
+                              device const uint *writeRows [[buffer(4)]],
+                              constant MtpForwardParams &p [[buffer(5)]],
                               uint row [[threadgroup_position_in_grid]],
                               uint lane [[thread_index_in_threadgroup]]) {
   if (row >= p.rows)
     return;
+  // Rejected fixed-width rows must not grow the routed-expert working set.
+  // Sentinel routes carry zero weight and the expert kernels skip them.
+  if (row >= writeRows[0]) {
+    for (uint expert = lane; expert < RICHENGINE_MTP_EXPERTS; expert += 32)
+      probs[ulong(row) * RICHENGINE_MTP_EXPERTS + expert] = 0.0f;
+    if (!lane) {
+      for (uint slot = 0; slot < RICHENGINE_MTP_ROUTES; ++slot) {
+        const uint index = row * RICHENGINE_MTP_ROUTES + slot;
+        experts[index] = RICHENGINE_MTP_EXPERTS;
+        weights[index] = 0.0f;
+      }
+    }
+    return;
+  }
   threadgroup float values[RICHENGINE_MTP_EXPERTS];
   device const float *rowLogits = logits + ulong(row) * RICHENGINE_MTP_EXPERTS;
   device float *rowProbs = probs + ulong(row) * RICHENGINE_MTP_EXPERTS;
@@ -767,7 +782,12 @@ kernel void mtp_expert_gateup(device const float *hidden [[buffer(0)]],
   const uint route = index / intermediate;
   const uint dim = index - route * intermediate;
   const uint row = route / RICHENGINE_MTP_ROUTES;
-  const uint slot = mtp_expert_slot(expertIds, p.extra, selected[route], status);
+  const uint expert = selected[route];
+  if (expert >= RICHENGINE_MTP_EXPERTS) {
+    activated[index] = 0.0f;
+    return;
+  }
+  const uint slot = mtp_expert_slot(expertIds, p.extra, expert, status);
   device const float *x = hidden + ulong(row) * RICHENGINE_MTP_HIDDEN;
   device const bfloat *base = gateUp +
       ulong(slot) * RICHENGINE_MTP_EXPERT_FUSED_INTERMEDIATE *
@@ -804,7 +824,10 @@ kernel void mtp_expert_down(device const float *activated [[buffer(0)]],
   float total = 0.0f;
   for (uint routeSlot = 0; routeSlot < RICHENGINE_MTP_ROUTES; ++routeSlot) {
     const uint route = row * RICHENGINE_MTP_ROUTES + routeSlot;
-    const uint slot = mtp_expert_slot(expertIds, p.extra, selected[route], status);
+    const uint expert = selected[route];
+    if (expert >= RICHENGINE_MTP_EXPERTS)
+      continue;
+    const uint slot = mtp_expert_slot(expertIds, p.extra, expert, status);
     device const float *x = activated + ulong(route) *
         RICHENGINE_MTP_EXPERT_INTERMEDIATE;
     device const bfloat *w = down +
@@ -859,6 +882,20 @@ kernel void mtp_bf16_to_fp32(device const bfloat *input [[buffer(0)]],
   if (index >= p.rows * p.inputSize)
     return;
   output[index] = float(input[index]);
+}
+
+// Zero rows at or beyond the device-valid prefix. The upstream DMTP commit
+// feeds zero padding there; production OutputTokens/capture rows are instead
+// nonzero garbage whose exact values must never affect the retained prefix.
+kernel void mtp_zero_invalid_rows(device float *plane [[buffer(0)]],
+                                  device const uint *writeRows [[buffer(1)]],
+                                  constant MtpForwardParams &p [[buffer(2)]],
+                                  uint index [[thread_position_in_grid]]) {
+  if (index >= p.rows * p.inputSize)
+    return;
+  const uint row = index / p.inputSize;
+  if (row >= writeRows[0])
+    plane[index] = 0.0f;
 }
 
 // Convert one contiguous fp32 activation plane to the bf16 operand layout of

@@ -52,12 +52,12 @@ void LfmConv::addPrefill(metal::CommandGraph &graph, const LfmConvPrefillBuffers
   const auto p = params(rows, shape, tapsMajor, 0, 0, 1);
   const uint64_t tasks = uint64_t{rows} + shape.taps - 1;
   if (shape.dimension % 4 == 0) {
-    graph.add(std::string(kPrefillLfmConvV4),
+    graph.add(kPrefillLfmConvV4,
               {buffers.packed, buffers.weights, buffers.stateIn, buffers.stateOut,
                buffers.output},
               p, groups(tasks * (shape.dimension / 4)));
   } else {
-    graph.add(std::string(kPrefillLfmConv),
+    graph.add(kPrefillLfmConv,
               {buffers.packed, buffers.weights, buffers.stateIn, buffers.stateOut,
                buffers.output},
               p, groups(tasks * shape.dimension));
@@ -90,15 +90,15 @@ PreparedInput LfmConv::addVerify(metal::CommandGraph &graph, const LfmConvVerify
                           lanes * rows);
       bindings.insert(bindings.end(), {buffers.linearScratch.input,
                                        buffers.linearScratch.sums});
-      graph.addPatchable(std::string(kVerifyLfmConvV4Table16),
+      graph.addPatchable(kVerifyLfmConvV4Table16,
                          std::move(bindings), p, vecGroups, vecThreads);
       return {buffers.output, input};
     }
-    graph.addPatchable(std::string(kVerifyLfmConvV4), std::move(bindings), p,
+    graph.addPatchable(kVerifyLfmConvV4, std::move(bindings), p,
                        vecGroups, vecThreads);
     return {};
   }
-  graph.addPatchable(std::string(kVerifyLfmConv), std::move(bindings), p,
+  graph.addPatchable(kVerifyLfmConv, std::move(bindings), p,
                      groups(uint64_t{lanes} * rows * shape.dimension));
   return {};
 }
@@ -114,7 +114,7 @@ void LfmConv::addVerifyTree(metal::CommandGraph &graph, const LfmConvTreeVerifyB
   appendLaneBindings(bindings, buffers.currentStates);
   bindings.insert(bindings.end(), {buffers.mixed, buffers.output,
                                    buffers.treeNodes, buffers.treeCounts});
-  graph.addPatchable(std::string(kVerifyLfmConvTree), bindings, p,
+  graph.addPatchable(kVerifyLfmConvTree, bindings, p,
                      groups(uint64_t{lanes} * nodes * shape.dimension));
 }
 
@@ -135,7 +135,7 @@ void LfmConv::addCommitTree(metal::CommandGraph &graph, const LfmConvTreeCommitB
   appendLaneBindings(bindings, buffers.nextStates);
   const uint64_t tasks =
       uint64_t{layers} * lanes * (shape.taps - 1) * shape.dimension;
-  graph.addPatchable(std::string(kCommitLfmConvTree), bindings, p, groups(tasks));
+  graph.addPatchable(kCommitLfmConvTree, bindings, p, groups(tasks));
 }
 
 void LfmConv::addCommit(metal::CommandGraph &graph, const LfmConvCommitBuffers &buffers,
@@ -156,9 +156,9 @@ void LfmConv::addCommit(metal::CommandGraph &graph, const LfmConvCommitBuffers &
   const uint64_t tasks =
       uint64_t{layers} * lanes * (shape.taps - 1) * shape.dimension;
   if (shape.dimension % 4 == 0) {
-    graph.addPatchable(std::string(kCommitLfmConvV4), bindings, p, groups(tasks / 4));
+    graph.addPatchable(kCommitLfmConvV4, bindings, p, groups(tasks / 4));
   } else {
-    graph.addPatchable(std::string(kCommitLfmConv), bindings, p, groups(tasks));
+    graph.addPatchable(kCommitLfmConv, bindings, p, groups(tasks));
   }
 }
 

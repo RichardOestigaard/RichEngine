@@ -297,6 +297,7 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
     const uint32_t q = geometry.draft.attentionSize;
     const uint32_t kv = geometry.draft.contextKvSize() / 2;
     const uint32_t cr = r; // context commit rows per lane
+    const bool qwenMtp = geometry.draft.attentionHeadDimension == 256;
     // The decode linear's eight-row activation tile: each lane's slice
     // of a buffer a projection reads or writes is eight rows deep (one
     // real row — the chained pass's — and seven pad rows).
@@ -317,7 +318,8 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
     put(DecodeTensor::MtpEmbedNormed, bytesFor<uint16_t>(h));
     put(DecodeTensor::MtpAggregate, bytesFor<uint16_t>(8 * h));
     put(DecodeTensor::MtpNormed, bytesFor<uint16_t>(8 * h));
-    put(DecodeTensor::MtpQueries, bytesFor<uint16_t>(8 * q));
+    put(DecodeTensor::MtpQueries,
+        bytesFor<uint16_t>(8 * q * (qwenMtp ? 2 : 1)));
     put(DecodeTensor::MtpKeys, bytesFor<uint16_t>(8 * kv));
     put(DecodeTensor::MtpValues, bytesFor<uint16_t>(8 * kv));
     put(DecodeTensor::MtpAttention, bytesFor<uint16_t>(8 * q));
@@ -349,6 +351,26 @@ decodeTensorBytes(const RuntimeGeometry &geometry,
     put(DecodeTensor::MtpCtxEmbedNormed, bytesFor<uint16_t>(uint64_t{cr} * h));
     put(DecodeTensor::MtpCtxKeys, bytesFor<uint16_t>(uint64_t{cr} * kv));
     put(DecodeTensor::MtpCtxValues, bytesFor<uint16_t>(uint64_t{cr} * kv));
+    if (qwenMtp) {
+      const uint32_t streamCount = streams / h;
+      put(DecodeTensor::MtpQwenZeros, bytesFor<uint16_t>(uint64_t{8} * h));
+      put(DecodeTensor::MtpQwenHyperNormalized,
+          bytesFor<uint16_t>(uint64_t{8} * streams));
+      put(DecodeTensor::MtpQwenHyperLow,
+          bytesFor<uint16_t>(uint64_t{8} * mix));
+      put(DecodeTensor::MtpQwenHyperGate,
+          bytesFor<uint16_t>(uint64_t{8} * streams));
+      put(DecodeTensor::MtpQwenHyperWeights,
+          bytesFor<float>(uint64_t{8} * streamCount));
+      put(DecodeTensor::MtpCtxQwenHyperNormalized,
+          bytesFor<uint16_t>(uint64_t{cr} * streams));
+      put(DecodeTensor::MtpCtxQwenHyperLow,
+          bytesFor<uint16_t>(uint64_t{cr} * mix));
+      put(DecodeTensor::MtpCtxQwenHyperGate,
+          bytesFor<uint16_t>(uint64_t{cr} * streams));
+      put(DecodeTensor::MtpCtxQwenHyperWeights,
+          bytesFor<float>(uint64_t{cr} * streamCount));
+    }
     // The MTP block's own routed MoE needs the decode scratch of its
     // shape too — the target's fields sized for its plan cover a draft
     // plan's smaller or equal footprint. Nemotron's nmtp kernels read

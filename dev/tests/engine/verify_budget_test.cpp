@@ -7,7 +7,8 @@
 // model the labels were drawn from. The costs are the seed's shape before any
 // cycle, then the affine fit of the latest cycles of each lane count and
 // kind, positive and nondecreasing, the seed's slope where their rows do not
-// spread; every kExploreCycles-th cycle of a lane count explores.
+// spread. Multi-lane sparse-expert fits have a lane-aware marginal-row floor;
+// every kExploreCycles-th cycle of a lane count explores.
 #include "TestChecks.hpp"
 #include "model/SpeculativeRows.hpp"
 #include "model/VerifyBudget.hpp"
@@ -16,6 +17,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iostream>
 #include <random>
 #include <stdexcept>
@@ -241,32 +243,85 @@ void fitsTheLabels() {
 void learnsTheCosts() {
   VerifyBudget budget;
   VerifyBudget::Lane lane;
-  const auto cycle = [&](uint32_t lanes, uint32_t rows, bool constrained, double milliseconds) {
+  const auto cycleOn = [&](VerifyBudget &target, uint32_t lanes, uint32_t rows,
+                           bool constrained, double milliseconds) {
     std::vector<VerifyBudget::Lane> batch(lanes, lane);
     for (uint32_t i = 0; i < lanes; ++i)
       batch[i].verifyRows = rows / lanes + (i < rows % lanes ? 1 : 0);
-    budget.observe(batch, constrained, milliseconds);
+    target.observe(batch, constrained, milliseconds);
+  };
+  const auto cycle = [&](uint32_t lanes, uint32_t rows, bool constrained, double milliseconds) {
+    cycleOn(budget, lanes, rows, constrained, milliseconds);
   };
   const auto affine = [](double a, double b) { return [=](uint32_t rows) { return a + b * rows; }; };
-  const auto follows = [&](uint32_t lanes, bool constrained, const auto &time, const char *what) {
-    const auto costs = budget.costs(lanes, constrained);
+  const auto followsOn = [](const VerifyBudget &target, uint32_t lanes, bool constrained,
+                            const auto &time, const char *what) {
+    const auto costs = target.costs(lanes, constrained);
     for (uint32_t rows = lanes; rows <= lanes * VerifyBudget::kBlockRows; ++rows)
       require(std::fabs(costs[rows] - time(rows)) < 0.02 * time(rows),
               std::string(what) + " at " + std::to_string(rows) + " rows: " + std::to_string(costs[rows]) +
                   " against " + std::to_string(time(rows)));
   };
-  // Cycles over spread rows give back their affine time.
+  const auto follows = [&](uint32_t lanes, bool constrained, const auto &time, const char *what) {
+    followsOn(budget, lanes, constrained, time, what);
+  };
+  // The production floor's default sharing fraction (0.5), recomputed from
+  // the public seed for the exact decayed row mean of a fixture. The floor
+  // scales with the fixture's time level, so a universal constant would be
+  // meaningless; this helper documents the invariant the fixture exercises.
+  const auto laneFloor = [](uint32_t lanes, double meanRows, double meanTime) {
+    const uint32_t first = lanes, last = lanes * VerifyBudget::kBlockRows;
+    const double seedSlope =
+        (VerifyBudget::seed(lanes, last) - VerifyBudget::seed(lanes, first)) /
+        double(last - first);
+    const double priorSlope =
+        seedSlope * meanTime /
+        VerifyBudget::seed(lanes, static_cast<uint32_t>(std::lround(meanRows)));
+    return priorSlope * (1.0 + 0.5 * double(lanes - 1));
+  };
+  // Cycles over spread rows give back their affine time. Keep this tracking
+  // fixture at width one: its 2.5 ms/row slope is deliberately below the
+  // width-two sparse-expert floor documented below. Width one's lane scale
+  // is exactly one, and this fixture's slope stays above that unscaled floor.
   const auto shallow = affine(20.0, 2.5);
+  VerifyBudget trackingBudget;
   for (int repeat = 0; repeat < 40; ++repeat)
     for (const uint32_t rows : {3U, 6U, 9U, 12U, 16U})
-      cycle(2, rows, false, shallow(rows));
-  follows(2, false, shallow, "the costs missed an affine time");
-  // The latest requests price a row: a steeper time takes over.
+      cycleOn(trackingBudget, 1, rows, false, shallow(rows));
+  followsOn(trackingBudget, 1, false, shallow, "the costs missed an affine time");
+  // Width two tracks affine data whose slope is above its sparse-expert
+  // floor. The latest requests price a row: a steeper time takes over.
   const auto steep = affine(30.0, 8.0);
   for (int repeat = 0; repeat < 40; ++repeat)
     for (const uint32_t rows : {3U, 6U, 9U, 12U, 16U})
       cycle(2, rows, false, steep(rows));
   follows(2, false, steep, "the costs kept an older request's price");
+  // The same shallow affine law is below the width-two floor. Even though
+  // the fixture is noiseless and perfectly affine, the production contract
+  // treats the floor as a hard sparse-expert invariant: routed rows add union
+  // bytes, and memory-noisy measurements must not vote that cost away. The
+  // resulting slope is the recomputed floor, not the measured 2.5 ms/row.
+  VerifyBudget floorBudget;
+  double floorWeight = 0.0, floorRows = 0.0, floorTime = 0.0;
+  for (int repeat = 0; repeat < 40; ++repeat) {
+    for (const uint32_t rows : {3U, 6U, 9U, 12U, 16U}) {
+      cycleOn(floorBudget, 2, rows, false, shallow(rows));
+      floorWeight = VerifyBudget::kDecay * floorWeight + 1.0;
+      floorRows = VerifyBudget::kDecay * floorRows + rows;
+      floorTime = VerifyBudget::kDecay * floorTime + shallow(rows);
+    }
+  }
+  const double floorMeanRows = floorRows / floorWeight;
+  const double floorMeanTime = floorTime / floorWeight;
+  const double expectedFloor = laneFloor(2, floorMeanRows, floorMeanTime);
+  const auto floored = floorBudget.costs(2, false);
+  const double flooredSlope =
+      (floored[2 * VerifyBudget::kBlockRows] - floored[2]) /
+      double(2 * VerifyBudget::kBlockRows - 2);
+  require(std::fabs(flooredSlope - expectedFloor) < 0.02 * expectedFloor,
+          "a sub-floor affine fit did not use the lane-aware floor: " +
+              std::to_string(flooredSlope) + " against " + std::to_string(expectedFloor));
+  require(flooredSlope > 2.5, "a sub-floor affine fit kept the measured slope");
   require(budget.costs(2, true) == VerifyBudget().costs(2, true) &&
               budget.costs(3, false) == VerifyBudget().costs(3, false),
           "measured cycles changed another lane count's or kind's costs");
@@ -283,15 +338,18 @@ void learnsTheCosts() {
   cycle(2, 9, false, 50.0 * steep(9));
   const auto after = budget.costs(2, false);
   require(after[9] < before[9] * 1.04F, "a stall moved the costs by more than its bounded share");
-  // A time that falls with the rows prices every total alike; a negative
-  // intercept leaves the fewest rows positive.
+  // A time that falls with the rows no longer collapses the marginal row
+  // price to zero. Sparse expert rows still add routed bytes at width four;
+  // the lane-aware floor keeps the fit positive and nondecreasing instead.
   for (int repeat = 0; repeat < 60; ++repeat) {
     cycle(4, 10, true, 50.0);
     cycle(4, 12, true, 40.0);
   }
   const auto falling = budget.costs(4, true);
   for (uint32_t rows = 4; rows < 64; ++rows)
-    require(falling[rows + 1] == falling[rows] && falling[rows] > 0.0F, "a falling time gave unequal costs");
+    require(falling[rows] > 0.0F && falling[rows + 1] >= falling[rows],
+            "a falling time gave a cost that is not positive or decreases");
+  require(falling[12] > falling[10], "the lane-aware row-cost floor collapsed");
   for (int repeat = 0; repeat < 60; ++repeat)
     for (const uint32_t rows : {16U, 24U, 32U})
       cycle(4, rows, false, -100.0 + 10.0 * rows);
@@ -358,6 +416,10 @@ void invalidInputs() {
 } // namespace
 
 int main() {
+  // The floor fixture documents the production default. A developer's
+  // measurement override must not make the unit test assert a different
+  // sharing fraction.
+  unsetenv("RICHENGINE_VERIFY_LANE_COST_SHARE");
   try {
     priorAndExploration();
     unmeasuredWidthsUseWidestMeasuredSeed();

@@ -755,13 +755,13 @@ void AneFfn::encode(metal::CommandGraph &graph, uint32_t layer, const PrefillFfn
   const auto index = static_cast<uint32_t>(found - current.evaluations.begin());
   // Each command stages layer 0's weights, then each layer the next one's.
   if (!layersAdded_) addWeights(graph, 0, 0);
-  graph.add(std::string(kAneFfnRotate),
+  graph.add(kAneFfnRotate,
             {ffn.normalized, memory_.signs, memory_.rotated, memory_.tokenScale.buffer},
             AneFfnRotateParams{shape_.hidden}, {rows, 1, 1}, {ANE_FFN_ROTATE_THREADS, 1, 1});
   uint32_t channel = 0;
   for (size_t k = 0; k < shape_.inputSegments.size(); ++k) {
     const uint32_t width = shape_.inputSegments[k];
-    graph.add(std::string(kAneFfnPack), {memory_.rotated, memory_.inputs[k].buffer},
+    graph.add(kAneFfnPack, {memory_.rotated, memory_.inputs[k].buffer},
               AneFfnPackParams{shape_.hidden, channel, memory_.inputs[k].strideBytes},
               {tiles, width / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});
     channel += width;
@@ -782,7 +782,7 @@ void AneFfn::join(metal::CommandGraph &graph) {
   if (!step) return;
   if (step->done) graph.wait(handoff_.event(), step->done);
   const uint32_t tiles = (step->rows + ANE_FFN_TILE - 1) / ANE_FFN_TILE;
-  graph.add(std::string(kAneFfnJoin), {step->output, memory_.partial.buffer, memory_.tokenScale.buffer,
+  graph.add(kAneFfnJoin, {step->output, memory_.partial.buffer, memory_.tokenScale.buffer,
                                        memory_.status},
             AneFfnJoinParams{shape_.hidden, memory_.partial.strideBytes / uint32_t{sizeof(_Float16)}, step->rows},
             {tiles, shape_.hidden / ANE_FFN_TILE, 1}, {ANE_FFN_TILE, ANE_FFN_TILE_ROWS, 1});

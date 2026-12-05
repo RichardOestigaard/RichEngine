@@ -65,6 +65,64 @@ DFlashDraftLayout qwen4DraftDefaults() {
   return layout;
 }
 
+// Qwen4-35B-A3B's embedded MTP block (blk.40): one hyper-connected dense
+// attention/MoE decoder layer chained for the proposals. dynamicSize carries
+// the hyper rank, intermediateSize the shared expert width and
+// targetHiddenSize the full stream capture width. This binding requires a
+// GGUF with nextn_predict_layers=1; GGUFs without blk.40 fail image planning
+// with the missing tensor's name.
+DFlashDraftLayout qwen4Moe35DraftDefaults() {
+  const TargetLayout target = qwen4Moe35TargetLayout();
+  DFlashDraftLayout layout;
+  layout.kind = DraftKind::Mtp;
+  layout.layers = 1;
+  layout.hiddenSize = target.hiddenSize;
+  layout.vocabularySize = target.vocabularySize;
+  layout.dynamicSize = target.hyperRank;
+  layout.qkvSize = target.attentionWidth +
+                   2 * target.attentionKvHeads * target.attentionHeadDimension;
+  layout.attentionSize = target.attentionWidth;
+  layout.intermediateSize = target.expertIntermediateSize;
+  layout.selectorRank = 0;
+  layout.kvHeads = target.attentionKvHeads;
+  layout.attentionHeadDimension = target.attentionHeadDimension;
+  layout.rotaryTheta = target.rotaryTheta;
+  layout.rotaryPairs = target.rotaryPairs;
+  layout.targetHiddenSize = target.capturedHiddenSize();
+  layout.blockSize = ExecutionLimits::targetVerifyRows;
+  // qwen4exp's GGUF norm epsilon; the constexpr target layout does not
+  // carry the GGUF metadata value.
+  layout.rmsEpsilon = 1e-6F;
+  layout.headCore = ops::DraftHeadCore::Unspecified;
+  layout.contextCore = ops::DraftContextCore::Unspecified;
+  return layout;
+}
+
+// RadixArk's Qwen4-35B-A3B DFlash2 draft: five causal GQA layers over
+// hidden 2048 (16 query heads on 2 KV heads of 128), 512-wide dynamic
+// convolutions, selector rank 256 and the trained block-8 pathway. Its fc
+// reads the five 2048-wide target taps (10,240 values) declared in the
+// checkpoint; the declared-draft descriptor swap retargets the capture set.
+DFlashDraftLayout qwen4Moe35DFlash2Layout() {
+  DFlashDraftLayout layout;
+  layout.kind = DraftKind::DFlashTwo;
+  layout.causalLayers = 0x1F;
+  layout.layers = 5;
+  layout.hiddenSize = 2048;
+  layout.vocabularySize = 248320;
+  layout.dynamicSize = 512;
+  layout.qkvSize = 2560;
+  layout.attentionSize = 2048;
+  layout.intermediateSize = 6144;
+  layout.targetHiddenSize = 10240;
+  layout.selectorRank = 256;
+  layout.kvHeads = 2;
+  layout.blockSize = 8;
+  layout.headCore = ops::DraftHeadCore::Q16K2D128;
+  layout.contextCore = ops::DraftContextCore::Hidden2048;
+  return layout;
+}
+
 // The Qwen VL tower (the staged family manifest's vision block is the same
 // tower the qwen3 families pack), its output the target's hidden.
 ops::VisionLayout qwen4VisionLayout(uint32_t outputHiddenSize) {
@@ -98,6 +156,25 @@ ModelDescriptor qwen4ExpDescriptor(std::string name) {
   return descriptor;
 }
 
+ModelDescriptor qwen4Moe35Descriptor(std::string name) {
+  const TargetLayout target = qwen4Moe35TargetLayout();
+  ModelDescriptor descriptor =
+      makeModelDescriptor(std::move(name), target, qwen4Moe35DraftDefaults(),
+                          qwen4VisionLayout(target.hiddenSize));
+  descriptor.tuning.verifyCostScale = 1.5;
+  // With the MTP predraft adopted, n-gram lanes are otherwise never
+  // evaluated: exact-repeat content collapsed from ~250 to ~100 tok/s
+  // without the mix. GPU_MIX alone recovered it to ~288 tok/s replicated;
+  // the skip/pseudo-conf/chain-clip companions did not help further.
+  descriptor.tuning.ngramGpuMix = true;
+  // Mixed lanes replace live MTP rows rather than adding verify width, so
+  // their copied chains must clear the draft's own candidates: agreement
+  // keeps exact repetitions while blocking patterned continuations the MTP
+  // draft does not prefer.
+  descriptor.tuning.ngramDraftAgreement = true;
+  return descriptor;
+}
+
 // The registry's erased-signature entry for the qwen4exp target.
 TargetWeights loadQwen4ExpTarget(metal::MetalBackend &backend,
                                const TargetLayout &layout,
@@ -112,6 +189,13 @@ const bool kRegisteredQwen4Families = [] {
                        .modelType = "qwen4_exp_text", .legacyType = "",
                        .makeDescriptor = &qwen4ExpDescriptor,
                        .draftLayout = &qwen4DraftLayout,
+                       .refineSourceConfig = &refineQwenSourceText,
+                       .acceptsDeclaredDraft = true,
+                       .servesVisionTower = true});
+  registerModelFamily({.name = "Qwen4-35B-A3B",
+                       .modelType = "qwen4_exp_text", .legacyType = "",
+                       .makeDescriptor = &qwen4Moe35Descriptor,
+                       .draftLayout = &qwen4Moe35DFlash2Layout,
                        .refineSourceConfig = &refineQwenSourceText,
                        .acceptsDeclaredDraft = true,
                        .servesVisionTower = true});

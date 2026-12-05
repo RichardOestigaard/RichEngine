@@ -15,7 +15,7 @@ replayDispatches(metal::MetalBackend &backend,
                  std::span<const metal::ComputeDispatch> dispatches) {
   std::map<std::string, double> seconds;
   for (const metal::ComputeDispatch &dispatch : dispatches)
-    seconds[dispatch.pipelineName] += backend.submit(dispatch).gpuSeconds;
+    seconds[std::string(dispatch.pipelineName)] += backend.submit(dispatch).gpuSeconds;
   return seconds;
 }
 

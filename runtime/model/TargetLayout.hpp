@@ -155,6 +155,11 @@ struct TargetLayout final {
   std::array<uint32_t, kMaximumCaptureLayers> hiddenCaptureLayers{};
   uint32_t captureLayerCount = 0;
   bool captureStreams = false;
+  // A hyper-connected target whose DFlash2 taps read the next layer's
+  // attention input rather than the completed layer's stream mean (the
+  // SpecForge/SGLang qwen4exp capture). Meaningless while captureStreams
+  // holds the MTP draft's full residual state.
+  bool captureBlockInput = false;
   // The compiled attention kernels the layers bind (ops/PagedKv.hpp):
   // attentionCore the primary geometry, altAttentionCore the
   // globalLayerMask layers (Gemma's k_eq_v globals).

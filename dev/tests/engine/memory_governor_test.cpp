@@ -99,6 +99,20 @@ void testHostAvailabilityCountsReclaimablePages() {
           "compression credit is not the anonymous pages' savings at the compressor's ratio, at most 2:1");
   require(estimateHostAvailableMemory({.free = maximum, .anonymous = 2}, 1, true) == 0,
           "compression credit overflowed");
+  // Hot memory receives no credit for compressing anonymous pages later,
+  // and the compressor's present footprint is already-expended capacity.
+  require(estimateHotAvailableMemory({.free = 10, .fileBacked = 20,
+                                      .anonymous = 40, .compressor = 4,
+                                      .compressed = 16},
+                                     1) == 26 &&
+              estimateHotAvailableMemory({.free = 10, .fileBacked = 20,
+                                          .anonymous = 40, .compressor = 30,
+                                          .compressed = 16},
+                                         1) == 0 &&
+              estimateHotAvailableMemory({.free = 10, .fileBacked = 20}, 1) == 30,
+          "hot availability kept compression credit or compressor capacity");
+  require(estimateHotAvailableMemory({.free = maximum, .compressor = 2}, maximum) == 0,
+          "hot compressor arithmetic overflowed");
   require(EngineMemoryPolicy::hostAvailableReserveBytes(16 * kGiB) ==
                   16 * kGiB / 10 &&
               EngineMemoryPolicy::hostAvailableReserveBytes(48 * kGiB) ==

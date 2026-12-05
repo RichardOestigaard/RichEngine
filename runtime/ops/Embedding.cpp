@@ -26,6 +26,7 @@ NativeRows::NativeRows(metal::MetalBuffer rows, uint32_t formatId) : rows(std::m
 }
 const char *NativeRows::name() const noexcept {
   return formatId == QuantizedSegment::kFloat32 ? "f32"
+       : formatId == GGUF_FMT_Q50_EMBED ? "q50"
        : formatId >= QuantizedSegment::kTrellisBase ? "trellis"
        : kQuantFormats[formatId].name;
 }
@@ -62,7 +63,7 @@ void Embedding::add(metal::CommandGraph &graph, metal::MetalBuffer tokens,
       // The GGUF decode kernels produce no output when they replay from an
       // indirect command buffer on this driver (the gguf expert kernels fail
       // the same way): never mark them.
-      graph.add(std::string(kGgufEmbedRotatedPq20), {std::move(tokens), native.rows, table.rotation.signs, std::move(output)},
+      graph.add(kGgufEmbedRotatedPq20, {std::move(tokens), native.rows, table.rotation.signs, std::move(output)},
                 params, {table.inputSize / GGUF_ROTATION_BLOCK, rows, 1}, {GGUF_ROTATION_THREADS, 1, 1});
       return;
     }
@@ -122,7 +123,7 @@ void Embedding::addVerifyInput(metal::CommandGraph &graph,
   // One dispatch over stable arena buffers: replayable, with the per-step
   // proposal budgets patched into the span's staged parameters.
   graph.beginBakedSpan();
-  graph.addPatchable(std::string(kVerifyInputTokens),
+  graph.addPatchable(kVerifyInputTokens,
                      {std::move(draftInputTokens), std::move(proposedTokens),
                       std::move(verifyInputTokens)},
                      params, {uint64_t{lanes} * verifyStride, 1, 1},
@@ -162,7 +163,7 @@ void Embedding::addVerifyInputDevice(
   // Same replayable shape as the staged variant: the pack binding is a
   // stable runtime-owned buffer, the per-step payload stays patchable.
   graph.beginBakedSpan();
-  graph.addPatchable(std::string(kVerifyInputTokensDev),
+  graph.addPatchable(kVerifyInputTokensDev,
                      {std::move(draftInputTokens), std::move(proposedTokens),
                       std::move(verifyInputTokens), std::move(stepPack)},
                      params, {uint64_t{lanes} * verifyStride, 1, 1},
@@ -184,7 +185,7 @@ void Embedding::addVerifyTreeInput(
   for (uint32_t lane = 0; lane < lanes; ++lane)
     for (uint32_t axis = 0; axis < 3; ++axis)
       params.base[lane][axis] = base[lane][axis];
-  graph.add(std::string(kVerifyInputTreeTokens),
+  graph.add(kVerifyInputTreeTokens,
             {std::move(treeTokens), std::move(treeNodes),
              std::move(treeCounts), std::move(verifyInputTokens),
              std::move(positions), std::move(masks)},
@@ -198,7 +199,7 @@ void Embedding::addTreeCaptureGather(
     metal::MetalBuffer destination, uint32_t width, uint32_t lanes) {
   if (!width || !lanes || lanes > RICHENGINE_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("invalid tree capture gather");
-  graph.add(std::string(kTreeCaptureGather),
+  graph.add(kTreeCaptureGather,
             {std::move(source), std::move(retainedPath), std::move(retained),
              std::move(destination)},
             width,

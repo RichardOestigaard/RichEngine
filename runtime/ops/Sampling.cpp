@@ -122,11 +122,11 @@ void Sampling::addPenalties(metal::CommandGraph &graph,
   const metal::DispatchSize groups{
       (vocabulary_ + kPenaltyThreads - 1) / kPenaltyThreads, params.entries, 1};
   if (!verify) {
-    graph.add(std::string(kDecodeSamplePenalize), {buffers.logits, table.words}, params,
+    graph.add(kDecodeSamplePenalize, {buffers.logits, table.words}, params,
               groups, {kPenaltyThreads, 1, 1});
     return;
   }
-  graph.add(std::string(kDecodeSamplePenalizeVerify),
+  graph.add(kDecodeSamplePenalizeVerify,
             {buffers.logits, table.words, buffers.inputTokens}, params, groups,
             {kPenaltyThreads, 1, 1});
 }
@@ -271,28 +271,28 @@ void Sampling::addSelection(metal::CommandGraph &graph,
     // skip every fused_mask lane. Without a fused head every greedy lane
     // takes the sharded pass as before.
     if (!fusedHead || (greedyMask & ~fusedLaneMask)) {
-      graph.add(std::string(kDecodeSampleArgmaxSharded),
+      graph.add(kDecodeSampleArgmaxSharded,
                 {buffers.logits, buffers.constraintMasks,
                  buffers.dfaNextStates, buffers.argmaxValues,
                  buffers.argmaxIndices},
                 params, {selected * kTargetShards, 1, 1});
-      graph.add(std::string(kDecodeSampleArgmaxReduce),
+      graph.add(kDecodeSampleArgmaxReduce,
                 {buffers.argmaxValues, buffers.argmaxIndices,
                  buffers.outputTokens},
                 params, {selected, 1, 1}, {32, 1, 1});
     }
   }
   if (params.sampling_mask) {
-    graph.add(std::string(kDecodeSampleMassSharded),
+    graph.add(kDecodeSampleMassSharded,
               {buffers.logits, buffers.constraintMasks,
                buffers.dfaNextStates, buffers.partialMasses},
               params, {selected * kTargetShards, 1, 1});
-    graph.add(std::string(kDecodeSampleVocabularySearch),
+    graph.add(kDecodeSampleVocabularySearch,
               {buffers.logits, buffers.constraintMasks,
                buffers.dfaNextStates, buffers.partialMasses,
                buffers.vocabularyRows, buffers.inputTokens},
               params, {selected, 1, 1}, {kVocabularyThreads, 1, 1});
-    graph.add(std::string(kDecodeSampleVocabularyDraw),
+    graph.add(kDecodeSampleVocabularyDraw,
               {buffers.logits, buffers.constraintMasks,
                buffers.dfaNextStates, buffers.vocabularyRows,
                buffers.inputTokens, buffers.draftCandidates,
@@ -340,7 +340,7 @@ void Sampling::addAcceptance(
   if (buffers.verifyRows &&
       buffers.verifyRows.sizeBytes() < lanes * sizeof(uint32_t))
     throw std::invalid_argument("invalid verify rows buffer");
-  graph.add(std::string(kDecodeAcceptDflash),
+  graph.add(kDecodeAcceptDflash,
             {buffers.proposedTokens, buffers.candidates,
              buffers.proposalProbabilities, buffers.targetVocabularyRows,
              buffers.uniforms, buffers.outputTokens, buffers.retainedCounts,
@@ -363,11 +363,11 @@ void Sampling::addDfaCorrections(
                    stopToken0, stopToken1, liveRows);
   // One masked argmax per lane, at the lane's truncation row: the
   // correction the round emits or, on a full pass, its bonus token.
-  graph.add(std::string(kDecodeDfaArgmaxSharded),
+  graph.add(kDecodeDfaArgmaxSharded,
             {buffers.logits, buffers.constraintMasks, buffers.dfaNextStates,
              truncRows, buffers.argmaxValues, buffers.argmaxIndices},
             params, {lanes * kTargetShards, 1, 1});
-  graph.add(std::string(kDecodeDfaArgmaxReduce),
+  graph.add(kDecodeDfaArgmaxReduce,
             {buffers.argmaxValues, buffers.argmaxIndices, truncRows,
              buffers.outputTokens},
             params, {lanes, 1, 1}, {32, 1, 1});
@@ -394,7 +394,7 @@ void Sampling::addTreeAcceptance(
       throw std::invalid_argument("invalid tree retention limit");
     params.remaining[lane] = maximumRetained[lane];
   }
-  graph.add(std::string(kDecodeAcceptTree),
+  graph.add(kDecodeAcceptTree,
             {std::move(treeTokens), std::move(treeNodes),
              std::move(treeCounts), std::move(targetTokens),
              std::move(outputTokens), std::move(retainedCounts),
@@ -411,7 +411,7 @@ void Sampling::addTreeLeafPatch(metal::CommandGraph &graph,
   TreeLeafPatchParams params{};
   params.expected = expected;
   params.lanes = lanes;
-  graph.add(std::string(kTreeLeafPatch),
+  graph.add(kTreeLeafPatch,
             {std::move(treeTokens), std::move(medusaTokens),
              std::move(medusaFlag), std::move(treeCounts)},
             params,

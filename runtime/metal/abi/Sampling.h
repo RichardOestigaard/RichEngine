@@ -209,6 +209,9 @@ struct SelectorBatchParams {
   // The lanes' packed draft query-row stride: the draft's trained-block
   // depth (draft.queryRows()), at most RICHENGINE_DRAFT_QUERY_ROWS.
   uint32_t query_rows;
+  // Chained MTP's written pass count per lane. Zero means every proposal
+  // position is valid, which the non-MTP selectors use.
+  uint32_t pass_count[RICHENGINE_MAXIMUM_BATCH_WIDTH];
   // The DSpark Markov head's inner rank (dspark_markov_edges's W1/W2 row
   // stride): RICHENGINE_DRAFT_SELECTOR_RANK or wider, at most
   // RICHENGINE_DRAFT_SELECTOR_RANK_MAXIMUM. Unused by the other selectors.
@@ -218,7 +221,7 @@ struct SelectorBatchParams {
   uint32_t dmtp;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 28 + 8 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 28 + 12 * RICHENGINE_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters match on host and shader sides");
 
 // The rows of its block each lane of a decode cycle verifies (its verify

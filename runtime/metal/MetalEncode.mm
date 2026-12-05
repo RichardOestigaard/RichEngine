@@ -398,7 +398,9 @@ id<MTLComputePipelineState> MetalBackend::Impl::newPipeline(std::string_view nam
         static FILE *logFile = getenv("RICHENGINE_PIPELINE_LOG")
             ? fopen(getenv("RICHENGINE_PIPELINE_LOG"), "a") : nullptr;
         if (logFile) {
-            fprintf(logFile, "pipeline-compile-begin %.*s\n", (int)name.size(), name.data());
+            fprintf(logFile, "pipeline-compile-begin %.3f %.*s\n",
+                    clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9,
+                    (int)name.size(), name.data());
             fflush(logFile);
         }
         const uint32_t coopThreads = cooperativeTensorThreads(name);
@@ -423,7 +425,9 @@ id<MTLComputePipelineState> MetalBackend::Impl::newPipeline(std::string_view nam
                 [device newComputePipelineStateWithFunction:function error:&error];
         }
         if (logFile) {
-            fprintf(logFile, "pipeline-compile-end %.*s\n", (int)name.size(), name.data());
+            fprintf(logFile, "pipeline-compile-end %.3f %.*s\n",
+                    clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9,
+                    (int)name.size(), name.data());
             fflush(logFile);
         }
         if (!result) {
@@ -1201,7 +1205,7 @@ void MetalBackend::Impl::encodeBank(const BakedSpan &span, uint32_t bank,
     bool MetalBackend::Impl::gpuSpansEnabled() noexcept {
         const bool enabled =
             tuning().gpuSpans || tuning().ggufDecodeGpuSpans;
-        if (enabled && getenv("MTL_SHADER_VALIDATION")) {
+        if (enabled && tuning().metalShaderValidation) {
             static bool warned = false;
             if (!warned) {
                 warned = true;
@@ -1502,7 +1506,7 @@ void MetalBackend::Impl::encodeBank(const BakedSpan &span, uint32_t bank,
         }
         std::string key = std::to_string(begin) + '#' +
                           std::to_string(run.size()) + '#' +
-                          run.front().pipelineName;
+                          std::string(run.front().pipelineName);
         std::vector<std::shared_ptr<GpuSpan>> &slots = gpuSpans[key];
         for (const auto &candidate : slots) {
             ++matchEpoch;
@@ -1587,7 +1591,7 @@ void MetalBackend::Impl::encodeBank(const BakedSpan &span, uint32_t bank,
         }
         std::string key = std::to_string(begin) + '#' +
                           std::to_string(run.size()) + '#' +
-                          run.front().pipelineName;
+                          std::string(run.front().pipelineName);
         std::vector<std::shared_ptr<BakedSpan>> &slots = bakedSpans[key];
         for (const auto &candidate : slots) {
             // Each candidate gets a fresh stamp epoch: a partial walk's
@@ -1630,8 +1634,9 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             if (!dispatch.threadgroups.x || !dispatch.threadgroups.y ||
                 !dispatch.threadgroups.z)
                 fprintf(stderr,
-                        "zero-grid dispatch pipeline=%s groups={%llu,%llu,%llu}\n",
-                        dispatch.pipelineName.c_str(),
+                        "zero-grid dispatch pipeline=%.*s groups={%llu,%llu,%llu}\n",
+                        static_cast<int>(dispatch.pipelineName.size()),
+                        dispatch.pipelineName.data(),
                         (unsigned long long)dispatch.threadgroups.x,
                         (unsigned long long)dispatch.threadgroups.y,
                         (unsigned long long)dispatch.threadgroups.z);
@@ -1743,7 +1748,8 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             if (item.threadCount >
                 item.pipeline.maxTotalThreadsPerThreadgroup) {
                 throw MetalBackendError(
-                    "threadsPerThreadgroup exceeds pipeline capability");
+                    std::string("threadsPerThreadgroup exceeds pipeline capability: ") +
+                    std::string(item.source->pipelineName));
             }
         }
 
@@ -2195,7 +2201,7 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             // with it, because the larger command pieces delay later event
             // dependencies more than the split submissions cost.
             const bool inlineEventSignals =
-                envFlag("RICHENGINE_METAL_INLINE_EVENT_SIGNALS") && !opTimings;
+                tuning().metalInlineEventSignals && !opTimings;
             // The request's pieces under their first-encode names: the same
             // dispatches, steps, bank and replay decisions for a first
             // commit as for a resubmission.
@@ -2215,9 +2221,9 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             // CommandTicket::State::finishCommand prints. They carry enough of
             // the dispatch range and event boundary to reconstruct the layer
             // skeleton without changing encoding.
-            const bool gpuTimeline = envFlag("RICHENGINE_METAL_GPU_TIMELINE");
+            const bool gpuTimeline = tuning().metalGpuTimeline;
             const bool splitWaitsForTimeline =
-                gpuTimeline && envFlag("RICHENGINE_METAL_GPU_TIMELINE_SPLIT_WAITS");
+                gpuTimeline && tuning().metalGpuTimelineSplitWaits;
             size_t segmentFirst = 0;
             uint32_t segmentWaits = 0;
             std::string segmentAfter = "start";
@@ -2397,7 +2403,8 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                         // remains an explicit A/B gate here.
                         static const bool splitWaitsForSpin =
                             envFlag("RICHENGINE_METAL_SPLIT_WAITS");
-                        if ((splitWaitsForTimeline || splitWaitsForSpin) &&
+                        if ((splitWaitsForTimeline || splitWaitsForSpin ||
+                             step->splitBefore) &&
                             segmentFirst != encoded)
                             finishSegment(encoded, "before-wait");
                         [command encodeWaitForEvent:event value:step->value];
@@ -3116,8 +3123,13 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
             id<MTL4CounterHeap> timestamps4 = nil;
             NSUInteger timingIndex = 0;
             std::vector<std::string> timingNames;
+            // AGX caps a timestamp heap at 4096 entries: a submission
+            // wider than 2048 units times only its first 2048. Decode
+            // submissions are far smaller; only huge prefill chunks clip.
+            constexpr NSUInteger kTimestampHeapCap = 4096;
             if (opTimings && !dispatches.empty()) {
-                const NSUInteger needed = 2 * dispatches.size();
+                const NSUInteger needed =
+                    std::min<NSUInteger>(2 * dispatches.size(), kTimestampHeapCap);
                 if (!counterHeap4[bank] ||
                     counterHeap4Count[bank] < needed) {
                     MTL4CounterHeapDescriptor *descriptor =
@@ -3138,7 +3150,9 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                 timestamps4 = counterHeap4[bank];
             }
             const auto timestampPair = [&](std::string_view name) {
-                if (!opTimings) return;
+                if (!opTimings ||
+                    timingIndex * 2 + 1 >= counterHeap4Count[bank])
+                    return;
                 timingNames.emplace_back(name);
                 [encoder writeTimestampWithGranularity:
                              MTL4TimestampGranularityPrecise
@@ -3146,7 +3160,9 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                                                atIndex:timingIndex * 2];
             };
             const auto timestampPairEnd = [&] {
-                if (!opTimings) return;
+                if (!opTimings ||
+                    timingIndex * 2 + 1 >= counterHeap4Count[bank])
+                    return;
                 [encoder writeTimestampWithGranularity:
                              MTL4TimestampGranularityPrecise
                                               intoHeap:timestamps4
@@ -3482,7 +3498,7 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                 commit({&item, 1}, steps, prepared.retainedAllocations, {})
                     .wait();
             dispatchProfile.push_back(
-                {item.source->pipelineName, timing.gpuSeconds});
+                {std::string(item.source->pipelineName), timing.gpuSeconds});
             total.gpuSeconds += timing.gpuSeconds;
             total.wallSeconds += timing.wallSeconds;
 
@@ -3508,7 +3524,7 @@ MetalBackend::Impl::PreparedCommand MetalBackend::Impl::prepare(std::span<const 
                                        .gpuSeconds;
                 }
                 dispatchProfile.push_back(
-                    {item.source->pipelineName + "#warmmean",
+                    {std::string(item.source->pipelineName) + "#warmmean",
                      warmSeconds / samples});
             }
         }
@@ -3582,7 +3598,7 @@ CommandTicket MetalBackend::submitCommandAsync(const Command &command,
                 std::string names;
                 for (size_t i = 0; i < command.dispatches.size() && i < 14; ++i) {
                     names += " ";
-                    names += command.dispatches[i].pipelineName;
+                    names.append(command.dispatches[i].pipelineName);
                 }
                 fprintf(stderr, "  heads4:%s\n", names.c_str());
             }
@@ -3603,7 +3619,7 @@ CommandTicket MetalBackend::submitCommandAsync(const Command &command,
             std::string names;
             for (size_t i = 0; i < command.dispatches.size() && i < 14; ++i) {
                 names += " ";
-                names += command.dispatches[i].pipelineName;
+                names.append(command.dispatches[i].pipelineName);
             }
             fprintf(stderr, "  heads:%s\n", names.c_str());
         }

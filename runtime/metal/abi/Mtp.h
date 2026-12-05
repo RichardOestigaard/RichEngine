@@ -108,6 +108,8 @@ struct MtpTop16Params {
   uint32_t vocabulary;
   uint32_t stride;
   uint32_t lanes;
+  // Written chain positions per lane; zero means every position is valid.
+  uint32_t pass_count[RICHENGINE_MAXIMUM_BATCH_WIDTH];
 };
 
 // mtp_argmax: the pass logits row's greedy token into tokenIn for the

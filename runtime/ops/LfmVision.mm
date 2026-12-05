@@ -142,7 +142,7 @@ void LfmVision::addGemm(CommandGraph &graph, const char *pipeline,
 void LfmVision::addNorm(CommandGraph &graph, const MetalBuffer &input,
                         const MetalBuffer &weight, const MetalBuffer &output,
                         uint32_t rows) const {
-  graph.add(std::string(kLfmVisionRmsnorm), {input, weight, output},
+  graph.add(kLfmVisionRmsnorm, {input, weight, output},
             VisionNormParams{model_.layout.hiddenSize}, {rows, 1, 1});
 }
 
@@ -183,12 +183,12 @@ void LfmVision::encode(CommandGraph &graph, ImageGrid grid,
   const MetalBuffer &wide = scratch(Scratch::Wide);
   const MetalBuffer &context = scratch(Scratch::Context);
 
-  graph.add(std::string(kLfmVisionPatchify),
+  graph.add(kLfmVisionPatchify,
             {pixels, scratch(Scratch::Patches)}, patchifyParams,
             {tokens, 1, 1});
   // Pad rows start zeroed so the residual GEMMs and key tiles read finite
   // values; the same pass builds the axial rope tables.
-  graph.add(std::string(kLfmVisionPrepare),
+  graph.add(kLfmVisionPrepare,
             {hidden, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin)},
             gridParams, {roundUp(tokens, kGemmRowTile), 1, 1});
   addGemm(graph, kVisionGemmM64n128.data(), scratch(Scratch::Patches),
@@ -196,7 +196,7 @@ void LfmVision::encode(CommandGraph &graph, ImageGrid grid,
           layout.hiddenSize, layout.patchDimension, tokens, kGemmRowTile,
           kGemmColumnTile);
   // The residual stream starts from the embedding norm (fp32 rows).
-  graph.add(std::string(kLfmVisionRmsnormEmbed),
+  graph.add(kLfmVisionRmsnormEmbed,
             {context, model_.embeddingNorm, hidden},
             VisionNormParams{layout.hiddenSize},
             {roundUp(tokens, kGemmRowTile), 1, 1});
@@ -209,7 +209,7 @@ void LfmVision::encode(CommandGraph &graph, ImageGrid grid,
       addGemm(graph, kVisionGemmM64n128.data(), normalized, block.inProjection,
               model_.zeroBias, wide, context, 3 * layout.hiddenSize,
               layout.hiddenSize, tokens, kGemmRowTile, kGemmColumnTile);
-      graph.add(std::string(kLfmVisionConv2d),
+      graph.add(kLfmVisionConv2d,
                 {wide, block.convKernel, normalized}, gridParams,
                 {tokens, 1, 1});
       addGemm(graph, kVisionGemmM64n128Residual.data(), normalized,
@@ -222,7 +222,7 @@ void LfmVision::encode(CommandGraph &graph, ImageGrid grid,
       // projections no longer pay a per-GEMM fixed cost.
       const uint32_t kvWidth = layout.kvHeads * layout.headDimension;
       const MetalBuffer &fusedQkv = scratch(Scratch::Query);
-      graph.add(std::string(kLfmVisionGemmQkv),
+      graph.add(kLfmVisionGemmQkv,
                 {normalized, block.query, block.key, block.value, fusedQkv},
                 VisionGemmParams{layout.hiddenSize + 2 * kvWidth,
                                  layout.hiddenSize},
@@ -230,18 +230,18 @@ void LfmVision::encode(CommandGraph &graph, ImageGrid grid,
                  (layout.hiddenSize + 2 * kvWidth) / kGemmColumnTile, 1});
       // Per-head q/k RMSNorm, axial rope and the 8->16 head GQA scatter in
       // one 32-lane group per (token, head); padded rows write zeros.
-      graph.add(std::string(kLfmVisionQkvPrepare),
+      graph.add(kLfmVisionQkvPrepare,
                 {fusedQkv, fusedQkv, fusedQkv, block.queryNorm,
                  block.keyNorm, scratch(Scratch::RopeCos),
                  scratch(Scratch::RopeSin), scratch(Scratch::Queries),
                  scratch(Scratch::Keys), scratch(Scratch::Values)},
                 qkvParams, {padded * layout.heads, 1, 1}, {32, 1, 1});
-      graph.add(std::string(kLfmVisionAttention),
+      graph.add(kLfmVisionAttention,
                 {scratch(Scratch::Queries), scratch(Scratch::Keys),
                  scratch(Scratch::Values), scratch(Scratch::Attention)},
                 attentionParams,
                 {(tokens + kQueryTile - 1) / kQueryTile, layout.heads, 1});
-      graph.add(std::string(kLfmVisionAttentionPack),
+      graph.add(kLfmVisionAttentionPack,
                 {scratch(Scratch::Attention), context}, qkvParams,
                 {tokens, 1, 1});
       addGemm(graph, kVisionGemmM64n128Residual.data(), context,
@@ -270,11 +270,11 @@ void LfmVision::encode(CommandGraph &graph, ImageGrid grid,
   // The projector's input LayerNorm (eps 1e-6, with bias) is the shared
   // vision kernel; the merge gather interleaves raster order into the
   // 2x2-block 4096 rows mm.0 reads.
-  graph.add(std::string(kVisionLayerNorm),
+  graph.add(kVisionLayerNorm,
             {hidden, model_.mergerNorm.weight, model_.mergerNorm.bias,
              normalized},
             VisionNormParams{layout.hiddenSize}, {tokens, 1, 1});
-  graph.add(std::string(kLfmVisionMerge), {normalized, wide}, gridParams,
+  graph.add(kLfmVisionMerge, {normalized, wide}, gridParams,
             {merged, 1, 1});
   addGemm(graph, kVisionGemmM32n256GeluErf.data(), wide,
           model_.mergerUpProjection.weight, model_.mergerUpProjection.bias,

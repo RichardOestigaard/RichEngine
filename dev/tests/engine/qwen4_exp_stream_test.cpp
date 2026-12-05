@@ -1275,7 +1275,7 @@ void checkExpertWaterfill(MetalBackend &backend, const MoeWeights &weights,
             "ample-headroom waterfill did not reach capacity");
 
     hostAvailable.store(0);
-    arena.stage(store, std::span<const uint32_t>(first), 4,
+    arena.stage(store, std::span<const uint32_t>(opportunistic), 4,
                 PackedExpertUse::Decode);
     const richengine::model::ExpertArenaWaterfillStats shrunk = arena.waterfillStats();
     require(shrunk.activeSlots == 6,
@@ -1283,6 +1283,36 @@ void checkExpertWaterfill(MetalBackend &backend, const MoeWeights &weights,
     require(arena.slotOf(0) != UINT32_MAX && arena.slotOf(1) != UINT32_MAX &&
             arena.slotOf(4) != UINT32_MAX && arena.slotOf(5) != UINT32_MAX,
             "pressure waterfill dropped a resident below its occupied suffix");
+
+    require(arena.layout().chunks == 2,
+            "waterfill release fixture does not have an elastic chunk");
+    const uint64_t allocatedBeforeRelease = arena.allocatedBytes();
+    const uint64_t released = arena.releaseAboveFloor();
+    require(released > 0, "waterfill release returned no chunk bytes");
+    require(arena.allocatedBytes() + released == allocatedBeforeRelease,
+            "waterfill release accounting did not subtract its chunk");
+    const richengine::model::ExpertArenaWaterfillStats releasedStats =
+        arena.waterfillStats();
+    require(releasedStats.releasedChunks == 1 &&
+            releasedStats.releasedBytes == released,
+            "waterfill release telemetry did not count its chunk");
+    require(releasedStats.activeSlots == arena.layout().floorSlots,
+            "waterfill release did not compact exact demand to its floor");
+    require(releasedStats.compactionMovedExperts > 0,
+            "waterfill release test did not exercise resident compaction");
+    require(arena.region(1, 0, 0).allocatedBytes() == 0,
+            "waterfill release left the elastic chunk materialized");
+
+    // Exact demand lazily restores the released backing. This is the same
+    // restore path growth takes after pressure has passed.
+    hostAvailable.store(200);
+    arena.stage(store, std::span<const uint32_t>(wider), 5,
+                PackedExpertUse::Decode);
+    require(arena.region(1, 0, 0).allocatedBytes() != 0,
+            "exact demand did not restore a released waterfill chunk");
+    require(arena.slotOf(0) != UINT32_MAX && arena.slotOf(1) != UINT32_MAX &&
+            arena.slotOf(2) != UINT32_MAX && arena.slotOf(3) != UINT32_MAX,
+            "restored waterfill chunk did not stage its exact residents");
 }
 
 // Piece-granular exact takeover. A delayed reader keeps the first speculative

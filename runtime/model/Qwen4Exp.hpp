@@ -23,6 +23,7 @@
 // Its weights load from packed files only: no richengine GGUF image plan
 // or safetensors loader maps the qwen4exp tensor set yet.
 
+#include "model/NemotronStreaming.hpp"
 #include "model/TargetLayout.hpp"
 #include "model/TargetModel.hpp"
 #include "model/TargetFiles.hpp"
@@ -33,6 +34,8 @@
 #include <atomic>
 #include <array>
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -124,6 +127,59 @@ namespace richengine::model {
   layout.pleEosToken = 248044;
   layout.pleImageToken = 248056;
   return layout;
+}
+
+// Qwen4-35B-A3B's canonical layout: the production qwen4exp geometry over
+// hidden 2048. Its GGUF uses the same qwen4exp architecture and tensor
+// names as Flash-Next, but the smaller recurrent/attention geometry already
+// has compiled cores through qwen3_6moe: KV2/group8/h256 and GDN Value32.
+// Unlike Flash-Next's 640-wide experts, the 512-wide expert intermediate is
+// exactly two 256-row quant tiles, so no expert padding exists.
+[[nodiscard]] constexpr TargetLayout qwen4Moe35TargetLayout() noexcept {
+  TargetLayout layout = qwen4ExpTargetLayout();
+  layout.maximumContextTokens = kv::kMaximumLogicalTokens;
+  layout.layers = 40;
+  layout.hiddenSize = 2048;
+  layout.packedGdnWidth = 12544;
+  layout.packedFullWidth = 9216;
+  layout.convolutionDimension = 8192;
+  layout.gdnValueHeads = 32;
+  layout.attentionWidth = 4096;
+  layout.attentionQueryHeads = 16;
+  layout.attentionCore = kv::Core::Kv2Group8;
+  layout.experts = 256;
+  layout.expertsPerToken = 8;
+  layout.expertIntermediateSize = 512;
+  layout.packedExpertWidth = 512;
+  layout.gdnCore = ops::GdnCore::Value32;
+  layout.hyperRank = 256;
+  layout.pleHeadDimension = 128;
+  // The embedded MTP block reads the last target layer's full
+  // hyper-stream residual state.
+  layout.hiddenCaptureLayers = {39};
+  layout.captureLayerCount = 1;
+  layout.captureStreams = true;
+  return layout;
+}
+
+// Qwen4-35B-A3B's exact production geometry. Its resident experts are small
+// enough for the hosts that serve it, unlike Flash-Next's 512-expert image.
+[[nodiscard]] inline bool qwen4ExpMoe35Geometry(const TargetLayout &layout) noexcept {
+  return layout.ggufArch == "qwen4exp" && layout.layers == 40 &&
+         layout.hiddenSize == 2048 && layout.experts == 256 &&
+         layout.expertIntermediateSize == 512;
+}
+
+// The GGUF expert-streaming policy shared by memory planning and weight
+// loading. Streaming remains Flash-Next's default; resident experts are the
+// measured winner for 35B-A3B. The environment variable remains an explicit
+// override in either direction.
+[[nodiscard]] inline bool qwen4ExpertStreamingEnabled(const TargetLayout &layout) {
+  if (const char *value = std::getenv("RICHENGINE_QWEN4_EXPERT_STREAM"))
+    return *value && std::string_view(value) != "0";
+  constexpr uint64_t kResidentExpertMinimumBytes = uint64_t{40} << 30;
+  return !(qwen4ExpMoe35Geometry(layout) &&
+           hostPhysicalMemoryBytes() >= kResidentExpertMinimumBytes);
 }
 
 // The longest n-gram the PLE hash mixes (upstream's

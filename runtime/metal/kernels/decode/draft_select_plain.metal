@@ -72,6 +72,18 @@ kernel void draft_select_plain(
   constexpr ulong Candidates = RICHENGINE_DRAFT_CANDIDATES;
   const uint batch = row / Positions;
   const uint position = row % Positions;
+  const uint pass_count = params.pass_count[batch];
+  if (pass_count && position >= pass_count) {
+    if (lane < Candidates) {
+      candidates[row * Candidates + lane] = 0xffffffffu;
+      probabilities[row * Candidates + lane] = 0.0f;
+    }
+    if (lane == 0) {
+      confidence[row] = 0.0f;
+      tokens[batch * Positions + position] = params.anchor[batch];
+    }
+    return;
+  }
   float value;
   uint token;
   top16_merge_shards(partial_ids, partial_values, row, lane, value, token);

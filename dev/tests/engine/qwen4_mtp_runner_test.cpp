@@ -1036,6 +1036,18 @@ void checkSyntheticCommitPass(metal::MetalBackend &backend,
       "part2_input_residual_streams", {kContinuationPartTokens, kStreams, kHidden});
   std::copy(part2Embeddings.begin(), part2Embeddings.end(), commitEmbeddings.begin());
   std::copy(part2Residual.begin(), part2Residual.end(), commitResidual.begin());
+  // Production rejected rows are not naturally zero: OutputTokens and the HC
+  // capture still contain real rejected-row values. Fill the padding rows
+  // with deterministic nonzero garbage so the commit pass must prove its
+  // upstream-conformance zeroing rather than inherit zero inputs here.
+  for (uint32_t row = retained; row < width; ++row) {
+    for (uint32_t d = 0; d < kHidden; ++d)
+      commitEmbeddings[uint64_t{row} * kHidden + d] =
+          0.03125f * float((row * 17 + d) % 13 + 1);
+    for (uint32_t d = 0; d < kWideHidden; ++d)
+      commitResidual[uint64_t{row} * kWideHidden + d] =
+          -0.015625f * float((row * 19 + d) % 11 + 1);
+  }
   metal::MetalBuffer commitEmbeddingBuffer =
       bf16Buffer(backend, commitEmbeddings, "dmtp-commit-emb");
   metal::MetalBuffer commitResidualBuffer =
@@ -1070,13 +1082,34 @@ void checkSyntheticCommitPass(metal::MetalBackend &backend,
       "production_commit_moe_selected_experts", {kContinuationPartTokens, kRoutes}, "int32");
   const std::vector<int32_t> actualRoutes = readBuffer<int32_t>(
       runtime.debug.moeSelectedExperts, uint64_t{width} * kRoutes);
+  const std::vector<float> actualRouteWeights = readBuffer<float>(
+      runtime.debug.moeSelectedWeights, uint64_t{width} * kRoutes);
   size_t routeMismatches = 0;
   for (uint32_t row = 0; row < kContinuationPartTokens; ++row)
     for (uint32_t slot = 0; slot < kRoutes; ++slot)
       routeMismatches += actualRoutes[uint64_t{row} * kRoutes + slot] !=
                          expectedRoutes64[uint64_t{row} * kRoutes + slot];
+  for (uint32_t row = retained; row < width; ++row)
+    for (uint32_t slot = 0; slot < kRoutes; ++slot) {
+      require(actualRoutes[uint64_t{row} * kRoutes + slot] == 512,
+              "rejected commit row routed a real expert");
+      require(actualRouteWeights[uint64_t{row} * kRoutes + slot] == 0.0f,
+              "rejected commit row kept a nonzero route weight");
+    }
+  const std::vector<float> widenedEmbeddings = readBuffer<float>(
+      runtime.tokenEmbeddings, uint64_t{width} * kHidden);
+  const std::vector<float> widenedResiduals = readBuffer<float>(
+      runtime.residualStreams, uint64_t{width} * kWideHidden);
+  for (uint32_t row = retained; row < width; ++row) {
+    for (uint32_t d = 0; d < kHidden; ++d)
+      require(widenedEmbeddings[uint64_t{row} * kHidden + d] == 0.0f,
+              "rejected commit embedding row was not zeroed");
+    for (uint32_t d = 0; d < kWideHidden; ++d)
+      require(widenedResiduals[uint64_t{row} * kWideHidden + d] == 0.0f,
+              "rejected commit residual row was not zeroed");
+  }
   std::cout << "dmtp_commit_routes: first-six-row mismatches=" << routeMismatches
-            << " (bf16 input rounding diagnostic)\n";
+            << " (bf16 input rounding diagnostic); invalid rows zeroed+unrouted PASS\n";
 
   const std::vector<float> expectedHmtp = goldens.floatArray(
       "production_commit_hmtp", {kContinuationPartTokens, kHidden});

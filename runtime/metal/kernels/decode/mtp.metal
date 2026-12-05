@@ -300,6 +300,7 @@ kernel void mtp_attention(device const bfloat *queries [[buffer(0)]],
   device const bfloat *rk = RICHENGINE_LANE_SELECT(batch, keys);
   device const bfloat *rv = RICHENGINE_LANE_SELECT(batch, values);
   const uint length = positions[batch * p.posStride] + p.pass;
+  const uint first = length > p.ring ? length - p.ring : 0;
   {
     device const bfloat *src = queries + ulong(batch) * p.heads * p.headDim +
                                head * p.headDim + lane * 4;
@@ -314,10 +315,11 @@ kernel void mtp_attention(device const bfloat *queries [[buffer(0)]],
   const float scale = fast::rsqrt(float(p.headDim));
   float m = -INFINITY, sum = 0.0f;
   float4 acc = float4(0.0f);
-  for (uint tile = 0; tile < length; tile += 32) {
+  for (uint tile = first / 32 * 32; tile < length; tile += 32) {
     const uint position = tile + lane;
+    const bool active = position >= first && position < length;
     float score = -INFINITY;
-    if (position < length) {
+    if (active) {
       device const bfloat *k = khead + (position % p.ring) * p.headDim;
       float dot = 0.0f;
       for (uint d = 0; d < p.headDim; d += 4) {
@@ -334,14 +336,15 @@ kernel void mtp_attention(device const bfloat *queries [[buffer(0)]],
     // the original exp path so NaN propagation is unchanged.
     const float rescale =
         next == m && m != INFINITY && m != -INFINITY ? 1.0f : exp(m - next);
-    const float weight = position < length ? exp(score - next) : 0.0f;
+    const float weight = active ? exp(score - next) : 0.0f;
     sum = sum * rescale + simd_sum(weight);
     acc *= rescale;
     // Every output quad accumulates all positions: lane i's weight is
     // broadcast with simd_shuffle while the lane reads its own dims'
     // ring column of that position.
     const uint count = min(32u, length - tile);
-    for (uint i = 0; i < count; ++i) {
+    const uint begin = first > tile ? min(first - tile, count) : 0;
+    for (uint i = begin; i < count; ++i) {
       const float wi = simd_shuffle(weight, i);
       const uint pos = tile + i;
       device const bfloat *v =
@@ -393,6 +396,14 @@ kernel void mtp_select_top16_sharded(
   uint local = group % (Positions * Shards);
   uint position = local / Shards;
   uint shard = local % Shards;
+  const uint pass_count = params.pass_count[batch];
+  if (pass_count && position >= pass_count) {
+    if (thread_index < K) {
+      partial_ids[group * K + thread_index] = 0xffffffffu;
+      partial_values[group * K + thread_index] = -INFINITY;
+    }
+    return;
+  }
   ulong row_start =
       ulong(position * params.lanes + batch) * params.stride;
   const uint shard_tokens = (params.vocabulary + Shards - 1) / Shards;

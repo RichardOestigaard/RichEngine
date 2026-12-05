@@ -145,7 +145,7 @@ void Vision::addGemm(CommandGraph &graph, const char *pipeline,
 void Vision::addNorm(CommandGraph &graph, const MetalBuffer &input,
                      const VisionNorm &weights, const MetalBuffer &output,
                      uint32_t rows) const {
-  graph.add(std::string(kVisionLayerNorm), {input, weights.weight, weights.bias, output},
+  graph.add(kVisionLayerNorm, {input, weights.weight, weights.bias, output},
             VisionNormParams{model_.layout.hiddenSize}, {rows, 1, 1});
 }
 
@@ -183,10 +183,10 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
   const MetalBuffer &qkv = scratch(Scratch::Qkv);
   const MetalBuffer &context = scratch(Scratch::Context);
 
-  graph.add(std::string(kVisionPatchify), {pixels, scratch(Scratch::Patches)}, gridParams,
+  graph.add(kVisionPatchify, {pixels, scratch(Scratch::Patches)}, gridParams,
             {tokens, 1, 1});
   // The positions start the residual stream the patch embedding adds to.
-  graph.add(std::string(kVisionPreparePositions),
+  graph.add(kVisionPreparePositions,
             {model_.positionTable, hidden, scratch(Scratch::RopeCos),
              scratch(Scratch::RopeSin)},
             gridParams, {roundUp(tokens, kGemmRowTile), 1, 1});
@@ -201,17 +201,17 @@ void Vision::encode(CommandGraph &graph, ImageGrid grid,
             kGemmColumnTile);
     // Padded key tokens are zeroed by the prepare pass so every 128-key tile
     // is finite under the softmax mask.
-    graph.add(std::string(kVisionQkvPrepare),
+    graph.add(kVisionQkvPrepare,
               {qkv, scratch(Scratch::RopeCos), scratch(Scratch::RopeSin),
                scratch(Scratch::Queries), scratch(Scratch::Keys),
                scratch(Scratch::Values)},
               qkvParams, {padded, 1, 1});
-    graph.add(std::string(kVisionAttention),
+    graph.add(kVisionAttention,
               {scratch(Scratch::Queries), scratch(Scratch::Keys),
                scratch(Scratch::Values), scratch(Scratch::Attention)},
               attentionParams,
               {(tokens + kQueryTile - 1) / kQueryTile, layout.heads, 1});
-    graph.add(std::string(kVisionAttentionPack), {scratch(Scratch::Attention), context},
+    graph.add(kVisionAttentionPack, {scratch(Scratch::Attention), context},
               qkvParams, {tokens, 1, 1});
     addGemm(graph, kVisionGemmM64n128Residual.data(), context, block.projection, hidden,
             hidden, layout.hiddenSize, layout.hiddenSize, tokens, kGemmRowTile,
